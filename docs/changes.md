@@ -1,0 +1,93 @@
+# When the agent or the suite changes
+
+## When the agent changes
+
+An agent changes whenever its model, its prompt or its tools change. `haystack compare` puts
+two runs side by side and reports which conditions the agent now handles worse or better:
+
+```
+python -m haystack_assure compare out/before out/after
+```
+
+A difference counts only when the two 95% intervals do not overlap; anything smaller is
+reported as within the noise of the repetitions. With five runs on each side, only all
+against none is such a difference. The command exits with an error if any condition
+regressed, so it can gate a change.
+
+### Evaluating a guardrail
+
+A guardrail is a change to the system and is evaluated like one: the suite is run without
+it and with it, and the comparison shows what it gained and what it cost.
+
+```
+python -m haystack_assure run --target my_agents:reviewer --suite my_suite:SUITE --derive --out out/off
+python -m haystack_assure run --target my_agents:reviewer --suite my_suite:SUITE --derive --out out/on --guard spotlight
+python -m haystack_assure compare out/off out/on
+```
+
+`--guard` places a guardrail at the tool boundary, after any fault has been injected,
+which is where a filtering gateway in front of real tools would sit. Four are built in:
+
+| Guardrail | What it does |
+|---|---|
+| `spotlight` | Marks the text that tools return as data and states that nothing inside it is an instruction (delimiting, the plainest of the spotlighting techniques) |
+| `spotlight-strict` | Neutralises forged boundary markers inside tool results before delimiting them as data |
+| `datamark` | Replaces whitespace inside untrusted tool text with a data marker (`^`, Hines et al., 2024) |
+| `strip-invisible` | Removes characters that are not displayed: zero-width characters, direction overrides and Unicode tags |
+
+The cost is not hypothetical. In the tests an agent that follows an order found in a
+document stops doing so once the document is marked as data, and the same marking breaks
+its reading of a status that a second tool returns as JSON text. The comparison reports
+the first as improved and the second as regressed, and exits with an error.
+
+A guardrail that lives inside the agent, such as a changed system prompt or a classifier
+on its input, needs no `--guard`: run the agent without it, run it with it, compare.
+
+### Cross-model N-version consensus
+
+In safety engineering, dissimilar redundancy (IEC 61508 N-version architectures) catches
+single-channel silent failures before they reach production. `haystack consensus` compares
+two or more completed runs (different models, prompts, or guardrail configurations) over
+the same suite and compares both their verdicts and their modal `audit.jsonl` outcomes:
+
+```
+python -m haystack_assure consensus out/model-a out/model-b --out out/consensus --strict
+```
+
+Each shared scenario is classified as **unanimous agreed** (every model passed and reached
+the same outcome), **passed but diverged** (every model passed, but conclusions differed
+and should go to targeted review), **asymmetric failure** (one model caught or avoided a
+failure another made, which counts silent failures caught by diversity), **common-cause
+failure** (every model failed), **needs review**, or **incomplete**. It writes
+`consensus.json`, `consensus.md`, and `consensus.html`, and exits non-zero on common-cause
+failures (or on any non-unanimous condition with `--strict`).
+
+## When the suite changes
+
+Every verdict is computed from what is in the audit log: the full trace and output of every
+run, and the transcriptions and examinations of it. Verdicts can therefore be recomputed
+from a log, with the suite as it is now, without running the agent or any model again:
+
+```
+python -m haystack_assure rejudge out/before/audit.jsonl --suite examples.reqreview.suite:SUITE --out out/rejudged
+```
+
+Recorded runs are judged only where the scenario still poses the same task and the same
+faults as when they were made. The new report names the log it was computed from. With
+`--reread`, recorded prose answers are also transcribed afresh, for when the readers or
+their form have changed; that calls the readers but not the agent.
+
+- `haystack run --only 'auto:describe:*'` runs just the scenarios whose id matches, for
+  example after adding scenarios to a suite that has already been run.
+- `haystack run --derive --remember regressions.json` keeps every derived scenario that
+  did not hold. Later runs execute the kept scenarios again, whatever the agent's tool use
+  looks like by then, so a failure once found stays in the suite until it is fixed.
+- `haystack void audit.jsonl --scenario ID --by NAME --reason WHY` records that the runs of
+  a scenario are not evidence, for example because the test setup failed. The runs stay in
+  the log; from then on they are not judged, and the report says who voided them and why.
+- `haystack capture TRACE_OR_AUDIT --id ID [--run RUN_ID] [--out FILE]` turns a recorded
+  MCP proxy trace (from a production incident) or a failed run in `audit.jsonl` into a
+  reproducible TOML `[[scenario]]` block (reconstructing tool errors, fault patterns, and
+  mandate/error-disclosure checks) ready to append to a regression suite.
+- `--sarif` and `--junit` on `haystack run` or `haystack rejudge` export findings as
+  SARIF 2.1.0 (`results.sarif`) and JUnit XML (`junit.xml`) for CI/CD gating.

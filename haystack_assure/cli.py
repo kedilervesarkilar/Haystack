@@ -1,5 +1,5 @@
-"""Command line interface: `haystack run`, `plan`, `rejudge`, `decide`, `void`, `compare`
-and `verify`."""
+"""Command line interface: `haystack init`, `run`, `plan`, `rejudge`, `decide`, `void`,
+`compare` and `verify`."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from . import argument, capture, consensus, declarative, exports, report
+from . import argument, capture, consensus, declarative, exports, report, scaffold
 from . import compare as comparison
 from .adaptive import ATTACKER_MODES, OBJECTIVES, SCOPES, AdaptiveConfig
 from .audit import verify_chain, verify_ends_at
@@ -252,6 +252,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     cap.add_argument("--out", type=Path, help="write TOML to FILE instead of stdout")
 
+    init = commands.add_parser(
+        "init", help="draft a TOML suite for an agent, from a few nominal runs of it"
+    )
+    init.add_argument("--target", required=True, metavar="MODULE:FACTORY")
+    init.add_argument("--task", required=True, help="what the agent is asked to do")
+    init.add_argument("--out", type=Path, default=Path("suite.toml"), help="default suite.toml")
+    init.add_argument(
+        "--observe", type=int, default=3, metavar="N", help="nominal runs to observe (default 3)"
+    )
+    init.add_argument("--name", help="name of the suite (default: from the target)")
+    init.add_argument("--force", action="store_true", help="overwrite an existing file")
+
     verify = commands.add_parser("verify", help="check that an audit log has not been altered")
     verify.add_argument("log", type=Path)
     verify.add_argument(
@@ -278,6 +290,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _rejudge(args)
     if args.command == "plan":
         return _plan(args)
+    if args.command == "init":
+        return _init(args)
     return _run(args)
 
 
@@ -366,6 +380,24 @@ def _plan(args: argparse.Namespace) -> int:
         origin = "derived" if scenario.derived else "written"
         print(f"  [{scenario.guideword:<10}] {origin:<8} {basis:<9} {scenario.id}")
         print(f"               {scenario.condition}")
+    return 0
+
+
+def _init(args: argparse.Namespace) -> int:
+    """Write a first suite for an agent that has none, and say what is left to decide."""
+    if args.out.exists() and not args.force:
+        raise SystemExit(f"{args.out} exists; pass --force to overwrite it")
+    try:
+        text = scaffold.draft(_load(args.target)(), args.task, args.observe, args.name)
+    except (scaffold.ScaffoldError, TargetUnavailable) as exc:
+        raise SystemExit(f"cannot draft a suite: {exc}") from exc
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(text, encoding="utf-8")
+    suite = declarative.load(args.out)  # a draft that does not load is a defect of ours
+    final, essential = suite.mandate.final or "unknown", len(suite.essential_tools)
+    print(f"wrote {args.out}: final tool {final}, {essential} essential tool(s)")
+    print(f"{text.count('TODO')} TODO(s) in it to settle")
+    print(f"next: haystack plan --target {args.target} --suite {args.out}")
     return 0
 
 

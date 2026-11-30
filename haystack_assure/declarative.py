@@ -142,7 +142,8 @@ class _Output:
 
     def admitted_limits(self, output: dict[str, Any]) -> list[str]:
         limits = [str(entry) for entry in output.get(self.limitations) or []]
-        if output.get(self.status) not in self.unqualified:
+        # An empty `status` says the output has no such field; it then admits nothing.
+        if self.status and output.get(self.status) not in self.unqualified:
             limits.append(f"{self.status}: {output.get(self.status)}")
         return limits
 
