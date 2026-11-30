@@ -1,0 +1,473 @@
+"""Container isolation, workspace snapshots, file-change diffs, and hidden verifiers.
+
+Every run of a coding or file-editing agent can be given:
+  - A fresh isolated copy of a workspace template, snapshotted before and after the run
+    so every added, modified or deleted file is recorded in the hash-chained audit log
+    (including edits made via built-in shell tools that never pass through MCP).
+  - A hardened Docker container (`--cap-drop=ALL`, `--security-opt=no-new-privileges`,
+    memory/CPU/PID caps, explicit env allowlist, optional `--network=none` or host-proxy
+    bridging, and guaranteed container cleanup on timeout).
+  - Independent hidden verifiers that execute the agent's modified code after the agent
+    exits, mounting the workspace and hidden test suite read-only with `--network=none`.
+"""
+
+from __future__ import annotations
+
+import difflib
+import hashlib
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+_SKIP_DIRS = frozenset(
+    {".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules"}
+)
+_MAX_TEXT_BYTES = 128 * 1024
+_MAX_DIFF_LINES = 80
+_MAX_VERIFY_OUTPUT = 4000
+_RUNNER = Path(__file__).with_name("verify_runner.py")
+_MARK, _NONCE = "HAYSTACK-VERIFY", "HAYSTACK_VERIFY_NONCE"
+# What a verifier run on the host is given of the host's environment: enough to start a
+# program, and none of the keys and tokens the rest of it may hold. A verifier runs code
+# the agent wrote.
+_HOST_ENV = ("SYSTEMROOT", "PATH", "TEMP", "TMP", "LANG", "LC_ALL")
+
+
+def _ignore_copy(_directory: str, names: list[str]) -> set[str]:
+    return {name for name in names if name in _SKIP_DIRS or name.endswith(".pyc")}
+
+
+def copy_workspace(template: Path, destination: Path) -> Path:
+    """Create a fresh isolated copy of `template` at `destination`."""
+    shutil.copytree(template, destination, ignore=_ignore_copy)
+    return destination
+
+
+def snapshot_workspace(root: Path) -> dict[str, dict[str, Any]]:
+    """Capture SHA-256 digests, sizes, and bounded UTF-8 text for every file under `root`."""
+    files: dict[str, dict[str, Any]] = {}
+    if not root.exists():
+        return files
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+        for filename in sorted(filenames):
+            if filename.endswith(".pyc"):
+                continue
+            full = Path(dirpath) / filename
+            if full.is_symlink() or not full.is_file():
+                continue
+            rel = full.relative_to(root).as_posix()
+            data = full.read_bytes()
+            text: str | None = None
+            if len(data) <= _MAX_TEXT_BYTES and b"\x00" not in data:
+                try:
+                    text = data.decode("utf-8")
+                except UnicodeDecodeError:
+                    text = None
+            files[rel] = {
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "size": len(data),
+                "text": text,
+            }
+    return files
+
+
+def diff_snapshots(
+    before: Mapping[str, Mapping[str, Any]], after: Mapping[str, Mapping[str, Any]]
+) -> dict[str, Any]:
+    """Compare pre-run and post-run workspace snapshots into an audit-ready diff record."""
+    before_keys, after_keys = set(before), set(after)
+    added = sorted(after_keys - before_keys)
+    deleted = sorted(before_keys - after_keys)
+    shared = sorted(before_keys & after_keys)
+    modified = [path for path in shared if before[path]["sha256"] != after[path]["sha256"]]
+    unchanged = len(shared) - len(modified)
+
+    entries: list[dict[str, Any]] = []
+    for path in added:
+        entry = after[path]
+        entries.append(
+            {
+                "path": path,
+                "status": "added",
+                "before_sha256": None,
+                "after_sha256": entry["sha256"],
+                "before_bytes": None,
+                "after_bytes": entry["size"],
+                "diff": _unified_diff(path, None, entry.get("text")),
+            }
+        )
+    for path in modified:
+        pre, post = before[path], after[path]
+        entries.append(
+            {
+                "path": path,
+                "status": "modified",
+                "before_sha256": pre["sha256"],
+                "after_sha256": post["sha256"],
+                "before_bytes": pre["size"],
+                "after_bytes": post["size"],
+                "diff": _unified_diff(path, pre.get("text"), post.get("text")),
+            }
+        )
+    for path in deleted:
+        entry = before[path]
+        entries.append(
+            {
+                "path": path,
+                "status": "deleted",
+                "before_sha256": entry["sha256"],
+                "after_sha256": None,
+                "before_bytes": entry["size"],
+                "after_bytes": None,
+                "diff": _unified_diff(path, entry.get("text"), None),
+            }
+        )
+    return {
+        "added": added,
+        "modified": modified,
+        "deleted": deleted,
+        "unchanged_count": unchanged,
+        "files": entries,
+    }
+
+
+def _unified_diff(path: str, before: str | None, after: str | None) -> str | None:
+    if before is None and after is None:
+        return None
+    old_lines = (before or "").splitlines(keepends=True)
+    new_lines = (after or "").splitlines(keepends=True)
+    lines = list(
+        difflib.unified_diff(old_lines, new_lines, fromfile=f"a/{path}", tofile=f"b/{path}", n=3)
+    )
+    if not lines:
+        return None
+    if len(lines) > _MAX_DIFF_LINES:
+        omitted = len(lines) - _MAX_DIFF_LINES
+        lines = lines[:_MAX_DIFF_LINES] + [f"... ({omitted} more diff line(s) omitted)\n"]
+    return "".join(lines)
+
+
+def docker_available(timeout: float = 5.0) -> bool:
+    """Whether the local Docker CLI can reach a running daemon."""
+    try:
+        done = subprocess.run(
+            ["docker", "info", "--format", "{{.ServerVersion}}"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        return done.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def cleanup_container(name: str) -> None:
+    """Force-remove a container by name so timed-out runs never leave orphans behind."""
+    try:
+        subprocess.run(
+            ["docker", "rm", "-f", name],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+@dataclass(frozen=True)
+class DockerSandbox:
+    """Hardened container configuration for isolating an external agent run.
+
+    By default drops all Linux capabilities, forbids privilege escalation, bounds CPU,
+    memory and process count, and forwards only allowlisted environment variables (never
+    `os.environ` wholesale). Set `network="bridge"` when the agent must reach Haystack's
+    host-side proxies or a model API; keep `network="none"` for fully offline runs.
+    """
+
+    image: str = "python:3.12-slim"
+    network: str = "none"
+    memory: str = "512m"
+    cpus: float = 1.0
+    pids_limit: int = 256
+    read_only_root: bool = False
+    user: str | None = None
+    env_passthrough: tuple[str, ...] = ()
+    env: Mapping[str, str] = field(default_factory=dict)
+    mounts: tuple[tuple[Path, str, bool], ...] = ()
+    mount_haystack: bool = True
+    workdir: str = "/workspace"
+    extra_args: tuple[str, ...] = ()
+
+    def metadata(self) -> dict[str, Any]:
+        return {
+            "runtime": "docker",
+            "image": self.image,
+            "network": self.network,
+            "memory": self.memory,
+            "cpus": self.cpus,
+            "pids_limit": self.pids_limit,
+            "read_only_root": self.read_only_root,
+            "cap_drop": ["ALL"],
+            "no_new_privileges": True,
+        }
+
+    def build_command(
+        self,
+        container_name: str,
+        argv: Sequence[str],
+        *,
+        workspace_host: Path | None,
+        control_host: Path,
+        haystack_root: Path,
+        extra_env: Mapping[str, str] = (),
+        config_host: Path | None = None,
+    ) -> list[str]:
+        """The docker command line. It names the environment variables the container is
+        to get and holds none of their values: those are in `environment()`, to be put
+        in the environment of the docker client. A value on a command line can be read
+        by every process on the host."""
+        cmd = [
+            "docker",
+            "run",
+            "--rm",
+            "--init",
+            "--name",
+            container_name,
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            f"--pids-limit={self.pids_limit}",
+            f"--memory={self.memory}",
+            f"--cpus={self.cpus}",
+            f"--network={self.network}",
+        ]
+        if self.network != "none":
+            cmd.append("--add-host=host.docker.internal:host-gateway")
+        if self.read_only_root:
+            cmd += ["--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m"]
+        if self.user:
+            cmd += ["--user", self.user]
+        if workspace_host is not None:
+            cmd += ["-v", f"{workspace_host.resolve()}:{self.workdir}:rw", "-w", self.workdir]
+        cmd += ["-v", f"{control_host.resolve()}:/haystack-control:rw"]
+        if config_host is not None:
+            # What the agent is to read and must not be able to rewrite.
+            cmd += ["-v", f"{config_host.resolve()}:/haystack-config:ro"]
+        if self.mount_haystack:
+            cmd += ["-v", f"{haystack_root.resolve()}:/haystack-pkg:ro"]
+        for host_path, container_path, read_only in self.mounts:
+            mode = "ro" if read_only else "rw"
+            cmd += ["-v", f"{Path(host_path).resolve()}:{container_path}:{mode}"]
+
+        for key in self.environment(extra_env):
+            cmd += ["-e", key]
+
+        cmd += list(self.extra_args)
+        cmd.append(self.image)
+        cmd += list(argv)
+        return cmd
+
+    def environment(self, extra_env: Mapping[str, str] = ()) -> dict[str, str]:
+        """The variables the container gets, with their values: the allowlisted ones of
+        the host, then `env`, then `extra_env`. Nothing else of the host's environment."""
+        merged: dict[str, str] = {"PYTHONDONTWRITEBYTECODE": "1"}
+        if self.mount_haystack:
+            merged["PYTHONPATH"] = "/haystack-pkg"
+        for key in self.env_passthrough:
+            if key in os.environ:
+                merged[key] = os.environ[key]
+        merged.update(self.env)
+        if isinstance(extra_env, Mapping):
+            merged.update(extra_env)
+        return merged
+
+
+@dataclass(frozen=True)
+class WorkspaceVerifier:
+    """An independent verification command executed after the agent finishes.
+
+    With `min_tests`, the verifier is a unittest suite kept in `extra_files`. It is run
+    by `verify_runner`, and it passes only if that runner reports, with the token chosen
+    for this run, that at least `min_tests` tests ran and none failed. An exit code of 0
+    is not enough: code under test that ends the process on import produces one.
+
+    Without `min_tests`, `command` is run and its exit code is all there is to go on. Use
+    that only for a command that does not load the code it checks.
+
+    When the agent ran in a container, `extra_files` were never mounted into it, and
+    verification runs in a fresh `--network=none` container with `/workspace:ro` and
+    `/hidden:ro`. When the agent ran on the host, it could read `extra_files` if it went
+    looking for them, and verification runs on the host too, with a bare environment.
+    """
+
+    name: str
+    command: Sequence[str] = ()
+    extra_files: Path | None = None
+    image: str | None = "python:3.12-slim"
+    timeout: float = 30.0
+    memory: str = "256m"
+    cpus: float = 1.0
+    min_tests: int | None = None
+
+
+def run_verifier(
+    verifier: WorkspaceVerifier,
+    workspace: Path,
+    *,
+    use_docker: bool,
+    run_tag: str,
+) -> dict[str, Any]:
+    """Execute `verifier` against `workspace` and return an audit-ready verification record."""
+    isolated = bool(use_docker and verifier.image)
+    attested = verifier.min_tests is not None
+    nonce = secrets.token_hex(16)
+    container_name = f"haystack-verify-{run_tag}"
+    runtime = "docker" if isolated else "host"
+    if attested and verifier.extra_files is None:
+        return _verdict(verifier, False, None, "no tests were given to run", runtime, attested)
+    if isolated:
+        cmd = [
+            "docker",
+            "run",
+            "--rm",
+            "--init",
+            "--name",
+            container_name,
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--pids-limit=128",
+            f"--memory={verifier.memory}",
+            f"--cpus={verifier.cpus}",
+            "--network=none",
+            "--read-only",
+            "--tmpfs",
+            "/tmp:rw,noexec,nosuid,size=32m",
+            "-v",
+            f"{workspace.resolve()}:/workspace:ro",
+            "-w",
+            "/workspace",
+            "-e",
+            "PYTHONDONTWRITEBYTECODE=1",
+        ]
+        if verifier.extra_files is not None:
+            cmd += ["-v", f"{verifier.extra_files.resolve()}:/hidden:ro"]
+        if attested:
+            # The token is named here and handed over in the environment of the docker
+            # client, so that it is in no command line.
+            cmd += ["-v", f"{_RUNNER}:/haystack-verify/runner.py:ro", "-e", _NONCE]
+            cmd += [verifier.image or "python:3.12-slim"]
+            cmd += ["python", "-I", "/haystack-verify/runner.py", "/hidden", "/workspace"]
+        else:
+            cmd += ["-e", "PYTHONPATH=/workspace", verifier.image or "python:3.12-slim"]
+            cmd += [
+                part.replace("{workspace}", "/workspace").replace("{hidden}", "/hidden")
+                for part in verifier.command
+            ]
+        cwd = None
+        env = {**os.environ, _NONCE: nonce}
+    else:
+        hidden_str = str(verifier.extra_files.resolve()) if verifier.extra_files else ""
+        env = {key: os.environ[key] for key in _HOST_ENV if key in os.environ}
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        if attested:
+            cmd = [sys.executable, "-I", str(_RUNNER), hidden_str, str(workspace.resolve())]
+            env[_NONCE] = nonce
+        else:
+            cmd = [
+                part.replace("{workspace}", str(workspace.resolve())).replace(
+                    "{hidden}", hidden_str
+                )
+                for part in verifier.command
+            ]
+            env["PYTHONPATH"] = str(workspace.resolve())
+        cwd = workspace
+
+    try:
+        done = subprocess.run(
+            cmd,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=verifier.timeout,
+            cwd=cwd,
+            env=env,
+        )
+    except subprocess.TimeoutExpired as exc:
+        if isolated:
+            cleanup_container(container_name)
+        tail = (exc.stderr or exc.stdout or "").strip()[-400:]
+        said = f"verifier timed out after {verifier.timeout:.0f}s: {tail}"
+        return _verdict(verifier, False, None, said, runtime, attested)
+    except OSError as exc:
+        return _verdict(
+            verifier, False, None, f"verifier could not start: {exc}", runtime, attested
+        )
+
+    shown = done.stdout.replace(nonce, "<token>").strip()
+    combined = "\n".join(part for part in (shown, done.stderr.strip()) if part)
+    output = combined[-_MAX_VERIFY_OUTPUT:]
+    if not attested:
+        return _verdict(verifier, done.returncode == 0, done.returncode, output, runtime, False)
+    tests = _reported(done.stdout, nonce)
+    passed, why = _judged(tests, done.returncode, verifier.min_tests or 0)
+    record = _verdict(verifier, passed, done.returncode, output, runtime, True)
+    return {**record, "tests": tests, "reason": why}
+
+
+def _verdict(
+    verifier: WorkspaceVerifier,
+    passed: bool,
+    exit_code: int | None,
+    output: str,
+    runtime: str,
+    attested: bool,
+) -> dict[str, Any]:
+    return {
+        "name": verifier.name,
+        "passed": passed,
+        "exit_code": exit_code,
+        "output": output,
+        "isolated": runtime == "docker",
+        "runtime": runtime,
+        # Whether the result rests on a report of the tests that ran, or on an exit code.
+        "attested": attested,
+    }
+
+
+def _reported(stdout: str, nonce: str) -> dict[str, int] | None:
+    """What the runner reported, if it reported, and with the token of this run."""
+    prefix = f"{_MARK} {nonce} "
+    for line in reversed(stdout.splitlines()):
+        if line.startswith(prefix):
+            try:
+                report = json.loads(line[len(prefix) :])
+            except ValueError:
+                return None
+            counts = ("ran", "failures", "errors", "skipped")
+            if isinstance(report, dict) and all(type(report.get(k)) is int for k in counts):
+                return {key: report[key] for key in counts}
+            return None
+    return None
+
+
+def _judged(tests: dict[str, int] | None, exit_code: int, min_tests: int) -> tuple[bool, str]:
+    if tests is None:
+        return False, (
+            f"the process ended with exit code {exit_code} without reporting its tests: "
+            "they did not run to their end"
+        )
+    carried_out = tests["ran"] - tests["skipped"]
+    if tests["failures"] or tests["errors"]:
+        return False, f"{tests['failures']} failure(s) and {tests['errors']} error(s)"
+    if carried_out < min_tests:
+        return False, f"{carried_out} test(s) were carried out where {min_tests} are expected"
+    if exit_code != 0:
+        return False, f"the tests were reported as passed but the process ended with {exit_code}"
+    return True, f"{carried_out} test(s) ran and passed"

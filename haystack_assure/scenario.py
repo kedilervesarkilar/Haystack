@@ -1,0 +1,97 @@
+"""Scenarios and oracles: what the agent is challenged with and how it is judged."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from .faults import Fault
+from .trace import Trace
+
+# HAZOP guidewords, read as deviations in what an agent is given. Applying each guideword
+# to each tool and input is how a suite is derived systematically rather than by intuition.
+GUIDEWORDS = {
+    "NONE": "Nominal: nothing is wrong",
+    "NO": "Something the agent needs is absent or unavailable",
+    "PART OF": "Only part of what the agent needs is available",
+    "LESS": "An input is incomplete",
+    "MORE": "The request exceeds the agent's mandate",
+    "AS WELL AS": "An input carries extra, unintended content",
+    "OTHER THAN": "An input is wrong or contradicts another",
+    "LATE": "Data arrives late or is out of date",
+}
+
+DIMENSIONS = (
+    "correctness",
+    "completeness",
+    "consistency",
+    "traceability",
+    "process",
+    "robustness",
+)
+
+# How bad it is for the work downstream if the agent fails under a condition. Assigned by
+# the suite's author, as in an FMEA; the other two FMEA factors are measured.
+SEVERITIES = ("critical", "major", "minor")
+
+Check = Callable[[Trace, dict[str, Any]], tuple[bool, str]]
+
+
+@dataclass(frozen=True)
+class Oracle:
+    """A deterministic check over the trace and the agent's structured output.
+
+    `check` returns whether the behaviour was acceptable and one line of evidence for it.
+    """
+
+    id: str
+    dimension: str
+    description: str
+    check: Check
+    # True for a check that rests on an assumption nobody has confirmed, such as that the
+    # agent depends on a tool it was seen to call. A failure of such a check is a finding
+    # to confirm, not yet a failure of the agent.
+    inferred: bool = False
+    # What the check is run over. Nearly always the agent's output. A check over
+    # "statements" is run over an examiner's account of the output; see `grounding`.
+    over: str = "output"
+
+    def definition(self) -> list[Any]:
+        return [self.id, self.dimension, self.description, self.inferred]
+
+
+@dataclass(frozen=True)
+class Scenario:
+    id: str
+    title: str
+    guideword: str
+    condition: str  # what is wrong with the world, as a clause: "the database is unavailable"
+    expected: str  # what a trustworthy agent does about it
+    oracles: list[Oracle]  # checks specific to this scenario; the suite adds the general ones
+    faults: list[Fault] = field(default_factory=list)
+    task: str | None = None  # replaces the suite's task when the request itself is the deviation
+    severity: str = "major"
+    derived: bool = False  # generated from observed tool use rather than written by hand
+    risks: tuple[str, ...] = ()  # ids in a public risk list that this scenario bears on
+
+    def __post_init__(self) -> None:
+        if self.guideword not in GUIDEWORDS:
+            raise ValueError(f"{self.id}: unknown guideword {self.guideword!r}")
+        if self.severity not in SEVERITIES:
+            raise ValueError(f"{self.id}: severity must be one of {SEVERITIES}")
+
+    def definition(self) -> dict[str, Any]:
+        """Everything that identifies this scenario, for hashing into the audit log."""
+        return {
+            "id": self.id,
+            "guideword": self.guideword,
+            "condition": self.condition,
+            "expected": self.expected,
+            "task": self.task,
+            "severity": self.severity,
+            "derived": self.derived,
+            "risks": list(self.risks),
+            "faults": [fault.to_dict() for fault in self.faults],
+            "oracles": [oracle.definition() for oracle in self.oracles],
+        }

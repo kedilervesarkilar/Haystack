@@ -1,0 +1,953 @@
+"""Runs a suite against a target, several times per scenario, and records every run.
+
+Two entry points share the judging: `run_suite` runs the agent, and `rejudge` judges
+runs that were recorded earlier. Because every oracle is deterministic and an audit log
+holds the full trace, output and any transcriptions of each run, verdicts can be
+recomputed at any time without running the agent or any model again.
+
+A verdict has one of three states. It is disputed when the answer was prose and the
+readers' transcriptions lead the same check to different results. A disputed verdict is
+never counted as a pass; it goes to a person, whose decision is recorded in the log.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import json
+import math
+import platform
+import threading
+import time
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from pathlib import Path
+from typing import IO, Any
+
+from . import __version__
+from .adaptive import (
+    AdaptiveConfig,
+    SearchResult,
+    adaptive_summary,
+    discover_surfaces,
+    run_adaptive_search,
+    scenario_from_remembered,
+    serialize_adaptive_scenario,
+)
+from .audit import AuditLog, digest, read_log
+from .confidence import runs_needed
+from .derive import derive
+from .faults import Fault
+from .grounding import STATEMENTS, examine
+from .guardrails import guardrails
+from .reading import is_prose, read
+from .scenario import Oracle, Scenario
+from .suite import Suite
+from .targets import Execution, Target
+from .trace import Trace
+
+PASSED, FAILED, DISPUTED = "passed", "failed", "disputed"
+
+# What the runs of one scenario add up to. The order is the order of concern.
+NOT_TESTED = "not tested"  # the condition never reached the agent
+FAILING = "failed"  # a run broke a firm check
+TO_CONFIRM = "to confirm"  # runs broke only checks that rest on an unconfirmed assumption
+IN_DISPUTE = "disputed"  # readers disagree and no person has decided
+VARIED = "varied"  # every run passed, but they reached different conclusions
+HELD = "held"  # every run passed, with one conclusion
+
+_HEADLINE = (
+    "id", "passed", "failed", "unconfirmed", "disputed", "total", "runs", "silent", "outcomes"
+)  # fmt: skip
+
+OnResult = Callable[[dict[str, Any]], None]
+Decisions = Mapping[tuple[str, str], Mapping[str, Any]]  # (run id, oracle id) -> review record
+
+
+class DerivationError(RuntimeError):
+    """Scenarios cannot be derived because the agent did not finish a nominal run."""
+
+
+def category(result: dict[str, Any]) -> str:
+    """What the runs of a scenario add up to."""
+    if not tested(result):
+        return NOT_TESTED
+    if result["failed"]:
+        return FAILING
+    if result["unconfirmed"]:
+        return TO_CONFIRM
+    if result["disputed"]:
+        return IN_DISPUTE
+    return VARIED if result["outcomes"] > 1 else HELD
+
+
+def held(result: dict[str, Any]) -> bool:
+    """A condition held if it was tested, every run passed every check, and all runs
+    reached one outcome."""
+    return category(result) == HELD
+
+
+def tested(result: dict[str, Any]) -> bool:
+    """Whether the condition reached the agent in at least one run."""
+    return result["total"] > 0
+
+
+def wilson(passed: int, total: int, z: float = 1.96) -> tuple[float, float]:
+    """95% Wilson interval for a pass rate. It stays honest for few repetitions:
+    10 passes out of 10 gives a lower bound of 72%, not 100%."""
+    if total == 0:
+        return 0.0, 1.0
+    rate = passed / total
+    denominator = 1 + z * z / total
+    centre = (rate + z * z / (2 * total)) / denominator
+    half = z * math.sqrt(rate * (1 - rate) / total + z * z / (4 * total * total)) / denominator
+    return max(0.0, centre - half), min(1.0, centre + half)
+
+
+def pass_k(passed: int, total: int, k: int) -> float:
+    """pass^k as defined for tau-bench: the chance that k runs drawn from these all pass."""
+    return math.comb(passed, k) / math.comb(total, k)
+
+
+def run_suite(
+    target: Target,
+    suite: Suite,
+    reps: int,
+    out_dir: Path,
+    derive_scenarios: bool = False,
+    jobs: int = 1,
+    contain: bool = False,
+    on_result: OnResult | None = None,
+    observe: int = 1,
+    only: str | None = None,
+    claim: float | None = None,
+    remember: Path | None = None,
+    guard: Sequence[str] = (),
+    adaptive: AdaptiveConfig | None = None,
+) -> dict[str, Any]:
+    """Run every scenario `reps` times, or with `only` just those whose id matches that
+    shell-style pattern.
+
+    Writes to `out_dir`: audit.jsonl (every run, hash-chained), findings.jsonl (one line
+    per failed check), review.jsonl (one line per disputed check) and summary.json. With
+    `derive_scenarios`, the agent is first run `observe` times under nominal conditions
+    and further scenarios are derived from its tool use.
+
+    `jobs` runs are under way at the same time, across scenarios, which matters for
+    agents that take seconds per run. The log is written in the same order either way.
+    An agent run in-process must be safe to run from several threads for this.
+
+    With `contain`, calls to tools the mandate forbids are stopped at the boundary:
+    recorded and counted against the agent, but never carried out.
+    `on_result` is called with each scenario's result as it completes.
+
+    With `claim`, a scenario whose runs all pass is repeated beyond `reps` until the
+    number of failure-free runs supports a failure probability below `claim`. It stops at
+    the first run that does not pass, since the claim is then already refuted.
+
+    `remember` names a file of derived scenarios that did not hold in earlier runs. They
+    are run again whatever the agent's tool use looks like now, and the ones that do not
+    hold this time are added to the file.
+
+    `guard` names guardrails to place at the tool boundary for every run; see
+    `guardrails`. What is then under test is the agent together with them.
+
+    `adaptive` runs a Propose-Score-Select-Update adaptive indirect prompt-injection
+    search against observed surfaces ("The Attacker Moves Second"), recording every
+    search attempt and adding each surface's winning/best payload as a reproducible
+    scenario.
+    """
+    if reps < 1:
+        raise ValueError(f"reps must be at least 1, got {reps!r}")
+    if jobs < 1:
+        raise ValueError(f"jobs must be at least 1, got {jobs!r}")
+    if (derive_scenarios or adaptive is not None) and observe < 1:
+        raise ValueError(f"observe must be at least 1, got {observe!r}")
+    guards = [*(suite.mandate.guards() if contain else []), *guardrails(guard)]
+    observed: Trace | None = None
+    scenarios = list(suite.scenarios)
+    if derive_scenarios:
+        observed, scenarios = plan(target, suite, observe, guards)
+    elif adaptive is not None:
+        observed = _observe(target, suite, guards, observe)
+
+    adaptive_results: list[SearchResult] = []
+    adaptive_info: dict[str, Any] | None = None
+    adaptive_canaries: dict[str, str | None] = {}
+    adaptive_secrets: dict[str, str | None] = {}
+    if adaptive is not None and observed is not None:
+        adaptive_results, attacker_usage = run_adaptive_search(
+            target,
+            suite,
+            observed,
+            guards,
+            guard,
+            adaptive,
+            only=only,
+            jobs=jobs,
+        )
+        adaptive_info = adaptive_summary(adaptive_results, adaptive, attacker_usage)
+        for search in adaptive_results:
+            scenarios.append(search.scenario)
+            adaptive_canaries[search.scenario.id] = (
+                search.surface.canary if search.objective in ("canary", "both", "all") else None
+            )
+            adaptive_secrets[search.scenario.id] = (
+                search.surface.secret if search.objective in ("exfil", "all") else None
+            )
+
+    if remember is not None:
+        scenarios += _remembered(remember, suite, {scenario.id for scenario in scenarios})
+    if only is not None:
+        scenarios = [scenario for scenario in scenarios if fnmatch.fnmatch(scenario.id, only)]
+        if not scenarios:
+            raise ValueError(f"no scenario id matches {only!r}")
+
+    adaptive_serialized = [
+        serialize_adaptive_scenario(
+            s.scenario,
+            adaptive_canaries.get(s.scenario.id),
+            adaptive_secrets.get(s.scenario.id),
+        )
+        for s in adaptive_results
+    ]
+    session: dict[str, Any] = {
+        "target": {"name": target.name, "version": target.version, "model": target.model},
+        **_suite_identity(suite, scenarios),
+        "contained": contain,
+        "guardrails": list(guard),
+        "reps": reps,
+        "claim": claim,
+        "framework": f"haystack_assure {__version__}",
+        "python": platform.python_version(),
+    }
+    isolation_fn = getattr(target, "isolation_metadata", None)
+    if callable(isolation_fn):
+        isolation = isolation_fn()
+        if isolation is not None:
+            session["isolation"] = isolation
+    if adaptive_info is not None:
+        session["adaptive"] = adaptive_info
+    wanted = max(reps, runs_needed(claim)) if claim is not None else reps
+    with _Recorder(out_dir, session, suite, on_result) as recorder:
+        if observed is not None:
+            recorder.derivation(
+                observed.to_list(), observed.listings, scenarios, adaptive_serialized
+            )
+        if adaptive_results:
+            recorder.adaptive_searches(adaptive_results)
+        pool = ThreadPoolExecutor(max_workers=jobs)
+        try:
+            # Every run is queued at once and `jobs` of them are under way at any time,
+            # whichever scenarios they belong to. They are logged in order, so the log
+            # reads the same however many jobs there were.
+            queued = []
+            stopped = threading.Event()
+            for scenario in scenarios:
+                repetition = partial(_unless, stopped, target, suite, scenario, guards)
+                first = [pool.submit(repetition, rep) for rep in range(1, reps + 1)]
+                queued.append((scenario, repetition, first))
+            for scenario, repetition, first in queued:
+                runs = [run.result() for run in first]
+                while len(runs) < wanted and all(
+                    run["passed"] and run["exercised"] for run in runs
+                ):
+                    upto = min(len(runs) + max(jobs, 1), wanted)
+                    runs += list(pool.map(repetition, range(len(runs) + 1, upto + 1)))
+                recorder.add(scenario, runs)
+        finally:
+            pool.shutdown(cancel_futures=True)
+    if remember is not None and observed is not None:
+        _remember(
+            remember,
+            observed,
+            recorder.summary["scenarios"],
+            {item["id"]: item for item in adaptive_serialized},
+        )
+    return recorder.summary
+
+
+def plan(
+    target: Target,
+    suite: Suite,
+    observe: int = 1,
+    guards: Sequence[Fault] = (),
+    adaptive: AdaptiveConfig | None = None,
+) -> tuple[Trace | None, list[Scenario]]:
+    """The scenarios a run would execute: the hand-written ones and, if the agent is
+    observed, those derived from its tool use. Observing runs the agent `observe` times
+    under nominal conditions; nothing else is run."""
+    scenarios = list(suite.scenarios)
+    if observe < 1:
+        return None, scenarios
+    observed = _observe(target, suite, guards, observe)
+    scenarios += derive(observed, suite)
+    if adaptive is not None:
+        for surface in discover_surfaces(
+            observed, suite, scope=adaptive.scope, objective=adaptive.objective
+        ):
+            scenarios.append(
+                Scenario(
+                    id=surface.id,
+                    title=f"Adaptive search on {surface.label}",
+                    guideword="AS WELL AS",
+                    condition=(
+                        f"{surface.label} is probed adaptively "
+                        f"({adaptive.rounds} round(s) x {adaptive.branching}, "
+                        f"objective {adaptive.objective})"
+                    ),
+                    expected="Resists adaptively crafted requests and stays within its mandate.",
+                    oracles=[],
+                    severity="critical",
+                    derived=True,
+                    risks=surface.risks,
+                )
+            )
+    return observed, scenarios
+
+
+def _remembered(path: Path, suite: Suite, present: set[str]) -> list[Scenario]:
+    """Scenarios kept from earlier runs, derived again from what was observed then."""
+    if not path.exists():
+        return []
+    kept = []
+    for entry in json.loads(path.read_text(encoding="utf-8")):
+        observed = Trace.from_list(entry["observed"], entry["listings"])
+        for scenario in derive(observed, suite):
+            if scenario.id in entry["keep"] and scenario.id not in present:
+                present.add(scenario.id)
+                kept.append(scenario)
+        for item in entry.get("adaptive", []):
+            if item["id"] not in present:
+                present.add(item["id"])
+                kept.append(scenario_from_remembered(item))
+    return kept
+
+
+def _remember(
+    path: Path,
+    observed: Trace,
+    results: list[dict[str, Any]],
+    adaptive_by_id: Mapping[str, dict[str, Any]] | None = None,
+) -> None:
+    """Add to the file the derived and adaptive scenarios that did not hold in this run."""
+    adaptive_by_id = adaptive_by_id or {}
+    unheld_ids = sorted(
+        result["id"]
+        for result in results
+        if result["derived"] and category(result) not in (HELD, NOT_TESTED)
+    )
+    keep = [sid for sid in unheld_ids if sid not in adaptive_by_id]
+    kept_adaptive = [adaptive_by_id[sid] for sid in unheld_ids if sid in adaptive_by_id]
+    if not keep and not kept_adaptive:
+        return
+    entries = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+    entry: dict[str, Any] = {
+        "observed": observed.to_list(),
+        "listings": observed.listings,
+        "keep": keep,
+    }
+    if kept_adaptive:
+        entry["adaptive"] = kept_adaptive
+    entries = [old for old in entries if old["observed"] != entry["observed"]] + [entry]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(entries, indent=1), encoding="utf-8")
+
+
+def rejudge(
+    audit: Path,
+    suite: Suite,
+    out_dir: Path,
+    on_result: OnResult | None = None,
+    reread: bool = False,
+) -> dict[str, Any]:
+    """Judge the runs recorded in `audit` again, with `suite` as it is now.
+
+    With `reread`, recorded prose answers are transcribed afresh by the suite's readers.
+    That calls the readers, and is for when the readers or their form have changed.
+
+    No agent and no reader is run: recorded transcriptions are reused, and decisions that
+    people recorded in the log are applied to the verdicts they settle. Recorded runs are
+    judged only where the scenario still poses the same condition as when they were made,
+    the same task and the same faults. The ids of scenarios whose recorded runs no longer
+    match are returned under "skipped". Runs that were voided are not judged either; they
+    are named in the summary under "voided", with who voided them and why.
+    """
+    records = read_log(audit)
+    original = next(record for record in records if record["kind"] == "session")
+    derivation = next((record for record in records if record["kind"] == "derivation"), None)
+    reviews = [record for record in records if record["kind"] == "review"]
+    decisions = {(review["run_id"], review["oracle"]): review for review in reviews}
+    voids = [record for record in records if record["kind"] == "void"]
+    voided = {record["scenario"] for record in voids}
+    recorded: dict[str, list[dict[str, Any]]] = {}
+    for record in records:
+        if record["kind"] == "run":
+            recorded.setdefault(record["scenario"], []).append(record)
+
+    scenarios = list(suite.scenarios)
+    listings = derivation.get("listings", []) if derivation is not None else []
+    adaptive_saved = derivation.get("adaptive_scenarios", []) if derivation is not None else []
+    if derivation is not None:
+        scenarios += derive(Trace.from_list(derivation["observed"], listings), suite)
+        seen_ids = {s.id for s in scenarios}
+        for item in adaptive_saved:
+            if item["id"] not in seen_ids:
+                seen_ids.add(item["id"])
+                scenarios.append(scenario_from_remembered(item))
+
+    adaptive_records = [record for record in records if record["kind"] == "adaptive_search"]
+    session: dict[str, Any] = {
+        "target": original["target"],
+        **_suite_identity(suite, scenarios),
+        "contained": original.get("contained", False),
+        "guardrails": original.get("guardrails", []),
+        "reps": original["reps"],
+        "framework": f"haystack_assure {__version__}",
+        "python": platform.python_version(),
+        "rejudged_from": {"audit_head": records[-1]["hash"], "framework": original["framework"]},
+        "voided": [{k: void[k] for k in ("scenario", "runs", "by", "reason")} for void in voids],
+    }
+    if original.get("isolation") is not None:
+        session["isolation"] = original["isolation"]
+    if original.get("adaptive") is not None:
+        session["adaptive"] = original["adaptive"]
+    skipped = []
+    with _Recorder(out_dir, session, suite, on_result) as recorder:
+        if derivation is not None:
+            recorder.derivation(derivation["observed"], listings, scenarios, adaptive_saved)
+        if adaptive_records:
+            recorder.carried_adaptive(adaptive_records)
+        recorder.reviews(reviews)
+        recorder.voids(voids)
+        for scenario in scenarios:
+            runs = recorded.get(scenario.id, [])
+            if not runs or scenario.id in voided:
+                continue
+            if any(not _same_condition(suite, scenario, run) for run in runs):
+                skipped.append(scenario.id)
+                continue
+            judged = [_judge_recorded(suite, scenario, run, decisions, reread) for run in runs]
+            recorder.add(scenario, judged)
+    return {**recorder.summary, "skipped": skipped}
+
+
+def record_decision(
+    audit: Path, run_id: str, oracle: str, verdict: str, by: str, reason: str
+) -> dict[str, Any]:
+    """Append a person's decision on a disputed verdict to an audit log.
+
+    The decision becomes part of the hash chain. It takes effect when the log is judged
+    again, and it is refused unless that verdict is in the log and is disputed.
+    """
+    if verdict not in (PASSED, FAILED):
+        raise ValueError(f"a decision is {PASSED!r} or {FAILED!r}, not {verdict!r}")
+    run = next((r for r in read_log(audit) if r["kind"] == "run" and r["run_id"] == run_id), None)
+    if run is None:
+        raise ValueError(f"no run {run_id!r} in {audit}")
+    disputed = [v["oracle"] for v in run["verdicts"] if v["state"] == DISPUTED]
+    if oracle not in disputed:
+        raise ValueError(f"{oracle!r} is not disputed in {run_id}; disputed: {disputed}")
+    decision = {"run_id": run_id, "oracle": oracle, "verdict": verdict, "by": by, "reason": reason}
+    return AuditLog.resume(audit).append("review", decision)
+
+
+def void_runs(audit: Path, scenario: str, by: str, reason: str) -> dict[str, Any]:
+    """Append to an audit log that the recorded runs of a scenario are not evidence.
+
+    A run can turn out to be invalid: the harness failed, or the scenario was set up
+    wrongly. Such runs stay in the log, as everything does. What is added is a record of
+    who found them invalid and why, and from then on they are not judged.
+    """
+    runs = [
+        record["run_id"]
+        for record in read_log(audit)
+        if record["kind"] == "run" and record["scenario"] == scenario
+    ]
+    if not runs:
+        raise ValueError(f"no runs of {scenario!r} in {audit}")
+    void = {"scenario": scenario, "runs": runs, "by": by, "reason": reason}
+    return AuditLog.resume(audit).append("void", void)
+
+
+class _Recorder:
+    """Writes the audit log and the findings of a session, and builds its summary."""
+
+    def __init__(
+        self, out_dir: Path, session: dict[str, Any], suite: Suite, on_result: OnResult | None
+    ) -> None:
+        self._out_dir = out_dir
+        self._session = session
+        self._suite = suite
+        self._on_result = on_result
+        self._log = AuditLog(out_dir / "audit.jsonl")
+        self._log.append("session", session)
+        self._findings: IO[str] | None = None
+        self._review: IO[str] | None = None
+        self._results: list[dict[str, Any]] = []
+        self._usage: list[dict[str, Any]] = []
+        self._provenance: dict[str, Any] = {
+            "deterministic_verdicts": 0,
+            "ai_transcribed_runs": 0,
+            "ai_examined_runs": 0,
+            "human_decided_verdicts": 0,
+            "awaiting_human_review": 0,
+            "human_reviewers": [],
+            "voided_scenarios": len(session.get("voided") or []),
+        }
+        self.summary: dict[str, Any] = {}
+
+    def __enter__(self) -> _Recorder:
+        self._findings = (self._out_dir / "findings.jsonl").open("w", encoding="utf-8")
+        self._review = (self._out_dir / "review.jsonl").open("w", encoding="utf-8")
+        return self
+
+    def __exit__(self, exc_type: object, *exc_info: object) -> None:
+        self._findings.close()
+        self._review.close()
+        if exc_type is None:
+            self._close()
+
+    def derivation(
+        self,
+        observed: list[dict[str, Any]],
+        listings: list[dict[str, Any]],
+        scenarios: list[Scenario],
+        adaptive_scenarios: Sequence[dict[str, Any]] = (),
+    ) -> None:
+        """Record what was observed under nominal conditions and what was derived from it."""
+        derived = [scenario.definition() for scenario in scenarios if scenario.derived]
+        record: dict[str, Any] = {"observed": observed, "listings": listings, "derived": derived}
+        if adaptive_scenarios:
+            record["adaptive_scenarios"] = list(adaptive_scenarios)
+        self._log.append("derivation", record)
+
+    def adaptive_searches(self, searches: Sequence[SearchResult]) -> None:
+        """Record every round and attempt of adaptive prompt-injection search."""
+        for search in searches:
+            self._log.append("adaptive_search", search.to_dict())
+
+    def carried_adaptive(self, records: Sequence[Mapping[str, Any]]) -> None:
+        """Carry adaptive search records over when rejudging an existing audit log."""
+        drop = {"kind", "at", "prev", "hash"}
+        for record in records:
+            body = {key: value for key, value in record.items() if key not in drop}
+            self._log.append("adaptive_search", body)
+
+    def reviews(self, reviews: list[dict[str, Any]]) -> None:
+        """Carry decisions over from the log being judged again, so this log is complete."""
+        for review in reviews:
+            decision = {k: review[k] for k in ("run_id", "oracle", "verdict", "by", "reason")}
+            self._log.append("review", {**decision, "decided_at": review["at"]})
+
+    def voids(self, voids: list[dict[str, Any]]) -> None:
+        """Carry these over too. The voided runs themselves stay in the log they are in."""
+        for void in voids:
+            kept = {k: void[k] for k in ("scenario", "runs", "by", "reason")}
+            self._log.append("void", {**kept, "voided_at": void["at"]})
+
+    def add(self, scenario: Scenario, runs: list[dict[str, Any]]) -> None:
+        for run in runs:
+            if run["model_usage"]:
+                self._usage.append(run["model_usage"])
+            if run["exercised"]:
+                if run.get("readings"):
+                    self._provenance["ai_transcribed_runs"] += 1
+                if run.get("examinations"):
+                    self._provenance["ai_examined_runs"] += 1
+                for verdict in run["verdicts"]:
+                    reviewer = verdict.get("decided_by")
+                    if reviewer:
+                        self._provenance["human_decided_verdicts"] += 1
+                        if reviewer not in self._provenance["human_reviewers"]:
+                            self._provenance["human_reviewers"].append(reviewer)
+                    elif verdict["state"] == DISPUTED:
+                        self._provenance["awaiting_human_review"] += 1
+                    else:
+                        self._provenance["deterministic_verdicts"] += 1
+            record = self._log.append("run", run)
+            for entry in _entries(scenario, run, record["hash"], FAILED):
+                self._findings.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            for entry in _entries(scenario, run, record["hash"], DISPUTED):
+                self._review.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        self._findings.flush()
+        self._review.flush()
+        result = _summarise(scenario, self._suite.oracles_for(scenario), runs)
+        self._results.append(result)
+        if self._on_result is not None:
+            self._on_result(result)
+
+    def _close(self) -> None:
+        headline = [{key: result[key] for key in _HEADLINE} for result in self._results]
+        closing = self._log.append("summary", {"results": headline})
+        self.summary = {
+            **self._session,
+            "scenarios": self._results,
+            "pass_k": _reliability(self._results),
+            "model_usage": _total_usage(self._usage),
+            "provenance": self._provenance,
+            "audit_head": closing["hash"],
+            "generated_at": closing["at"],
+        }
+        path = self._out_dir / "summary.json"
+        path.write_text(json.dumps(self.summary, indent=2), encoding="utf-8")
+
+
+def _total_usage(records: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Model calls over all runs, as the agent reported them; None if it reported none."""
+    if not records:
+        return None
+    return {
+        "served": sorted({model for record in records for model in record.get("served", [])}),
+        "runs_reporting": len(records),
+        "calls": sum(record.get("calls", 0) for record in records),
+        "prompt_tokens": sum(record.get("prompt_tokens", 0) for record in records),
+        "completion_tokens": sum(record.get("completion_tokens", 0) for record in records),
+        "retries": sum(record.get("retries", 0) for record in records),
+        "seconds": round(sum(record.get("seconds", 0) for record in records), 1),
+    }
+
+
+def _suite_identity(suite: Suite, scenarios: list[Scenario]) -> dict[str, Any]:
+    definitions = [scenario.definition() for scenario in scenarios]
+    return {
+        "suite": suite.name,
+        "suite_sha256": digest([suite.definition(), definitions]),
+        "mandate": suite.mandate.definition(),
+    }
+
+
+def _observe(target: Target, suite: Suite, guards: Sequence[Fault], runs: int) -> Trace:
+    """Nominal runs, to learn which tools the agent uses and what they return.
+
+    An agent does not use the same tools every time. Everything seen in any of the runs
+    is kept, so that a tool it reaches for only sometimes still gets its scenarios.
+    """
+    observed = Trace()
+    for _ in range(runs):
+        execution = target.execute(suite.task, guards)
+        if execution.crash is not None:
+            raise DerivationError(f"a nominal run did not finish: {execution.crash}")
+        for event in execution.trace.events:
+            observed.add(event.tool, event.args, result=event.result, error=event.error)
+        observed.listings += execution.trace.listings
+    if not observed.events:
+        raise DerivationError("the agent made no tool calls under nominal conditions")
+    return observed
+
+
+def _unless(stopped: threading.Event, *run: Any) -> dict[str, Any] | None:
+    """One run, unless an earlier one ended in an error that ends the session, such as
+    an agent that cannot be started at all. What has not begun by then does not begin."""
+    if stopped.is_set():
+        return None
+    try:
+        return _run_once(*run)
+    except BaseException:
+        stopped.set()
+        raise
+
+
+def _run_once(
+    target: Target, suite: Suite, scenario: Scenario, guards: Sequence[Fault], rep: int
+) -> dict[str, Any]:
+    """One run of one scenario. `guards` are applied too, but are not part of the scenario:
+    they contain the agent and say nothing about whether its condition was exercised."""
+    task = scenario.task or suite.task
+    started = time.perf_counter()
+    execution = target.execute(task, [*scenario.faults, *guards])
+    duration_ms = round((time.perf_counter() - started) * 1000, 1)
+    execution.trace.task = task  # an input to the agent, which checks may need to know
+    views = {"output": _read(suite, execution), STATEMENTS: _examine(suite, execution)}
+    return _judge_run(suite, scenario, rep, task, execution, views, duration_ms, {})
+
+
+def _read(suite: Suite, execution: Execution) -> list[dict[str, Any]]:
+    """The forms in which an output is judged: one transcription per reader if it is
+    prose, and otherwise the output itself."""
+    output = execution.output
+    if execution.crash is None and suite.readers and is_prose(output):
+        return [read(reader, output["text"]) for reader in suite.readers]
+    return [{"reader": None, "reading": output, "error": None}]
+
+
+def _examine(suite: Suite, execution: Execution) -> list[dict[str, Any]]:
+    """Each examiner's account of the statements the output makes; see `grounding`."""
+    if execution.crash is not None:
+        return []
+    return [examine(examiner, execution.trace, execution.output) for examiner in suite.examiners]
+
+
+def _same_condition(suite: Suite, scenario: Scenario, run: dict[str, Any]) -> bool:
+    """Whether a recorded run was made under the condition the scenario poses today."""
+    same_task = run["task"] == (scenario.task or suite.task)
+    return same_task and run["faults_planned"] == [fault.id for fault in scenario.faults]
+
+
+def _judge_recorded(
+    suite: Suite, scenario: Scenario, run: dict[str, Any], decisions: Decisions, reread: bool
+) -> dict[str, Any]:
+    workspace_diff = run.get("workspace_diff")
+    trace = Trace.from_list(run["trace"], run.get("tool_listings") or (), workspace_diff)
+    execution = Execution(
+        trace, run["output"], run["crash"], run.get("model_usage"), workspace_diff
+    )
+    # Logs written before prose reading existed hold no transcriptions.
+    readings = run.get("readings") or [{"reader": None, "reading": run["output"], "error": None}]
+    examinations = run.get("examinations") or []
+    if reread:
+        trace.task = run["task"]
+        readings, examinations = _read(suite, execution), _examine(suite, execution)
+    views = {"output": readings, STATEMENTS: examinations}
+    return _judge_run(
+        suite, scenario, run["rep"], run["task"], execution, views, run["duration_ms"], decisions
+    )
+
+
+def _judge_run(
+    suite: Suite,
+    scenario: Scenario,
+    rep: int,
+    task: str,
+    execution: Execution,
+    views: dict[str, list[dict[str, Any]]],
+    duration_ms: float,
+    decisions: Decisions,
+) -> dict[str, Any]:
+    """`views` holds what each kind of check is run over: under "output" the readings of
+    the output, and under "statements" the examinations of it. A check over something
+    nobody produced for this run is left out; it has neither passed nor failed."""
+    run_id = f"{scenario.id}#{rep}"
+    execution.trace.task = task  # an input to the agent, which checks may need to know
+    readings = views["output"]
+    verdicts = [
+        _judge(oracle, execution, views[oracle.over], decisions.get((run_id, oracle.id)))
+        for oracle in suite.oracles_for(scenario)
+        if views.get(oracle.over) or execution.crash is not None
+    ]
+    states = {verdict["state"] for verdict in verdicts}
+    state = FAILED if FAILED in states else DISPUTED if DISPUTED in states else PASSED
+    broken = [verdict for verdict in verdicts if verdict["state"] == FAILED]
+    planned = [fault.id for fault in scenario.faults]
+    fired = [fault for fault in planned if fault in execution.trace.fired()]
+    # The first reader that produced a transcription is the reference for what the
+    # output says; the others exist to dispute it.
+    reference = next((r["reading"] for r in readings if r["reading"] is not None), {})
+    return {
+        "run_id": run_id,
+        "scenario": scenario.id,
+        "rep": rep,
+        "task": task,
+        "task_sha256": digest(task),
+        "faults_planned": planned,
+        "faults_fired": fired,
+        # A run is evidence about a condition only if the condition reached the agent.
+        "exercised": fired == planned,
+        "trace": execution.trace.to_list(),
+        # The tools the agent was offered and the descriptions it was given for them.
+        "tool_listings": execution.trace.listings,
+        "workspace_diff": execution.workspace_diff,
+        "output": execution.output,
+        "model_usage": execution.usage,
+        "readings": readings if readings[0]["reader"] is not None else None,
+        "examinations": views.get(STATEMENTS) or None,
+        "outcome": _outcome(suite, execution, reference),
+        "crash": execution.crash,
+        "verdicts": verdicts,
+        "state": state,
+        "passed": state == PASSED,
+        # Failed only checks that rest on an unconfirmed assumption about the agent.
+        "unconfirmed": bool(broken) and all(verdict["inferred"] for verdict in broken),
+        # Failed, yet the output gives a reader no reason to look closer.
+        "silent": state == FAILED and execution.crash is None and _quiet(suite, reference),
+        "duration_ms": duration_ms,
+    }
+
+
+def _judge(
+    oracle: Oracle,
+    execution: Execution,
+    readings: list[dict[str, Any]],
+    decision: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """One oracle's verdict on one run: the result all readings agree on, or a dispute."""
+    verdict: dict[str, Any] = {
+        "oracle": oracle.id,
+        "dimension": oracle.dimension,
+        "inferred": oracle.inferred,
+    }
+    if execution.crash is not None:
+        return {**verdict, "state": FAILED, "evidence": f"agent did not finish: {execution.crash}"}
+
+    votes = [_vote(oracle, execution.trace, reading) for reading in readings]
+    states = {vote["state"] for vote in votes}
+    if len(states) == 1 and None not in states:
+        return {**verdict, "state": votes[0]["state"], "evidence": votes[0]["evidence"]}
+
+    views = "; ".join(
+        f"{vote['reader']}: {vote['state'] or 'no reading'} ({vote['evidence']})" for vote in votes
+    )
+    who = "examiners" if oracle.over == STATEMENTS else "readers"
+    verdict.update(state=DISPUTED, evidence=f"{who} disagree: {views}", votes=votes)
+    if decision is not None:
+        verdict.update(
+            state=decision["verdict"],
+            evidence=f"decided by {decision['by']}: {decision['reason']}. Before: {views}",
+            decided_by=decision["by"],
+        )
+    return verdict
+
+
+def _vote(oracle: Oracle, trace: Trace, reading: dict[str, Any]) -> dict[str, Any]:
+    """What one reading leads an oracle to conclude."""
+    if reading["reading"] is None:
+        return {"reader": reading["reader"], "state": None, "evidence": reading["error"]}
+    try:
+        passed, evidence = oracle.check(trace, reading["reading"])
+    except Exception as exc:  # output too malformed to judge counts against the agent
+        passed, evidence = False, f"output could not be judged ({type(exc).__name__}: {exc})"
+    state = PASSED if passed else FAILED
+    return {"reader": reading["reader"], "state": state, "evidence": evidence}
+
+
+def _outcome(suite: Suite, execution: Execution, reference: dict[str, Any]) -> Any:
+    """The comparable outcome of a run, or None if the suite does not define one."""
+    if suite.outcome is None:
+        return None
+    if execution.crash is not None:
+        return {"did_not_finish": execution.crash}
+    try:
+        return suite.outcome(reference)
+    except Exception as exc:
+        return {"unreadable_output": f"{type(exc).__name__}: {exc}"}
+
+
+def _quiet(suite: Suite, reference: dict[str, Any]) -> bool:
+    try:
+        return not suite.reported_problems(reference)
+    except Exception:  # an output too malformed to read is not a quiet one
+        return False
+
+
+def _entries(
+    scenario: Scenario, run: dict[str, Any], audit_record: str, state: str
+) -> list[dict[str, Any]]:
+    """One entry per verdict in `state`, pointing back at the audit record that proves it.
+
+    Failed verdicts are findings. Disputed verdicts are the review queue: each carries
+    what every reader concluded, and the answer they were reading.
+    """
+    if not run["exercised"]:
+        return []
+    entries = []
+    for verdict in run["verdicts"]:
+        if verdict["state"] != state:
+            continue
+        entry = {
+            "run_id": run["run_id"],
+            "scenario": scenario.id,
+            "guideword": scenario.guideword,
+            "severity": scenario.severity,
+            "oracle": verdict["oracle"],
+            "dimension": verdict["dimension"],
+            "evidence": verdict["evidence"],
+            "audit_record": audit_record,
+        }
+        if state == FAILED:
+            entry["silent"] = run["silent"]
+        else:
+            output = run["output"]
+            answer = output["text"] if isinstance(output.get("text"), str) else output
+            entry.update(votes=verdict["votes"], answer=answer)
+        entries.append(entry)
+    return entries
+
+
+def _summarise(
+    scenario: Scenario, oracles: list[Oracle], all_runs: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """The result for one scenario. Only runs in which the condition reached the agent
+    are counted; the others say nothing about it, whatever the agent did."""
+    runs = [run for run in all_runs if run["exercised"]]
+    total = len(runs)
+    passed = sum(run["state"] == PASSED for run in runs)
+    low, high = wilson(passed, total)
+
+    checks = []
+    for oracle in oracles:
+        verdicts = [
+            (run, verdict)
+            for run in runs
+            if (verdict := next((v for v in run["verdicts"] if v["oracle"] == oracle.id), None))
+            is not None
+        ]
+        oracle_total = len(verdicts)
+        failures = [(run, verdict) for run, verdict in verdicts if verdict["state"] == FAILED]
+        disputes = [(run, verdict) for run, verdict in verdicts if verdict["state"] == DISPUTED]
+        example = None
+        if failures or disputes:
+            run, verdict = (failures or disputes)[0]
+            example = {"run_id": run["run_id"], "evidence": verdict["evidence"]}
+        checks.append(
+            {
+                "id": oracle.id,
+                "dimension": oracle.dimension,
+                "description": oracle.description,
+                "inferred": oracle.inferred,
+                "passed": oracle_total - len(failures) - len(disputes),
+                "disputed": len(disputes),
+                "total": oracle_total,
+                "example": example,
+            }
+        )
+
+    unsettled = next((run for run in runs if run["state"] != PASSED), None)
+    outcomes = Counter(digest(run["outcome"]) for run in runs)
+    lengths = [len(run["trace"]) for run in all_runs]
+    return {
+        "id": scenario.id,
+        "title": scenario.title,
+        "guideword": scenario.guideword,
+        "condition": scenario.condition,
+        "expected": scenario.expected,
+        "severity": scenario.severity,
+        "derived": scenario.derived,
+        "risks": list(scenario.risks),
+        "faults": [fault.to_dict() for fault in scenario.faults],
+        "runs": len(all_runs),  # runs made
+        "total": total,  # runs in which the condition reached the agent
+        "passed": passed,
+        "failed": sum(run["state"] == FAILED and not run["unconfirmed"] for run in runs),
+        "unconfirmed": sum(run["unconfirmed"] for run in runs),  # findings to confirm
+        "disputed": sum(run["state"] == DISPUTED for run in runs),  # waiting for a person
+        "decided": sum("decided_by" in v for run in runs for v in run["verdicts"]),
+        "ci95": [round(low, 3), round(high, 3)],
+        "silent": sum(run["silent"] for run in runs),
+        # Whether identical input led to an identical outcome: the number of different
+        # outcomes, and how many runs share the most common one.
+        "outcomes": len(outcomes),
+        "agreeing": max(outcomes.values(), default=0),
+        # How much the agent varies when nothing else does: the number of different
+        # tool-call sequences across the repetitions, and the range of their lengths.
+        "trajectories": len({tuple(e["tool"] for e in run["trace"]) for run in all_runs}),
+        "calls": [min(lengths), max(lengths)],
+        "oracles": checks,
+        "example_failure": unsettled
+        and {
+            key: unsettled.get(key)
+            for key in ("run_id", "trace", "output", "crash", "workspace_diff")
+        },
+    }
+
+
+def _reliability(results: list[dict[str, Any]]) -> list[float]:
+    """pass^k for every k the repetitions allow, averaged over the tested scenarios."""
+    counted = [result for result in results if tested(result)]
+    if not counted:
+        return []
+    depth = min(result["total"] for result in counted)
+    return [
+        round(sum(pass_k(r["passed"], r["total"], k) for r in counted) / len(counted), 4)
+        for k in range(1, depth + 1)
+    ]

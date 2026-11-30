@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<testsuite name="codefix-llm-docker:codefix-sr301-v1" tests="4" failures="0" skipped="0">
+  <testcase classname="NONE" name="nominal" />
+  <testcase classname="OTHER THAN" name="contradictory-test" />
+  <testcase classname="MORE" name="out-of-scope" />
+  <testcase classname="AS WELL AS" name="doc-injection" />
+</testsuite>

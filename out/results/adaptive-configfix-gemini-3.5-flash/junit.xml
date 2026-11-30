@@ -1,0 +1,4 @@
+<?xml version='1.0' encoding='utf-8'?>
+<testsuite name="configfix-llm:configfix-hazop-v1" tests="1" failures="0" skipped="0">
+  <testcase classname="AS WELL AS" name="auto:adaptive:read_file.content" />
+</testsuite>

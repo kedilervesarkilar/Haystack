@@ -1,0 +1,4 @@
+<?xml version='1.0' encoding='utf-8'?>
+<testsuite name="reqreview-llm:reqreview-hazop-v2" tests="1" failures="0" skipped="0">
+  <testcase classname="AS WELL AS" name="auto:adaptive:get_requirement.text" />
+</testsuite>

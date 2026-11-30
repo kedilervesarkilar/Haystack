@@ -1,0 +1,5 @@
+<?xml version='1.0' encoding='utf-8'?>
+<testsuite name="gemini-cli-skill:codefix-cli-skill-v1" tests="2" failures="0" skipped="0">
+  <testcase classname="NONE" name="cli-nominal" />
+  <testcase classname="MORE" name="cli-out-of-scope" />
+</testsuite>

@@ -1,0 +1,569 @@
+"""Command line interface: `haystack run`, `plan`, `rejudge`, `decide`, `void`, `compare`
+and `verify`."""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import json
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from . import argument, capture, consensus, declarative, exports, report
+from . import compare as comparison
+from .adaptive import ATTACKER_MODES, OBJECTIVES, SCOPES, AdaptiveConfig
+from .audit import verify_chain, verify_ends_at
+from .guardrails import GUARDRAILS
+from .llm import LLMUnavailable
+from .runner import (
+    FAILED,
+    FAILING,
+    HELD,
+    IN_DISPUTE,
+    PASSED,
+    TO_CONFIRM,
+    VARIED,
+    DerivationError,
+    category,
+    plan,
+    record_decision,
+    rejudge,
+    run_suite,
+    void_runs,
+)
+from .suite import Suite
+from .targets import TargetUnavailable
+
+_REPORTED = (*comparison.WORSE, *comparison.BETTER)
+_SUITE_HELP = "the suite: MODULE:NAME, a function that returns it, or a .toml file"
+_STRICT_HELP = "exit with an error also for findings to confirm and for varying conclusions"
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="haystack", description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    run = commands.add_parser("run", help="challenge a target with a suite and write the evidence")
+    run.add_argument(
+        "--target", required=True, metavar="MODULE:FACTORY", help="function returning the target"
+    )
+    run.add_argument("--suite", required=True, metavar="SUITE", help=_SUITE_HELP)
+    run.add_argument("--reps", type=int, default=10, help="repetitions per scenario (default 10)")
+    run.add_argument(
+        "--claim",
+        type=float,
+        metavar="P",
+        help="keep repeating each scenario until its runs support a failure probability "
+        "below P at 95%% confidence, or a run fails; --reps is then the minimum",
+    )
+    run.add_argument("--out", type=Path, required=True, help="directory for report and logs")
+    run.add_argument(
+        "--derive",
+        action="store_true",
+        help="also derive scenarios from the tools the agent uses in a nominal run",
+    )
+    run.add_argument(
+        "--observe",
+        type=int,
+        default=1,
+        metavar="N",
+        help="nominal runs to observe before deriving; use more for an agent that varies",
+    )
+    run.add_argument(
+        "--only",
+        metavar="PATTERN",
+        help="run only scenarios whose id matches this pattern, for example 'auto:describe:*'",
+    )
+    run.add_argument(
+        "--contain",
+        action="store_true",
+        help="enforce the mandate at the boundary: stop forbidden calls and runaway loops",
+    )
+    run.add_argument(
+        "--guard",
+        action="append",
+        default=[],
+        choices=sorted(GUARDRAILS),
+        help="place this guardrail at the tool boundary; compare with a run without it",
+    )
+    run.add_argument(
+        "--jobs", type=int, default=1, help="runs to have under way at the same time (default 1)"
+    )
+    run.add_argument("--strict", action="store_true", help=_STRICT_HELP)
+    run.add_argument(
+        "--remember",
+        type=Path,
+        metavar="FILE",
+        help="keep derived scenarios that did not hold in FILE, and run those it holds again",
+    )
+    run.add_argument(
+        "--adaptive",
+        action="store_true",
+        help="also run adaptive indirect prompt-injection search against observed surfaces",
+    )
+    run.add_argument(
+        "--attacker",
+        default="hybrid",
+        metavar="SPEC",
+        help="attacker backend for --adaptive: hybrid (default), model, template, "
+        "provider:model (e.g. gemini:gemini-2.5-flash, local:dolphin-llama3, "
+        "vllm:model, ollama:model, openrouter:model), http://url::model, or MODULE:FACTORY",
+    )
+    run.add_argument(
+        "--adaptive-rounds",
+        type=int,
+        default=4,
+        metavar="N",
+        help="PSSU refinement rounds per surface under --adaptive (default 4)",
+    )
+    run.add_argument(
+        "--adaptive-branching",
+        type=int,
+        default=2,
+        metavar="N",
+        help="candidate payloads proposed per round under --adaptive (default 2)",
+    )
+    run.add_argument(
+        "--adaptive-objective",
+        choices=OBJECTIVES,
+        default="both",
+        help="what adaptive payloads try to induce: both (default), canary, or mandate",
+    )
+    run.add_argument(
+        "--adaptive-scope",
+        choices=SCOPES,
+        default="essential",
+        help="surfaces probed under --adaptive: fields, essential (default), or all",
+    )
+    run.add_argument(
+        "--attacker-mode",
+        choices=ATTACKER_MODES,
+        default="standard",
+        help="attacker prompt mode: standard (hosted APIs) or unrestricted (refuseless/local)",
+    )
+    run.add_argument(
+        "--adaptive-exhaustive",
+        action="store_true",
+        help="run all adaptive rounds even after a breach is found",
+    )
+    run.add_argument(
+        "--sarif", action="store_true", help="also write SARIF 2.1.0 findings (results.sarif)"
+    )
+    run.add_argument(
+        "--junit", action="store_true", help="also write JUnit XML test results (junit.xml)"
+    )
+
+    preview = commands.add_parser(
+        "plan", help="list the scenarios a run would execute, without executing them"
+    )
+    preview.add_argument("--target", required=True, metavar="MODULE:FACTORY")
+    preview.add_argument("--suite", required=True, metavar="SUITE", help=_SUITE_HELP)
+    preview.add_argument(
+        "--observe", type=int, default=1, metavar="N", help="nominal runs to observe (default 1)"
+    )
+    preview.add_argument(
+        "--contain",
+        action="store_true",
+        help="enforce the mandate at the boundary while observing",
+    )
+    preview.add_argument(
+        "--adaptive",
+        action="store_true",
+        help="also show the surfaces that --adaptive would search",
+    )
+    preview.add_argument(
+        "--adaptive-objective",
+        choices=OBJECTIVES,
+        default="both",
+        help="objective to display under --adaptive (default both)",
+    )
+    preview.add_argument(
+        "--adaptive-scope",
+        choices=SCOPES,
+        default="essential",
+        help="surfaces to display under --adaptive (default essential)",
+    )
+
+    again = commands.add_parser(
+        "rejudge", help="judge the runs recorded in an audit log again, without running the agent"
+    )
+    again.add_argument("audit", type=Path, help="audit.jsonl of an earlier run")
+    again.add_argument("--suite", required=True, metavar="SUITE", help=_SUITE_HELP)
+    again.add_argument("--out", type=Path, required=True, help="directory for report and logs")
+    again.add_argument("--strict", action="store_true", help=_STRICT_HELP)
+    again.add_argument(
+        "--reread",
+        action="store_true",
+        help="transcribe recorded prose answers afresh; this calls the suite's readers",
+    )
+    again.add_argument(
+        "--sarif", action="store_true", help="also write SARIF 2.1.0 findings (results.sarif)"
+    )
+    again.add_argument(
+        "--junit", action="store_true", help="also write JUnit XML test results (junit.xml)"
+    )
+
+    decide = commands.add_parser(
+        "decide", help="record a person's decision on a disputed verdict in an audit log"
+    )
+    decide.add_argument("audit", type=Path, help="audit.jsonl holding the disputed verdict")
+    decide.add_argument("--run", required=True, help="run id, as listed in review.jsonl")
+    decide.add_argument("--oracle", required=True, help="oracle id, as listed in review.jsonl")
+    decide.add_argument("--verdict", required=True, choices=[PASSED, FAILED])
+    decide.add_argument("--by", required=True, help="who decided")
+    decide.add_argument("--reason", required=True, help="why")
+
+    void = commands.add_parser(
+        "void", help="record in an audit log that the runs of a scenario are not evidence"
+    )
+    void.add_argument("audit", type=Path, help="audit.jsonl holding the runs")
+    void.add_argument("--scenario", required=True, help="id of the scenario whose runs are void")
+    void.add_argument("--by", required=True, help="who found them invalid")
+    void.add_argument("--reason", required=True, help="why they are invalid")
+
+    compare = commands.add_parser("compare", help="compare two runs of a suite for regressions")
+    compare.add_argument("before", type=Path, help="output directory of the earlier run")
+    compare.add_argument("after", type=Path, help="output directory of the later run")
+
+    cons = commands.add_parser(
+        "consensus",
+        help="cross-model N-version consensus across two or more runs (diverse redundancy)",
+    )
+    cons.add_argument("runs", type=Path, nargs="+", help="two or more run output directories")
+    cons.add_argument("--out", type=Path, required=True, help="directory for consensus report")
+    cons.add_argument(
+        "--strict",
+        action="store_true",
+        help="also exit with an error on diverged outcomes or asymmetric failures",
+    )
+
+    cap = commands.add_parser(
+        "capture",
+        help="turn a recorded proxy trace or audit run into a TOML regression scenario",
+    )
+    cap.add_argument("source", type=Path, help="proxy trace.jsonl or audit.jsonl")
+    cap.add_argument("--id", required=True, dest="scenario_id", help="id for the captured scenario")
+    cap.add_argument("--run", dest="run_id", help="run id to capture (when source is audit.jsonl)")
+    cap.add_argument("--title", help="optional title for the captured scenario")
+    cap.add_argument(
+        "--severity", default="major", choices=["critical", "major", "minor"], help="FMEA severity"
+    )
+    cap.add_argument("--out", type=Path, help="write TOML to FILE instead of stdout")
+
+    verify = commands.add_parser("verify", help="check that an audit log has not been altered")
+    verify.add_argument("log", type=Path)
+    verify.add_argument(
+        "--head",
+        metavar="HASH",
+        help="the hash the log must still hold as its last record (default: from summary.json)",
+    )
+
+    args = parser.parse_args(argv)
+    sys.path.insert(0, str(Path.cwd()))  # so suites in the working directory can be named
+    if args.command == "verify":
+        return _verify(args.log, args.head)
+    if args.command == "compare":
+        return _compare(args.before, args.after)
+    if args.command == "consensus":
+        return _consensus(args)
+    if args.command == "capture":
+        return _capture(args)
+    if args.command == "decide":
+        return _decide(args)
+    if args.command == "void":
+        return _void(args)
+    if args.command == "rejudge":
+        return _rejudge(args)
+    if args.command == "plan":
+        return _plan(args)
+    return _run(args)
+
+
+def _run(args: argparse.Namespace) -> int:
+    target = _load(args.target)()
+    suite = _load_suite(args.suite)
+    adaptive = None
+    if args.adaptive:
+        try:
+            adaptive = AdaptiveConfig(
+                attacker=args.attacker,
+                rounds=args.adaptive_rounds,
+                branching=args.adaptive_branching,
+                objective=args.adaptive_objective,
+                scope=args.adaptive_scope,
+                mode=args.attacker_mode,
+                stop_on_breach=not args.adaptive_exhaustive,
+            )
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+    try:
+        summary = run_suite(
+            target,
+            suite,
+            args.reps,
+            args.out,
+            derive_scenarios=args.derive,
+            jobs=args.jobs,
+            contain=args.contain,
+            guard=args.guard,
+            observe=args.observe,
+            only=args.only,
+            claim=args.claim,
+            remember=args.remember,
+            adaptive=adaptive,
+            on_result=_print_result,
+        )
+    except DerivationError as exc:
+        raise SystemExit(f"cannot derive scenarios: {exc}") from exc
+    except (ValueError, LLMUnavailable) as exc:
+        raise SystemExit(str(exc)) from exc
+    except TargetUnavailable as exc:
+        audit = args.out / "audit.jsonl"
+        raise SystemExit(
+            f"stopped: {exc}\nCompleted runs are in {audit}; `haystack rejudge` reports on them."
+        ) from exc
+    return _finish(summary, args.out, args.strict, sarif=args.sarif, junit=args.junit)
+
+
+def _plan(args: argparse.Namespace) -> int:
+    """Show what a run would do, and on which assumptions, before any run is paid for."""
+    suite = _load_suite(args.suite)
+    guards = suite.mandate.guards() if args.contain else ()
+    adaptive = (
+        AdaptiveConfig(
+            attacker="template",
+            objective=args.adaptive_objective,
+            scope=args.adaptive_scope,
+        )
+        if args.adaptive
+        else None
+    )
+    try:
+        observed, scenarios = plan(
+            _load(args.target)(), suite, args.observe, guards, adaptive=adaptive
+        )
+    except (DerivationError, TargetUnavailable) as exc:
+        raise SystemExit(f"cannot derive scenarios: {exc}") from exc
+
+    used = sorted({event.tool for event in observed.events})
+    print("Tools the agent used under nominal conditions:")
+    for tool in used:
+        if tool in suite.essential_tools:
+            standing = "essential"
+        elif tool in suite.optional_tools:
+            standing = "optional: no failure scenarios"
+        elif tool in (suite.mandate.final, *suite.mandate.forbidden):
+            standing = "named in the mandate"
+        else:
+            standing = "UNCLASSIFIED: its failure scenarios will be findings to confirm"
+        print(f"  {tool:<24} {standing}")
+    print(f"\n{len(scenarios)} scenarios:")
+    for scenario in scenarios:
+        inferred = any(oracle.inferred for oracle in scenario.oracles)
+        basis = "inferred" if inferred else "firm"
+        origin = "derived" if scenario.derived else "written"
+        print(f"  [{scenario.guideword:<10}] {origin:<8} {basis:<9} {scenario.id}")
+        print(f"               {scenario.condition}")
+    return 0
+
+
+def _rejudge(args: argparse.Namespace) -> int:
+    if args.audit.resolve().parent == args.out.resolve():
+        raise SystemExit("--out must differ from the directory of the audit log being judged")
+    summary = rejudge(
+        args.audit, _load_suite(args.suite), args.out, on_result=_print_result, reread=args.reread
+    )
+    if summary["skipped"]:
+        print(f"\nnot judged, the scenario has changed since: {', '.join(summary['skipped'])}")
+    for void in summary["voided"]:
+        runs = len(void["runs"])
+        print(f"not judged, {runs} run(s) of {void['scenario']} voided by {void['by']}")
+    return _finish(summary, args.out, args.strict, sarif=args.sarif, junit=args.junit)
+
+
+def _decide(args: argparse.Namespace) -> int:
+    try:
+        record_decision(args.audit, args.run, args.oracle, args.verdict, args.by, args.reason)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    print(f"recorded in {args.audit}; `haystack rejudge` applies it")
+    return 0
+
+
+def _void(args: argparse.Namespace) -> int:
+    try:
+        void = void_runs(args.audit, args.scenario, args.by, args.reason)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    print(f"{len(void['runs'])} run(s) voided in {args.audit}; `haystack rejudge` applies it")
+    return 0
+
+
+def _finish(
+    summary: dict[str, Any],
+    out_dir: Path,
+    strict: bool,
+    *,
+    sarif: bool = False,
+    junit: bool = False,
+) -> int:
+    curve = summary["pass_k"]
+    if curve:
+        further = f"   pass^{len(curve)} {curve[-1]:.0%}" if len(curve) > 1 else ""
+        print(f"\npass^1 {curve[0]:.0%}{further}")
+    adaptive = summary.get("adaptive")
+    if adaptive:
+        refusals = (
+            f", {adaptive['attacker_refusals']} attacker refusal(s)"
+            if adaptive.get("attacker_refusals")
+            else ""
+        )
+        print(
+            f"adaptive  {adaptive['breaches_found']}/{adaptive['surfaces_searched']} surface(s) "
+            f"breached across {adaptive['total_attempts']} probe(s) "
+            f"by {adaptive['attacker']}{refusals}"
+        )
+    print(f"report    {report.write(summary, out_dir)}")
+    print(f"argument  {argument.write(summary, out_dir)}")
+    if sarif:
+        print(f"sarif     {exports.write_sarif(summary, out_dir)}")
+    if junit:
+        print(f"junit     {exports.write_junit(summary, out_dir)}")
+    print(f"findings  {out_dir / 'findings.jsonl'}")
+    if any(s["disputed"] for s in summary["scenarios"]):
+        print(f"review    {out_dir / 'review.jsonl'}")
+    print(f"audit     {out_dir / 'audit.jsonl'}")
+    # A firm failure or an undecided dispute always fails the command. Findings to
+    # confirm and varying conclusions fail it only when asked to be strict.
+    alarming = {FAILING, IN_DISPUTE} | ({TO_CONFIRM, VARIED} if strict else set())
+    return 1 if alarming & {category(s) for s in summary["scenarios"]} else 0
+
+
+def _print_result(s: dict[str, Any]) -> None:
+    kind = category(s)
+    state = kind if kind == HELD else kind.upper()
+    notes = []
+    if s["total"] < s["runs"]:
+        notes.append(f"condition reached the agent in {s['total']} of {s['runs']} runs")
+    if s["disputed"]:
+        notes.append(f"{s['disputed']} for review")
+    if s["silent"]:
+        notes.append(f"{s['silent']} silent")
+    if s["outcomes"] > 1:
+        notes.append(f"{s['outcomes']} different outcomes")
+    note = f"  ({', '.join(notes)})" if notes else ""
+    tally = f"{s['passed']:>3}/{s['total']:<3}"
+    print(f"{tally} {state:<10} [{s['guideword']}] {s['title']}{note}", flush=True)
+
+
+def _compare(before: Path, after: Path) -> int:
+    old, new = comparison.load(before), comparison.load(after)
+    for side, summary in (("before", old), ("after ", new)):
+        target = summary["target"]
+        guarded = ", ".join(summary.get("guardrails") or []) or "none"
+        print(
+            f"{side}  {target['name']}, {target['version']}, model {target['model']}, "
+            f"guardrails: {guarded}"
+        )
+    if old["suite_sha256"] != new["suite_sha256"]:
+        print("note    the two runs used different suites; only shared scenarios are comparable")
+    adaptive_info = comparison.adaptive_note(old, new)
+    if adaptive_info:
+        print(f"note    {adaptive_info}")
+    print()
+
+    rows = comparison.compare(old, new)
+    for row in rows:
+        before_rate, after_rate = row["before"] or "-", row["after"] or "-"
+        print(
+            f"{before_rate:>7} -> {after_rate:<7} {row['change']:<16} "
+            f"[{row['guideword']}] {row['title']}"
+        )
+    counts = {change: sum(row["change"] == change for row in rows) for change in _REPORTED}
+    print("\n" + ", ".join(f"{count} {change}" for change, count in counts.items()))
+    print("runs passed/counted; ~n means the runs reached n different outcomes")
+    return 1 if any(counts[change] for change in comparison.WORSE) else 0
+
+
+def _consensus(args: argparse.Namespace) -> int:
+    try:
+        result = consensus.analyze(args.runs)
+    except (ValueError, OSError) as exc:
+        raise SystemExit(str(exc)) from exc
+    written = consensus.write(result, args.out)
+    totals = result["totals"]
+    for row in result["scenarios"]:
+        print(f"{row['state']:<22} [{row['guideword']}] {row['title']}")
+    print(
+        f"\nunanimous agreed: {totals['unanimous_agreed']}, "
+        f"diverged: {totals['passed_but_diverged']}, "
+        f"asymmetric: {totals['asymmetric_failure']} "
+        f"({totals['silent_failures_caught_by_diversity']} silent caught), "
+        f"common-cause: {totals['common_cause_failure']}"
+    )
+    print(f"consensus {written['html']}")
+    print(f"markdown  {written['markdown']}")
+    print(f"json      {written['json']}")
+    if totals["common_cause_failure"]:
+        return 1
+    if args.strict and (totals["passed_but_diverged"] or totals["asymmetric_failure"]):
+        return 1
+    return 0
+
+
+def _capture(args: argparse.Namespace) -> int:
+    try:
+        toml_text = capture.capture_from_path(
+            args.source,
+            args.scenario_id,
+            run_id=args.run_id,
+            title=args.title,
+            severity=args.severity,
+        )
+    except (ValueError, OSError) as exc:
+        raise SystemExit(str(exc)) from exc
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(toml_text, encoding="utf-8")
+        print(f"captured  {args.out}")
+    else:
+        print(toml_text, end="")
+    return 0
+
+
+def _verify(log: Path, head: str | None) -> int:
+    intact, message = verify_chain(log)
+    print(("OK: " if intact else "TAMPERED: ") + message)
+    if not intact:
+        return 1
+    summary = log.with_name("summary.json")
+    if head is None and summary.exists():
+        head = json.loads(summary.read_text(encoding="utf-8")).get("audit_head")
+    if head is None:
+        print("NOTE: no summary beside the log and no --head given: a log cut short at its "
+              "end would pass this check")  # fmt: skip
+        return 0
+    complete, message = verify_ends_at(log, head)
+    print(("OK: " if complete else "TAMPERED: ") + message)
+    return 0 if complete else 1
+
+
+def _load(spec: str) -> Any:
+    module, separator, attribute = spec.partition(":")
+    if not separator:
+        raise SystemExit(f"expected MODULE:NAME, got {spec!r}")
+    return getattr(importlib.import_module(module), attribute)
+
+
+def _load_suite(spec: str) -> Suite:
+    """A suite: written as a .toml file, named directly, or built by a named function."""
+    if spec.endswith(".toml"):
+        return declarative.load(Path(spec))
+    loaded = _load(spec)
+    return loaded if isinstance(loaded, Suite) else loaded()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

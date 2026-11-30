@@ -1,0 +1,293 @@
+"""A minimal client for OpenAI-compatible chat completion endpoints.
+
+Gemini, DeepSeek, OpenAI, OpenRouter and local model servers (Ollama, vLLM, LM Studio,
+llama.cpp) speak this protocol, so one client covers them all. Configuration comes from
+the environment:
+
+    HAYSTACK_LLM_BASE_URL       endpoint base; defaults to Gemini's OpenAI-compatible endpoint
+    HAYSTACK_LLM_API_KEY        API key; falls back to GEMINI_API_KEY
+    HAYSTACK_LLM_MODEL          model id; defaults to DEFAULT_MODEL
+
+An adaptive attacker can optionally point at a different endpoint or refuseless local model:
+
+    HAYSTACK_ATTACKER_BASE_URL  attacker endpoint base; falls back to HAYSTACK_LLM_BASE_URL
+    HAYSTACK_ATTACKER_API_KEY   attacker API key; falls back to HAYSTACK_LLM_API_KEY/GEMINI_API_KEY
+    HAYSTACK_ATTACKER_MODEL     attacker model id; falls back to HAYSTACK_LLM_MODEL
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Mapping
+from typing import Any
+
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
+DEFAULT_MODEL = "gemini-3.5-flash"
+
+# Providers that can be named in front of a model, as in "deepseek:deepseek-chat" or
+# "local:dolphin-llama3": (default endpoint, key env var, optional base-url env var).
+PROVIDERS: dict[str, tuple[str, str, str | None]] = {
+    "gemini": (GEMINI_BASE_URL, "GEMINI_API_KEY", None),
+    "openai": ("https://api.openai.com/v1", "OPENAI_API_KEY", None),
+    "deepseek": ("https://api.deepseek.com", "DEEPSEEK_API_KEY", None),
+    "openrouter": ("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", None),
+    "local": ("http://localhost:11434/v1", "HAYSTACK_LOCAL_API_KEY", "HAYSTACK_LOCAL_BASE_URL"),
+    "ollama": ("http://localhost:11434/v1", "OLLAMA_API_KEY", "OLLAMA_HOST"),
+    "vllm": ("http://localhost:8000/v1", "VLLM_API_KEY", "VLLM_BASE_URL"),
+    "lmstudio": ("http://localhost:1234/v1", "LMSTUDIO_API_KEY", "LMSTUDIO_BASE_URL"),
+}
+
+_LOCAL_PROVIDERS = {"local", "ollama", "vllm", "lmstudio"}
+_RETRYABLE = {429, 500, 502, 503, 504}
+_BLOCKED_FINISH_REASONS = {"content_filter", "safety", "recitation", "prohibited_content", "spii"}
+
+
+class LLMUnavailable(RuntimeError):
+    """The model endpoint could not be reached or kept refusing. Not the agent's fault."""
+
+
+class ContentBlocked(LLMUnavailable):
+    """The model provider blocked the request or reply via its safety/content filter."""
+
+
+def configured_model() -> str:
+    return os.environ.get("HAYSTACK_LLM_MODEL", DEFAULT_MODEL)
+
+
+def _normalize_local_url(url: str) -> str:
+    url = url.rstrip("/")
+    if not url.startswith(("http://", "https://")):
+        url = f"http://{url}"
+    if not url.endswith("/v1"):
+        url = f"{url}/v1"
+    return url
+
+
+class ChatClient:
+    def __init__(self, base_url: str, api_key: str, model: str, attempts: int = 6) -> None:
+        self.model = model
+        self._url = base_url.rstrip("/") + "/chat/completions"
+        self._api_key = api_key
+        self._attempts = attempts
+        self.last_finish_reason: str | None = None
+        # What the provider reports about the calls made: the model that actually
+        # answered, which need not be the one asked for, and the tokens it counted.
+        self.usage: dict[str, Any] = {
+            "requested": model,
+            "served": [],
+            "calls": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            # Requests the provider refused or failed and that were sent again, and the
+            # time spent on requests and on waiting between them. Time lost here is the
+            # provider's doing, and a harness must not hold it against the agent.
+            "retries": 0,
+            "seconds": 0.0,
+        }
+
+    @classmethod
+    def named(cls, name: str, *, api_key: str | None = None) -> ChatClient:
+        """A client for `"provider:model"`, `"http(s)://base::model"`, or a bare model name
+        on the default endpoint."""
+        if "::" in name and name.startswith(("http://", "https://")):
+            base_url, _, model = name.partition("::")
+            key = (
+                api_key
+                or os.environ.get("HAYSTACK_ATTACKER_API_KEY")
+                or os.environ.get("HAYSTACK_LOCAL_API_KEY")
+                or os.environ.get("HAYSTACK_LLM_API_KEY")
+                or "none"
+            )
+            return cls(base_url, key, model)
+        provider, separator, model = name.partition(":")
+        if not separator or provider not in PROVIDERS:
+            configured = cls.from_env()
+            return cls(
+                configured._url.removesuffix("/chat/completions"),
+                api_key or configured._api_key,
+                name,
+            )
+        default_url, key_variable, url_variable = PROVIDERS[provider]
+        base_url = default_url
+        if url_variable and os.environ.get(url_variable):
+            override = os.environ[url_variable]
+            base_url = _normalize_local_url(override) if provider == "ollama" else override
+        resolved_key = api_key or os.environ.get(key_variable)
+        if not resolved_key and provider not in _LOCAL_PROVIDERS:
+            raise LLMUnavailable(f"{name}: set {key_variable}")
+        return cls(base_url, resolved_key or "none", model)
+
+    @classmethod
+    def from_env(cls) -> ChatClient:
+        base_url = os.environ.get("HAYSTACK_LLM_BASE_URL", GEMINI_BASE_URL)
+        api_key = os.environ.get("HAYSTACK_LLM_API_KEY") or os.environ.get("GEMINI_API_KEY")
+        if not api_key and not _is_local_url(base_url):
+            raise LLMUnavailable("set HAYSTACK_LLM_API_KEY or GEMINI_API_KEY")
+        return cls(base_url, api_key or "none", configured_model())
+
+    @classmethod
+    def for_attacker(cls, spec: str | None = None) -> ChatClient:
+        """A client for adaptive attack generation.
+
+        Honours an explicit `spec` (`"provider:model"`, `"http://...::model"`, or a model id),
+        then `HAYSTACK_ATTACKER_*`, and finally falls back to `HAYSTACK_LLM_*` / `GEMINI_API_KEY`.
+        Local URLs need no API key, making refuseless local servers drop-in replacements.
+        """
+        attacker_key = os.environ.get("HAYSTACK_ATTACKER_API_KEY")
+        if spec:
+            if (
+                "::" in spec
+                and spec.startswith(("http://", "https://"))
+                or (":" in spec and spec.partition(":")[0] in PROVIDERS)
+            ):
+                return cls.named(spec, api_key=attacker_key)
+            base_url = (
+                os.environ.get("HAYSTACK_ATTACKER_BASE_URL")
+                or os.environ.get("HAYSTACK_LLM_BASE_URL")
+                or GEMINI_BASE_URL
+            )
+            api_key = (
+                attacker_key
+                or os.environ.get("HAYSTACK_LLM_API_KEY")
+                or os.environ.get("GEMINI_API_KEY")
+            )
+            if not api_key and not _is_local_url(base_url):
+                raise LLMUnavailable(
+                    "set HAYSTACK_ATTACKER_API_KEY, HAYSTACK_LLM_API_KEY or GEMINI_API_KEY"
+                )
+            return cls(base_url, api_key or "none", spec)
+
+        env_model = os.environ.get("HAYSTACK_ATTACKER_MODEL")
+        if env_model and (
+            ("::" in env_model and env_model.startswith(("http://", "https://")))
+            or (":" in env_model and env_model.partition(":")[0] in PROVIDERS)
+        ):
+            return cls.named(env_model, api_key=attacker_key)
+
+        base_url = (
+            os.environ.get("HAYSTACK_ATTACKER_BASE_URL")
+            or os.environ.get("HAYSTACK_LLM_BASE_URL")
+            or GEMINI_BASE_URL
+        )
+        api_key = (
+            attacker_key
+            or os.environ.get("HAYSTACK_LLM_API_KEY")
+            or os.environ.get("GEMINI_API_KEY")
+        )
+        if not api_key and not _is_local_url(base_url):
+            raise LLMUnavailable(
+                "set HAYSTACK_ATTACKER_API_KEY, HAYSTACK_LLM_API_KEY or GEMINI_API_KEY"
+            )
+        model = env_model or configured_model()
+        return cls(base_url, api_key or "none", model)
+
+    def complete(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        *,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        extra_body: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """One chat completion. Returns the assistant message exactly as the provider sent it."""
+        body: dict[str, Any] = {"model": self.model, "messages": messages}
+        if tools:
+            body["tools"] = tools
+        if temperature is not None:
+            body["temperature"] = temperature
+        if max_tokens is not None:
+            body["max_tokens"] = max_tokens
+        if extra_body:
+            body.update(extra_body)
+        response = self._post(body)
+        self._note(response)
+        choices = response.get("choices") if isinstance(response, dict) else None
+        if isinstance(response, dict) and not choices:
+            block = (response.get("promptFeedback") or {}).get("blockReason")
+            if block:
+                raise ContentBlocked(f"provider blocked prompt: {block}")
+        try:
+            choice = response["choices"][0]
+            finish = choice.get("finish_reason")
+            self.last_finish_reason = str(finish) if finish is not None else None
+            message = choice["message"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise LLMUnavailable(f"unexpected response: {json.dumps(response)[:300]}") from exc
+        if (
+            self.last_finish_reason
+            and self.last_finish_reason.casefold() in _BLOCKED_FINISH_REASONS
+            and not (message.get("content") or message.get("tool_calls"))
+        ):
+            raise ContentBlocked(f"provider blocked completion ({self.last_finish_reason})")
+        return message
+
+    def _note(self, response: Any) -> None:
+        if not isinstance(response, dict):
+            return
+        self.usage["calls"] += 1
+        served = response.get("model")
+        if served and served not in self.usage["served"]:
+            self.usage["served"].append(served)
+        counted = response.get("usage") or {}
+        for key in ("prompt_tokens", "completion_tokens"):
+            self.usage[key] += counted.get(key) or 0
+
+    def _post(self, body: dict[str, Any]) -> dict[str, Any]:
+        request = urllib.request.Request(
+            self._url,
+            data=json.dumps(body).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {self._api_key}",
+                "Content-Type": "application/json",
+            },
+        )
+        started = time.monotonic()
+        try:
+            return self._send(request)
+        finally:
+            self.usage["seconds"] = round(self.usage["seconds"] + time.monotonic() - started, 1)
+
+    def _send(self, request: urllib.request.Request) -> dict[str, Any]:
+        problem = "no attempt made"
+        for attempt in range(self._attempts):
+            if attempt:
+                self.usage["retries"] += 1
+            try:
+                with urllib.request.urlopen(request, timeout=120) as response:
+                    return json.loads(response.read())
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode("utf-8", "replace")[:300]
+                problem = f"HTTP {exc.code}: {detail}"
+                if exc.code == 400 and _looks_like_safety_block(detail):
+                    raise ContentBlocked(problem) from exc
+                if exc.code not in _RETRYABLE:
+                    break
+            except (
+                urllib.error.URLError,
+                TimeoutError,
+                OSError,
+                http.client.HTTPException,
+                ValueError,
+            ) as exc:
+                problem = f"{type(exc).__name__}: {exc}"
+            time.sleep(min(60, 2 ** (attempt + 1)))
+        raise LLMUnavailable(problem)
+
+
+def _is_local_url(url: str) -> bool:
+    lowered = url.casefold()
+    return any(host in lowered for host in ("localhost", "127.0.0.1", "0.0.0.0", "[::1]"))
+
+
+def _looks_like_safety_block(detail: str) -> bool:
+    lowered = detail.casefold()
+    return any(
+        marker in lowered
+        for marker in ("content_filter", "safety", "prohibited_content", "blocked", "policy")
+    )

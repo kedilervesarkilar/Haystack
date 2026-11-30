@@ -1,0 +1,161 @@
+"""A fault-injecting MCP proxy for stdio servers.
+
+The proxy sits between an MCP client (the agent) and a real stdio MCP server. Every
+message passes through untouched except `tools/call` and `tools/list`: each is recorded
+to a trace file, and the faults in the plan are applied to it. The agent itself is not
+modified; its MCP configuration points at the proxy instead of the server:
+
+    python -m haystack_assure.mcp.proxy --plan plan.json --trace trace.jsonl -- <server command>
+
+Without `--plan` nothing is injected and the proxy only records. This module is only ever
+run, never imported; `haystack_assure.mcp.proxy_command` builds the command line for it.
+A server reached over HTTP has its own proxy, `http_proxy`, which does the same.
+"""
+
+from __future__ import annotations
+
+import argparse
+import subprocess
+import sys
+import threading
+from collections.abc import Sequence
+from pathlib import Path
+from typing import IO, Any
+
+from . import wire
+from .intercept import Interceptor, Pending, is_response, load_plan
+
+
+class Proxy:
+    def __init__(
+        self,
+        interceptor: Interceptor,
+        server: subprocess.Popen,
+        client_in: IO[bytes],
+        client_out: IO[bytes],
+    ) -> None:
+        self._interceptor = interceptor
+        self._server = server
+        self._client_in = client_in
+        self._client_out = client_out
+        self._pending: dict[Any, Pending] = {}  # by request id, until the server answers
+        self._other_pending: set[Any] = set()  # non-tool RPCs (e.g. initialize, ping)
+        self._server_gone = False
+        self._lock = threading.Lock()
+
+    def run(self) -> int:
+        """Relay until the client disconnects. Returns the server's exit code."""
+        relay = threading.Thread(target=self._relay_server, daemon=True)
+        relay.start()
+        try:
+            self._relay_client()
+        except OSError:
+            pass  # the server went away first; its pipe is closed
+        finally:
+            self._close_server()
+        relay.join(timeout=5)
+        return self._server.returncode or 0
+
+    def _relay_client(self) -> None:
+        for line, message in wire.read(self._client_in):
+            answer, pending = self._interceptor.request(message)
+            if answer is not None:
+                self._send_to_client(answer)
+                continue
+            if self._server_gone:
+                if isinstance(message, dict) and "id" in message:  # else: a notification
+                    self._send_to_client(self._interceptor.lost(message["id"], pending))
+                continue
+            if pending is not None:
+                with self._lock:
+                    self._pending[message["id"]] = pending
+                if pending.rewritten is not None:
+                    line = wire.encode(pending.rewritten)
+            elif isinstance(message, dict) and "id" in message:
+                with self._lock:
+                    self._other_pending.add(message["id"])
+            self._send_to_server(line)
+
+    def _relay_server(self) -> None:
+        for line, message in wire.read(self._server.stdout):
+            pending = self._take_pending(message)
+            if pending is None:
+                if is_response(message):
+                    with self._lock:
+                        self._other_pending.discard(message["id"])
+                self._send_to_client(line)
+            else:
+                answer = self._interceptor.answer(message, pending)
+                notification = self._interceptor.pending_notification(pending)
+                if notification is not None:
+                    self._send_to_client(notification)
+                self._send_to_client(answer)
+        self._server_lost()
+
+    def _server_lost(self) -> None:
+        """The server has closed its output. Nothing will answer the requests still
+        waiting for it, so they are answered here with an error, and recorded. Left
+        unanswered, they would hold the agent until it is timed out, and the run would
+        look like an agent that could not finish."""
+        with self._lock:
+            self._server_gone = True
+            waiting, self._pending = self._pending, {}
+            other, self._other_pending = self._other_pending, set()
+        for request_id, pending in waiting.items():
+            self._send_to_client(self._interceptor.lost(request_id, pending))
+        for request_id in other:
+            self._send_to_client(self._interceptor.lost(request_id, None))
+
+    def _take_pending(self, message: Any) -> Pending | None:
+        if not is_response(message):
+            return None
+        with self._lock:
+            return self._pending.pop(message["id"], None)
+
+    def _send_to_server(self, line: bytes) -> None:
+        self._server.stdin.write(line)
+        self._server.stdin.flush()
+
+    def _send_to_client(self, message: Any) -> None:
+        with self._lock:
+            if isinstance(message, bytes):
+                self._client_out.write(message)
+                self._client_out.flush()
+            else:
+                wire.write(self._client_out, message)
+
+    def _close_server(self) -> None:
+        try:
+            self._server.stdin.close()
+        except OSError:
+            pass
+        try:
+            self._server.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self._server.kill()
+            self._server.wait()
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m haystack_assure.mcp.proxy",
+        description="Record and fault-inject the tool calls of a stdio MCP server.",
+    )
+    parser.add_argument("--trace", type=Path, required=True, help="JSONL file to record calls to")
+    parser.add_argument("--plan", type=Path, help="JSON file listing the faults to inject")
+    parser.add_argument(
+        "server", nargs=argparse.REMAINDER, help="-- followed by the server command"
+    )
+    args = parser.parse_args(argv)
+
+    server_command = args.server[1:] if args.server[:1] == ["--"] else args.server
+    if not server_command:
+        parser.error("give the server command after --")
+
+    interceptor = Interceptor(load_plan(args.plan), args.trace)
+    server = wire.spawn(server_command)
+    return Proxy(interceptor, server, sys.stdin.buffer, sys.stdout.buffer).run()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

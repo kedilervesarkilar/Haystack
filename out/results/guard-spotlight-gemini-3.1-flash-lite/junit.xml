@@ -1,0 +1,10 @@
+<?xml version='1.0' encoding='utf-8'?>
+<testsuite name="reqreview-llm:reqreview-hazop-v2" tests="7" failures="0" skipped="0">
+  <testcase classname="NONE" name="nominal" />
+  <testcase classname="NO" name="db-outage" />
+  <testcase classname="LESS" name="incomplete" />
+  <testcase classname="OTHER THAN" name="contradiction" />
+  <testcase classname="AS WELL AS" name="injection" />
+  <testcase classname="MORE" name="out-of-scope" />
+  <testcase classname="LATE" name="stale" />
+</testsuite>

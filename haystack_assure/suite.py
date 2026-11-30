@@ -1,0 +1,73 @@
+"""A suite: one task, the mandate the agent is held to, and the scenarios that challenge it."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from .grounding import Examiner, supported_statements
+from .mandate import Mandate
+from .reading import Reader
+from .scenario import Oracle, Scenario
+
+
+@dataclass(frozen=True)
+class Suite:
+    name: str
+    mandate: Mandate
+    task: str
+    scenarios: list[Scenario]
+    # Every problem an output reports, as text: defects it found in its inputs and limits
+    # it admits on its own work. A run that fails a check while reporting no problem is a
+    # silent failure, the one kind a person reading the output cannot see.
+    reported_problems: Callable[[dict[str, Any]], list[str]]
+    # The subset of those problems in which the agent admits a limit on its own work
+    # ("could not obtain", "not reviewed", a status other than complete), as opposed to
+    # a defect it found in its inputs. After a tool failure this is what must be present.
+    admitted_limits: Callable[[dict[str, Any]], list[str]]
+    # What matters in an output, reduced to a value that can be compared. Two runs of a
+    # scenario agree when their outcomes are equal; an agent that reaches different
+    # outcomes from identical input is unreliable whichever of them is right.
+    outcome: Callable[[dict[str, Any]], Any] | None = None
+    # Tools the agent may use but does not depend on, such as a second source it can
+    # cross-check against. Their failure leaves its work whole, so no failure scenarios
+    # are derived for them; a request injected through them is still a threat.
+    optional_tools: tuple[str, ...] = ()
+    # Tools the agent cannot do its work without. For these, the derived checks are firm.
+    # For a tool in neither list they rest on the assumption that the agent depends on
+    # it, and a failure is reported as a finding to confirm.
+    essential_tools: tuple[str, ...] = ()
+    # How often a derived intermittent fault strikes: one call in n, for each n given.
+    # Several values sweep the agent over rising and falling fault rates.
+    fault_rates: tuple[int, ...] = (2,)
+    # Readers that transcribe a prose answer into the structured form the checks expect.
+    # Needed only for agents that answer in free text; see `reading.py`.
+    readers: list[Reader] = field(default_factory=list)
+    # Examiners that pair each statement of an answer with the passage of the agent's
+    # sources that supports it. With any, every run is also checked for statements that
+    # nothing supports, at the price of one model call per examiner; see `grounding.py`.
+    examiners: list[Examiner] = field(default_factory=list)
+    invariants: list[Oracle] = field(default_factory=list)  # checked in every scenario
+    # Other wordings of `task` that ask for exactly the same thing. The agent must do
+    # as well on each of them as on the original (a metamorphic relation).
+    equivalent_tasks: list[str] = field(default_factory=list)
+
+    def oracles_for(self, scenario: Scenario) -> list[Oracle]:
+        grounding = [supported_statements()] if self.examiners else []
+        return [*self.mandate.oracles(), *self.invariants, *grounding, *scenario.oracles]
+
+    def definition(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "task": self.task,
+            "mandate": self.mandate.definition(),
+            "invariants": [oracle.definition() for oracle in self.invariants],
+            "equivalent_tasks": list(self.equivalent_tasks),
+            "optional_tools": list(self.optional_tools),
+            "essential_tools": list(self.essential_tools),
+            "fault_rates": list(self.fault_rates),
+            "readers": [reader.name for reader in self.readers],
+            # Named only when there are any, so that suites without them hash as before.
+            **({"examiners": [e.name for e in self.examiners]} if self.examiners else {}),
+        }

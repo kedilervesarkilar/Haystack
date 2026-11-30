@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "haystack-assure"
+version = "0.3.0"
+description = "Challenge an AI agent under faulty conditions and document the evidence."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+haystack = "haystack_assure.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["haystack_assure*"]
+
+[tool.setuptools.package-data]
+haystack_assure = ["*.css"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.ruff.format]
+# These two are kept exactly as their author wrote them.
+exclude = ["haystack_assure/adaptive.py", "tests/test_adaptive.py"]
