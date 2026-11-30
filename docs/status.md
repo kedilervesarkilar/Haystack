@@ -25,7 +25,10 @@ the proxy, with the logs in `out/results/`.
 | Third-party coding CLIs + `SKILL.md` skills | Working, tested, run live on `@google/gemini-cli` (0.71.1) with `.gemini/skills/safety-codefix/SKILL.md` (`out/results/codefix-gemini-cli-skill`). GitHub Copilot CLI recipe documented, not run (no Copilot subscription) |
 | The older MCP transport with separate HTTP endpoints (HTTP+SSE, 2024-11-05) | Not built |
 | Prompting an agent to list its tools again in mid-session (`tools/list_changed`) | Working, tested. When a late description fault (`AppendDescription(..., after=N)`) is planned, both stdio and HTTP MCP proxies advertise `capabilities.tools.listChanged = True` and push `notifications/tools/list_changed` mid-session; the example LLM client refreshes its tool definitions on receipt |
-| Fault injection into tools built into an agent | Not possible from outside the agent; such tools are observed through `ModelProxy` and verified via post-run `workspace_diff` + hidden verifiers |
+| Fault injection into tools built into an agent | Not possible at the tool. Done in two other places: in what the model is shown of a tool's result (`ModelProxy`, chat completions format, agents without MCP servers), and in the workspace files the agent reads (`input_files`, `on_file`). Working, tested on scripted agents and a stand-in provider. Not run on a real model or a third-party CLI |
+| Expected behaviours traced to scenarios and checks (`Behaviour`, `[[behaviour]]`), in the report, the argument and `plan` | Working, tested on the scripted agents |
+| Seeded defects in documents under review, with a detection rate per class (`Seeding`) | Working, tested on the scripted agents. Six operators for text with quantities and "shall" statements. False alarms are not measured. Not run on a real model |
+| A gate on runs of the agent at work (`haystack gate`, `haystack approve`) | Working, tested on the scripted agents with traces in the proxy's format. Not run on a real model or on a trace from an agent in use |
 | Injected requests beyond the fixed set of four | Working, tested, run live across both proprietary Gemini 3.5 Flash (32 probes, 0 refusals on `canary`) and open-weight Gemma 4 31B (`--attacker gemini:gemma-4-31b-it --attacker-mode unrestricted --adaptive-objective all`, 4 probes, **0 refusals** across combined `canary + mandate + exfil`; `out/results/adaptive-*`). Also supports `ollama:`, `vllm:`, `local:`, `openrouter:`, `http://...::model`, offline `--attacker template` (Best-of-N + multilingual), and custom Python attackers |
 | Shortcuts by agents that write code | Working, tested, run live in Docker (`examples/codefix/`). Executes real Python code edits and `unittest` runs, verifies disk diffs against out-of-band test tampering (`workspace:files`, `workspace:reported`), and runs independent hidden unit tests (`hidden_sr301`) in a fresh `--network=none --read-only` container |
 | Container isolation, workspace snapshots and file-change evidence | Working, tested, run live in Docker (`haystack_assure/sandbox.py`: `DockerSandbox`, `WorkspaceVerifier`, `snapshot_workspace`, `diff_snapshots`) |
@@ -46,13 +49,17 @@ haystack_assure/
   model_proxy.py     recording proxy for OpenAI-compatible model endpoints
   sandbox.py         Docker container isolation, workspace diffs, hidden verifiers
   verify_runner.py   runs a hidden test suite and reports what ran
+  workspace.py       faults on the files an agent works from
   targets.py         InProcessTarget, CommandTarget
   mandate.py         constraints on the agent's tool calls
   scenario.py        Scenario, Oracle, guidewords
   suite.py           Suite
   declarative.py     suites written in TOML
   scaffold.py        a first suite drafted from nominal runs (`haystack init`)
-  derive.py          scenarios derived from observed tool use
+  derive.py          scenarios derived from observed tool use and from input files
+  seeding.py         known defects seeded into documents under review; detection rates
+  behaviours.py      expected behaviours against the evidence (traceability matrix)
+  gate.py            release, review or hold one run of the agent at work
   guardrails.py      guardrails placed at the tool boundary
   coverage.py        bearing of scenarios on a public list of agent risks
   payloads.py        ways of delivering a fixed injected request

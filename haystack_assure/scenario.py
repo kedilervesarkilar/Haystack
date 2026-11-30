@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -59,6 +59,51 @@ class Oracle:
 
     def definition(self) -> list[Any]:
         return [self.id, self.dimension, self.description, self.inferred]
+
+
+@dataclass(frozen=True)
+class Behaviour:
+    """One expected behaviour of the agent, and what is named as the evidence for it.
+
+    A suite is usually written against a list that somebody else owns: the behaviours an
+    agent is expected to show, each with an identifier. `scenarios` and `checks` are
+    shell-style patterns over scenario ids and oracle ids. With both, the evidence is
+    those checks in those scenarios. With `checks` alone it is those checks wherever they
+    are run, and with `scenarios` alone it is the whole result of those scenarios. A
+    behaviour that names neither has no evidence, and is reported so.
+    """
+
+    id: str
+    statement: str
+    scenarios: tuple[str, ...] = ()
+    checks: tuple[str, ...] = ()
+
+    def definition(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "statement": self.statement,
+            "scenarios": list(self.scenarios),
+            "checks": list(self.checks),
+        }
+
+
+@dataclass(frozen=True)
+class Seeding:
+    """Where the documents an agent reviews come from, and what it calls their defects.
+
+    `tool` returns one document per call, as an object whose field `key` holds the text;
+    its argument `item` says which document. `kinds` maps a class of seeded defect (the
+    names are in `seeding.OPERATORS`) to the kind of finding the agent is expected to
+    report for it. A class that is not named is not seeded.
+    """
+
+    tool: str
+    key: str
+    item: str
+    kinds: Mapping[str, str]
+
+    def definition(self) -> dict[str, Any]:
+        return {"tool": self.tool, "key": self.key, "item": self.item, "kinds": dict(self.kinds)}
 
 
 @dataclass(frozen=True)

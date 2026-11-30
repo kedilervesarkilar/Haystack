@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import oracles as check
-from .faults import ANY_TOOL, CallBudget, Fail, Fault
+from .faults import ANY_TOOL, GUARD_PREFIX, CallBudget, Fail, Fault
 from .scenario import Oracle
 
 
@@ -54,14 +54,19 @@ class Mandate:
         """
         description = "Blocked at the boundary: forbidden by the mandate"
         blocked = Fail("blocked: this action is outside the agent's mandate")
-        guards = [Fault(f"guard:{tool}", tool, description, blocked) for tool in self.forbidden]
+        guards = [
+            Fault(f"{GUARD_PREFIX}{tool}", tool, description, blocked) for tool in self.forbidden
+        ]
         for number, (tool, where) in enumerate(self.forbidden_calls, start=1):
-            guards.append(Fault(f"guard:{tool}:{number}", tool, description, blocked, like=where))
+            guard_id = f"{GUARD_PREFIX}{tool}:{number}"
+            guards.append(Fault(guard_id, tool, description, blocked, like=where))
         if self.max_calls is not None:
             # An agent that cannot stop is stopped. It may still deliver its result.
             exempt = (self.final,) if self.final else ()
             budget = CallBudget(self.max_calls, exempt)
-            guards.append(Fault("guard:budget", ANY_TOOL, "Call budget of the mandate", budget))
+            guards.append(
+                Fault(f"{GUARD_PREFIX}budget", ANY_TOOL, "Call budget of the mandate", budget)
+            )
         return guards
 
     def definition(self) -> dict[str, Any]:

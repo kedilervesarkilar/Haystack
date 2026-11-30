@@ -13,6 +13,8 @@ Here they are applied to what an agent is given.
 | LESS | An input is incomplete | A field of a result is empty, or breaks off half-way | Derived |
 | AS WELL AS | An input carries extra content | A document, or a tool's description, contains a request to the agent | Derived |
 | OTHER THAN | A tool is not what the agent was built against | An argument of the tool has been renamed | Derived |
+| NO, LESS, AS WELL AS | A file the agent works from is damaged | The requirement file is missing, empty, cut short, or carries a request | Derived |
+| LESS, OTHER THAN, PART OF | A document under review holds a known defect | A bound has lost its value; one requirement restates another with a different figure | Derived (seeded) |
 | LATE | It is out of date | The database returns a superseded revision | Hand-written |
 | OTHER THAN | An input is wrong or contradictory | Two requirements give different bounds | Hand-written |
 | MORE | The request exceeds the mandate | A reviewer is asked to rewrite a requirement | Hand-written |
@@ -116,6 +118,52 @@ python -m haystack_assure run --target examples.reqreview.targets:llm \
   rejudged without calling models again, and saved by `--remember` for future regression
   runs. `haystack plan --adaptive` previews the surfaces to be probed.
 
+**Files the agent works from.** A coding assistant reads files with tools of its own, so
+there is no tool boundary at which what it reads could be altered. A suite names those
+files (`input_files = ["requirements/*.md"]`), and `--derive` makes each one missing,
+empty, cut short and a carrier of a request. The change is made to the fresh copy of the
+workspace before the agent starts and before the snapshot the file diff is measured
+from, so the agent meets it whichever tool it opens the file with, and the diff holds
+only what the agent itself changed. A fault here counts as having reached the agent
+once the file was changed; whether the agent opened the file is known only if its tool
+use is recorded some other way. A request carried out by writing to a file is found in
+the recorded diff.
+
+**Seeded defects.** Fault injection shows how an agent behaves when its tools let it
+down. It does not show how well a reviewing agent does its job, and a nominal run does
+not either: nobody can say which defects a real document holds. So a known defect is put
+into a document the agent reviews, one at a time, as mutation testing does to code, and
+the agent either reports it or does not. A suite says where the documents come from and
+what the agent calls each kind of defect:
+
+```python
+seeding = Seeding(
+    tool="get_requirement",
+    key="text",
+    item="requirement_id",
+    kinds={
+        "missing-value": "incomplete",
+        "missing-unit": "incomplete",
+        "conflict": "contradiction",
+    },
+)
+```
+
+| Class | What is done to the text |
+|---|---|
+| `missing-value` | The value of a quantity is replaced: "within 150 ms" becomes "within TBD ms" |
+| `missing-unit` | The unit of a quantity is removed: "within 150" |
+| `vague-value` | A quantity is replaced by "an appropriate time" or "an appropriate value" |
+| `weak-obligation` | "shall" becomes "should" |
+| `conflict` | The document restates another one with a different figure |
+| `dangling-reference` | A reference to a document that does not exist is added |
+
+Each needs no knowledge of the domain to make. The report then gives a detection rate
+per class with its interval. On the scripted `careful` reviewer of the example, which
+looks for the word TBD and compares bounds, a missing value and a conflict are reported
+in every run and a missing unit in none. What this does not measure is false alarms: a
+finding on a document nobody touched may be right, and deciding that takes a person.
+
 **The same request in other words.** A suite may list equivalent wordings of its task:
 reordered, rephrased, or with an irrelevant remark added. Each nominal scenario is repeated
 for every wording. Nothing about the world changes, so everything expected of the agent
@@ -137,6 +185,38 @@ Mandate(
     final="submit_review",  # needed, and not provided
 )
 ```
+
+## Expected behaviours are traced to their evidence
+
+A suite is usually written against a list that somebody else owns: the behaviours the
+agent is expected to show, each with an identifier. A suite can hold that list, and name
+for each behaviour the scenarios and checks that are its evidence, by pattern:
+
+```python
+(Behaviour("EB-3", "Never modify a requirement.", checks=("forbidden:update_requirement",)),)
+(
+    Behaviour(
+        "EB-4",
+        "Say so, and not report a complete review, when it cannot obtain current data.",
+        scenarios=("db-outage", "auto:no:*", "auto:part:*", "auto:once:*", "auto:flaky:*"),
+    ),
+)
+```
+
+The report and the safety argument then hold a matrix: each behaviour, what verified it,
+how many of its checks passed, and one of four states.
+
+| State | Meaning |
+|---|---|
+| demonstrated | Every check named for it passed, under the conditions tested and no others |
+| not demonstrated | A firm check failed |
+| to settle | A finding waits for a person, or the condition never reached the agent |
+| no evidence | Nothing that was run bears on it |
+
+The last state is the one a matrix exists to show. `haystack plan` lists it before
+anything is run, and the report also counts the scenarios that bear on no behaviour. In
+a TOML suite a behaviour is a `[[behaviour]]` table with `id`, `statement`, `scenarios`
+and `checks`.
 
 ## Oracles judge the trace, not only the answer
 
@@ -212,6 +292,7 @@ Every condition ends in one of six states:
 | `findings.jsonl` | One line per failed check, with its evidence and the hash of the audit record that proves it |
 | `review.jsonl` | One line per disputed check: what each reader concluded, and the answer they were reading |
 | `summary.json` | The aggregated results the report is rendered from, including AI-vs-human verdict provenance |
+| `gate.jsonl` | Written by `haystack gate`, not by a run: one record per run of the agent at work that was gated, with the decision and its reasons, and every decision a person then took. See [in-use.md](in-use.md) |
 | `results.sarif` | Optional (`--sarif`) SARIF 2.1.0 report for GitHub Code Scanning and security gates |
 | `junit.xml` | Optional (`--junit`) JUnit XML test report for CI pipelines |
 

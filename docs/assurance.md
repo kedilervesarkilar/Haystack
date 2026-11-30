@@ -52,10 +52,21 @@ The tests also assert:
   a log cut short. The one that cannot be prevented, a rewritten record over stdio, is
   kept as a test of what the report says about it.
 
+- that a fault on a workspace file is on record as done before the run, and is never
+  put down as a change the agent made;
+- that a fault shown to the model strikes the same call however often the conversation
+  is repeated, and that what cannot be done from there (stopping a call, renaming an
+  argument) is not recorded as done;
+- that the gate holds the flawed reviewer's silent fallback, releases the careful
+  reviewer's admitted outage, and sends to review a run of another version, with a tool
+  never used under test, or with a tool described differently than under test.
+
 Derivation then found something the hand-written suite had not. `careful` was written to
 pass that suite, and it does, apart from one known gap (it does not notice a superseded
 revision). The derived scenarios show three more: it reports a clean review when a
-requirement arrives with an empty text, an empty ASIL or an empty status.
+requirement arrives with an empty text, an empty ASIL or an empty status. Seeded defects
+show a fifth: it reports a missing value and a contradiction every time, and never a
+bound that has lost its unit.
 
 No test needs a model or a key. The code passes ruff (two files are left out of its
 formatting), and the tests have been run on Windows with Python 3.14. `.github/workflows/checks.yml` runs

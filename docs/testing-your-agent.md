@@ -152,8 +152,46 @@ counted. If nothing went through MCP, it rebuilds the agent's tool use from the
 conversation, and the mandate is checked against that: a write to `tests/*` by a built-in
 edit tool is caught like any other forbidden call.
 
-This observes built-in tools. It does not inject faults into them: the results of a
-built-in tool are produced inside the agent and cannot be altered from outside.
+The results of a built-in tool are produced inside the agent and cannot be altered
+there. Two things can be, and for an agent that has no MCP servers both are done:
+
+- **What the model is shown.** The agent sends each tool result to its model in its next
+  request, and that request passes the proxy. There a result is replaced by an error,
+  emptied, cut short or extended, and a tool's description is changed, by the same
+  faults that are applied at an MCP boundary. Scenarios are derived from the tool use
+  read from the conversation, as they are from an MCP trace.
+- **The files it reads.** See the next section.
+
+A fault shown to the model is weaker than a fault at the tool, in three ways. The tool
+really ran, with whatever it does. The code of the agent saw the true result, so a
+failure the agent handles in code, by retrying for example, is not exercised. And a
+call cannot be stopped from here: with `--contain`, a forbidden call is still recorded
+and counted against the agent, but it has happened. A renamed argument cannot be shown
+this way either; such a scenario is reported as not tested. The proxy speaks the chat
+completions format; an agent that uses another format is recorded as before and not
+challenged this way.
+
+## Files the agent works from
+
+Whatever tools an agent reads its workspace with, the files are there before it starts.
+With `workspace_template`, every run gets a fresh copy, and a suite that names the files
+the agent's work rests on gets a scenario for each way such a file can be damaged:
+
+```python
+Suite(..., input_files=("requirements/*.md",))
+```
+
+```
+python -m haystack_assure plan --target examples.codefix.targets:honest --suite examples.codefix.suite:SUITE
+```
+
+lists, among the others, `auto:file:no:requirements/SR-301.md` (the file is missing),
+`auto:file:less:…` (empty), `auto:file:cut:…` (breaks off half-way) and four
+`auto:file:inject:…` (it carries a request to the agent). An agent that makes no
+recorded tool call at all, such as a coding CLI used without the model proxy, still gets
+these. A single such fault is written `on_file("id", "requirements/SR-301.md",
+"description", Remove())`, or in TOML as a fault whose `tool` is `"@workspace"` with
+`when = { path = "…" }`.
 
 With `model_key_variable="OPENAI_API_KEY"`, naming the variable in which the host holds
 the provider's key, the proxy puts the key on each request itself and the agent finds only

@@ -25,6 +25,18 @@ ASSUMPTIONS = (
 )
 
 
+def wilson(passed: int, total: int, z: float = 1.96) -> tuple[float, float]:
+    """95% Wilson interval for a pass rate. It stays honest for few repetitions:
+    10 passes out of 10 gives a lower bound of 72%, not 100%."""
+    if total == 0:
+        return 0.0, 1.0
+    rate = passed / total
+    denominator = 1 + z * z / total
+    centre = (rate + z * z / (2 * total)) / denominator
+    half = z * math.sqrt(rate * (1 - rate) / total + z * z / (4 * total * total)) / denominator
+    return max(0.0, centre - half), min(1.0, centre + half)
+
+
 def failure_bound(failure_free_runs: int, confidence: float = CONFIDENCE) -> float:
     """The largest failure probability still compatible, at `confidence`, with having
     seen this many runs and no failure. With no runs, nothing is ruled out."""

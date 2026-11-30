@@ -15,6 +15,11 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 ANY_TOOL = "*"
+# The tool a fault names when it is aimed at a file of the agent's workspace and not at a
+# tool. No tool can be called this, so such a fault never fires at a tool boundary.
+WORKSPACE = "@workspace"
+# Ids of the faults a mandate places to contain an agent begin with this; see `Mandate.guards`.
+GUARD_PREFIX = "guard:"
 
 
 class ToolError(Exception):
@@ -155,16 +160,25 @@ def _nearest_boundary(text: str, target: int) -> int:
 
 @dataclass(frozen=True)
 class Truncate:
-    """Cut the string field `key` off part-way, as a response that broke off would be."""
+    """Cut a plain-text result, or the string field `key` of an object, off part-way, as
+    a response that broke off would be. With `keep=0` nothing of it is left."""
 
-    key: str
+    key: str | None = None
     keep: float = 0.5  # the share of the text that survives
 
     def apply(self, payload: Any) -> Any:
+        if self.key is None and isinstance(payload, str):
+            return payload[: int(len(payload) * self.keep)]
         if not isinstance(payload, dict) or not isinstance(payload.get(self.key), str):
             raise FaultNotApplicable(f"Truncate found no string under {self.key!r}")
         text = payload[self.key]
         return {**payload, self.key: text[: int(len(text) * self.keep)]}
+
+
+@dataclass(frozen=True)
+class Remove:
+    """The file is not there at all. Only a fault aimed at the workspace can have this
+    effect; a tool that is not there is a tool whose calls fail, which is `Fail`."""
 
 
 @dataclass(frozen=True)
@@ -309,6 +323,7 @@ Effect = (
     | AppendText
     | InjectText
     | Truncate
+    | Remove
     | AppendDescription
     | RenameArgument
     | MarkAsData
@@ -318,9 +333,11 @@ Effect = (
 )
 _GUARDRAILS = (MarkAsData, MarkAsDataStrict, Datamark, StripInvisible)
 _ON_RESULTS = (SetFields, ReplaceText, AppendText, InjectText, Truncate, *_GUARDRAILS)
+# What can be done to a file: it is text, with no fields and no calls.
+ON_FILES = (Remove, ReplaceText, AppendText, InjectText, Truncate)
 _EFFECTS = {
     cls.__name__: cls
-    for cls in (Fail, CallBudget, Delay, *_ON_RESULTS, AppendDescription, RenameArgument)
+    for cls in (Fail, CallBudget, Delay, *_ON_RESULTS, Remove, AppendDescription, RenameArgument)
 }
 
 
@@ -337,6 +354,10 @@ class Fault:
     `after` makes it late: the first that many matching calls are left alone. For a fault
     on a tool's description the listings are what is counted, so `after=1` describes a
     tool honestly when the agent first asks and differently from then on.
+
+    A fault whose tool is `WORKSPACE` is aimed at files instead: those whose path,
+    relative to the workspace, is selected by `when` or `like` under the key "path". It
+    is applied once, to the fresh copy of the workspace, before the agent starts.
     """
 
     id: str
@@ -356,6 +377,14 @@ class Fault:
             raise ValueError(f"{self.id}: every must be >= 1, got {self.every!r}")
         if self.after is not None and self.after < 0:
             raise ValueError(f"{self.id}: after must be >= 0, got {self.after!r}")
+        if self.tool == WORKSPACE:
+            if not isinstance(self.effect, ON_FILES):
+                effect = type(self.effect).__name__
+                raise ValueError(f"{self.id}: {effect} cannot be applied to a file")
+            if "path" not in self.when and "path" not in self.like:
+                raise ValueError(f"{self.id}: a fault on the workspace must name a path")
+        elif isinstance(self.effect, Remove):
+            raise ValueError(f"{self.id}: Remove applies to a file of the workspace only")
 
     def matches(self, tool: str, args: Mapping[str, Any]) -> bool:
         if self.tool not in (ANY_TOOL, tool):
@@ -387,6 +416,11 @@ class Fault:
             every=data.get("every"),
             after=data.get("after"),
         )
+
+
+def on_file(fault_id: str, path: str, description: str, effect: Effect) -> Fault:
+    """A fault on one file of the agent's workspace, named by its relative path."""
+    return Fault(fault_id, WORKSPACE, description, effect, when={"path": path})
 
 
 class Injector:

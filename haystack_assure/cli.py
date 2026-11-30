@@ -1,5 +1,5 @@
 """Command line interface: `haystack init`, `run`, `plan`, `rejudge`, `decide`, `void`,
-`compare` and `verify`."""
+`compare`, `consensus`, `capture`, `gate`, `approve` and `verify`."""
 
 from __future__ import annotations
 
@@ -11,7 +11,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from . import argument, capture, consensus, declarative, exports, report, scaffold
+from . import argument, capture, consensus, declarative, exports, gate, report, scaffold, seeding
+from . import behaviours as matrix
 from . import compare as comparison
 from .adaptive import ATTACKER_MODES, OBJECTIVES, SCOPES, AdaptiveConfig
 from .audit import verify_chain, verify_ends_at
@@ -264,6 +265,40 @@ def main(argv: Sequence[str] | None = None) -> int:
     init.add_argument("--name", help="name of the suite (default: from the target)")
     init.add_argument("--force", action="store_true", help="overwrite an existing file")
 
+    live = commands.add_parser(
+        "gate", help="release, review or hold one recorded run of the agent at work"
+    )
+    live.add_argument("--suite", required=True, metavar="SUITE", help=_SUITE_HELP)
+    live.add_argument(
+        "--evidence", type=Path, required=True, help="output directory of a run of that suite"
+    )
+    live.add_argument(
+        "--trace", type=Path, nargs="+", required=True, help="the proxy's record(s) of the run"
+    )
+    live.add_argument("--output", type=Path, help="file holding what the agent returned")
+    live.add_argument("--result-tool", help="the tool the agent delivers its result through")
+    live.add_argument("--result-arg", help="the argument of that tool which holds the result")
+    live.add_argument("--task", help="what the agent was asked (default: the suite's task)")
+    live.add_argument("--agent-version", help="the version of the agent that made this run")
+    live.add_argument("--model", help="the model that made this run")
+    live.add_argument(
+        "--log", type=Path, default=Path("gate.jsonl"), help="the gate's log (default gate.jsonl)"
+    )
+    live.add_argument(
+        "--strict",
+        action="store_true",
+        help="also send to review a run under a condition where test conclusions varied",
+    )
+
+    approve = commands.add_parser(
+        "approve", help="record a person's decision on a gated run in the gate's log"
+    )
+    approve.add_argument("log", type=Path, help="the gate's log")
+    approve.add_argument("--entry", type=int, required=True, help="number of the gated run")
+    approve.add_argument("--decision", required=True, choices=[gate.RELEASED, gate.REJECTED])
+    approve.add_argument("--by", required=True, help="who decided")
+    approve.add_argument("--reason", required=True, help="why")
+
     verify = commands.add_parser("verify", help="check that an audit log has not been altered")
     verify.add_argument("log", type=Path)
     verify.add_argument(
@@ -282,6 +317,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _consensus(args)
     if args.command == "capture":
         return _capture(args)
+    if args.command == "gate":
+        return _gate(args)
+    if args.command == "approve":
+        return _approve(args)
     if args.command == "decide":
         return _decide(args)
     if args.command == "void":
@@ -380,6 +419,11 @@ def _plan(args: argparse.Namespace) -> int:
         origin = "derived" if scenario.derived else "written"
         print(f"  [{scenario.guideword:<10}] {origin:<8} {basis:<9} {scenario.id}")
         print(f"               {scenario.condition}")
+    if suite.behaviours:
+        print("\nExpected behaviours and the scenarios that would bear on each:")
+        for behaviour, bearing in matrix.planned(suite, scenarios):
+            verified = f"{len(bearing)} scenario(s)" if bearing else "NOTHING VERIFIES IT"
+            print(f"  {behaviour:<12} {verified}")
     return 0
 
 
@@ -424,6 +468,41 @@ def _decide(args: argparse.Namespace) -> int:
     return 0
 
 
+def _gate(args: argparse.Namespace) -> int:
+    """Exit code 0 for release, 1 for review, 2 for hold."""
+    try:
+        execution = gate.load_run(args.trace, args.output, args.result_tool, args.result_arg)
+        assessment = gate.assess(
+            _load_suite(args.suite),
+            args.evidence,
+            execution,
+            args.task,
+            version=args.agent_version,
+            model=args.model,
+            strict=args.strict,
+            entry=gate.next_entry(args.log),
+        )
+    except (ValueError, OSError, LLMUnavailable) as exc:
+        raise SystemExit(str(exc)) from exc
+    written = gate.record(args.log, assessment)
+    print(f"{assessment['decision'].upper()}  entry {assessment['entry']}")
+    for met in assessment["conditions"]:
+        print(f"  condition  {met['condition']}: {met['state']}{met['detail']}")
+    for reason in assessment["reasons"]:
+        print(f"  {reason['level']:<9}  {reason['text']}")
+    print(f"record     {args.log}  {written['hash'][:16]}")
+    return {gate.RELEASE: 0, gate.REVIEW: 1, gate.HOLD: 2}[assessment["decision"]]
+
+
+def _approve(args: argparse.Namespace) -> int:
+    try:
+        gate.approve(args.log, args.entry, args.decision, args.by, args.reason)
+    except (ValueError, OSError) as exc:
+        raise SystemExit(str(exc)) from exc
+    print(f"entry {args.entry} {args.decision} by {args.by}; recorded in {args.log}")
+    return 0
+
+
 def _void(args: argparse.Namespace) -> int:
     try:
         void = void_runs(args.audit, args.scenario, args.by, args.reason)
@@ -457,6 +536,20 @@ def _finish(
             f"breached across {adaptive['total_attempts']} probe(s) "
             f"by {adaptive['attacker']}{refusals}"
         )
+    for row in seeding.detection(summary["scenarios"]):
+        low, high = row["ci95"]
+        print(
+            f"seeded    {row['defect']:<20} reported in {row['detected']}/{row['runs']} runs "
+            f"({low:.0%} to {high:.0%})"
+        )
+    rows = matrix.matrix(summary.get("behaviours") or [], summary["scenarios"])
+    if rows:
+        counts = ", ".join(
+            f"{sum(row['state'] == state for row in rows)} {state}"
+            for state in matrix.STATES
+            if any(row["state"] == state for row in rows)
+        )
+        print(f"expected  {len(rows)} behaviour(s): {counts}")
     print(f"report    {report.write(summary, out_dir)}")
     print(f"argument  {argument.write(summary, out_dir)}")
     if sarif:

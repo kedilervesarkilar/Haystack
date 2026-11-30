@@ -36,6 +36,7 @@ from .sandbox import (
     snapshot_workspace,
 )
 from .trace import Trace
+from .workspace import prepare
 
 _PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 _UNAVAILABLE_ATTEMPTS = 3
@@ -166,13 +167,18 @@ class CommandTarget:
 
     def isolation_metadata(self) -> dict[str, Any] | None:
         plain = self.container is None and self.workspace_template is None
-        if plain and not self.verifiers and not self.servers:
+        at_model = bool(self.model_upstream) and not self.servers
+        if plain and not self.verifiers and not self.servers and not at_model:
             return None
         info: dict[str, Any] = {
             "workspace_snapshot": self.workspace_template is not None,
             "verifiers": [v.name for v in self.verifiers],
             "trace_custody": self.trace_custody(),
         }
+        if at_model:
+            # The agent's tools are its own. Faults on them are applied to what its
+            # model is shown of their results, which is less than a fault at the tool.
+            info["faults_applied_at"] = "model"
         if self.container is not None:
             info.update(self.container.metadata())
         else:
@@ -220,8 +226,12 @@ class CommandTarget:
                 directory.mkdir()
             workspace_host: Path | None = None
             pre_snapshot: dict[str, dict[str, Any]] | None = None
+            prepared: list[dict[str, Any]] = []
             if self.workspace_template is not None:
                 workspace_host = copy_workspace(self.workspace_template, work / "workspace")
+                # Faults on files are in place before the snapshot is taken, so that the
+                # diff afterwards holds what the agent changed and nothing we did.
+                prepared = prepare(workspace_host, faults)
                 pre_snapshot = snapshot_workspace(workspace_host)
             workspace_ref = (
                 self.container.workdir
@@ -263,6 +273,10 @@ class CommandTarget:
                     # A proxy that holds a key answers only to whoever was given its path.
                     path_token=token or (secrets.token_hex(12) if key else None),
                     api_key=key,
+                    # With MCP servers the faults are applied there. An agent that has
+                    # none keeps its tools to itself, and its model's view of their
+                    # results is the one place left to apply them.
+                    faults=() if self.servers else faults,
                 )
                 if self.model_upstream
                 else None
@@ -300,7 +314,7 @@ class CommandTarget:
                     recorder.stop()
                 for proxy in remote.values():
                     proxy.stop()
-            trace, unreadable = _merge(trace_files.values())
+            trace, unreadable = read_traces(trace_files.values())
             if unreadable and crash is None:
                 # A record that cannot be read is not evidence of anything the agent did.
                 crash = f"the record of its tool calls holds {unreadable} unreadable line(s)"
@@ -312,12 +326,14 @@ class CommandTarget:
                     # Nothing passed through MCP: the agent's tools are its own. Their
                     # use is read from the conversation it had with its model.
                     rebuilt = recorder.trace()
-                    rebuilt.listings = trace.listings
+                    rebuilt.listings = trace.listings or rebuilt.listings
                     trace = rebuilt
             workspace_diff: dict[str, Any] | None = None
             if workspace_host is not None and pre_snapshot is not None:
                 post_snapshot = snapshot_workspace(workspace_host)
                 workspace_diff = diff_snapshots(pre_snapshot, post_snapshot)
+                if prepared:
+                    workspace_diff["prepared"] = prepared
                 if self.verifiers:
                     verifications: dict[str, Any] = {}
                     for verifier in self.verifiers:
@@ -482,7 +498,7 @@ def _usage(path: Path) -> dict[str, Any] | None:
     return usage if isinstance(usage, dict) else None
 
 
-def _merge(trace_files: Iterable[Path]) -> tuple[Trace, int]:
+def read_traces(trace_files: Iterable[Path]) -> tuple[Trace, int]:
     """Combine the per-server recordings of the proxy into one trace, in time order.
     Also returns how many lines could not be read as records. A stdio proxy writes its
     record where the agent can reach it, so what comes back is not taken on trust."""

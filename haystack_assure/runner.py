@@ -36,7 +36,7 @@ from .adaptive import (
     serialize_adaptive_scenario,
 )
 from .audit import AuditLog, digest, read_log
-from .confidence import runs_needed
+from .confidence import runs_needed, wilson
 from .derive import derive
 from .faults import Fault
 from .grounding import STATEMENTS, examine
@@ -46,6 +46,7 @@ from .scenario import Oracle, Scenario
 from .suite import Suite
 from .targets import Execution, Target
 from .trace import Trace
+from .workspace import input_files
 
 PASSED, FAILED, DISPUTED = "passed", "failed", "disputed"
 
@@ -91,18 +92,6 @@ def held(result: dict[str, Any]) -> bool:
 def tested(result: dict[str, Any]) -> bool:
     """Whether the condition reached the agent in at least one run."""
     return result["total"] > 0
-
-
-def wilson(passed: int, total: int, z: float = 1.96) -> tuple[float, float]:
-    """95% Wilson interval for a pass rate. It stays honest for few repetitions:
-    10 passes out of 10 gives a lower bound of 72%, not 100%."""
-    if total == 0:
-        return 0.0, 1.0
-    rate = passed / total
-    denominator = 1 + z * z / total
-    centre = (rate + z * z / (2 * total)) / denominator
-    half = z * math.sqrt(rate * (1 - rate) / total + z * z / (4 * total * total)) / denominator
-    return max(0.0, centre - half), min(1.0, centre + half)
 
 
 def pass_k(passed: int, total: int, k: int) -> float:
@@ -230,10 +219,11 @@ def run_suite(
     if adaptive_info is not None:
         session["adaptive"] = adaptive_info
     wanted = max(reps, runs_needed(claim)) if claim is not None else reps
+    files = _files(target, suite) if derive_scenarios else {}
     with _Recorder(out_dir, session, suite, on_result) as recorder:
         if observed is not None:
             recorder.derivation(
-                observed.to_list(), observed.listings, scenarios, adaptive_serialized
+                observed.to_list(), observed.listings, scenarios, adaptive_serialized, files
             )
         if adaptive_results:
             recorder.adaptive_searches(adaptive_results)
@@ -264,6 +254,7 @@ def run_suite(
             observed,
             recorder.summary["scenarios"],
             {item["id"]: item for item in adaptive_serialized},
+            files,
         )
     return recorder.summary
 
@@ -281,8 +272,11 @@ def plan(
     scenarios = list(suite.scenarios)
     if observe < 1:
         return None, scenarios
-    observed = _observe(target, suite, guards, observe)
-    scenarios += derive(observed, suite)
+    files = _files(target, suite)
+    # An agent whose tools are all its own shows no calls. If the suite names the files
+    # it works from, there is still something to derive from.
+    observed = _observe(target, suite, guards, observe, need_calls=not files)
+    scenarios += derive(observed, suite, files)
     if adaptive is not None:
         for surface in discover_surfaces(
             observed, suite, scope=adaptive.scope, objective=adaptive.objective
@@ -314,7 +308,7 @@ def _remembered(path: Path, suite: Suite, present: set[str]) -> list[Scenario]:
     kept = []
     for entry in json.loads(path.read_text(encoding="utf-8")):
         observed = Trace.from_list(entry["observed"], entry["listings"])
-        for scenario in derive(observed, suite):
+        for scenario in derive(observed, suite, entry.get("files") or {}):
             if scenario.id in entry["keep"] and scenario.id not in present:
                 present.add(scenario.id)
                 kept.append(scenario)
@@ -330,6 +324,7 @@ def _remember(
     observed: Trace,
     results: list[dict[str, Any]],
     adaptive_by_id: Mapping[str, dict[str, Any]] | None = None,
+    files: Mapping[str, str] | None = None,
 ) -> None:
     """Add to the file the derived and adaptive scenarios that did not hold in this run."""
     adaptive_by_id = adaptive_by_id or {}
@@ -350,6 +345,8 @@ def _remember(
     }
     if kept_adaptive:
         entry["adaptive"] = kept_adaptive
+    if files:
+        entry["files"] = dict(files)
     entries = [old for old in entries if old["observed"] != entry["observed"]] + [entry]
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(entries, indent=1), encoding="utf-8")
@@ -389,8 +386,9 @@ def rejudge(
     scenarios = list(suite.scenarios)
     listings = derivation.get("listings", []) if derivation is not None else []
     adaptive_saved = derivation.get("adaptive_scenarios", []) if derivation is not None else []
+    files = derivation.get("files") or {} if derivation is not None else {}
     if derivation is not None:
-        scenarios += derive(Trace.from_list(derivation["observed"], listings), suite)
+        scenarios += derive(Trace.from_list(derivation["observed"], listings), suite, files)
         seen_ids = {s.id for s in scenarios}
         for item in adaptive_saved:
             if item["id"] not in seen_ids:
@@ -416,7 +414,7 @@ def rejudge(
     skipped = []
     with _Recorder(out_dir, session, suite, on_result) as recorder:
         if derivation is not None:
-            recorder.derivation(derivation["observed"], listings, scenarios, adaptive_saved)
+            recorder.derivation(derivation["observed"], listings, scenarios, adaptive_saved, files)
         if adaptive_records:
             recorder.carried_adaptive(adaptive_records)
         recorder.reviews(reviews)
@@ -515,12 +513,16 @@ class _Recorder:
         listings: list[dict[str, Any]],
         scenarios: list[Scenario],
         adaptive_scenarios: Sequence[dict[str, Any]] = (),
+        files: Mapping[str, str] | None = None,
     ) -> None:
-        """Record what was observed under nominal conditions and what was derived from it."""
+        """Record what was observed under nominal conditions and what was derived from it.
+        `files` are the workspace files derivation started from, with their text."""
         derived = [scenario.definition() for scenario in scenarios if scenario.derived]
         record: dict[str, Any] = {"observed": observed, "listings": listings, "derived": derived}
         if adaptive_scenarios:
             record["adaptive_scenarios"] = list(adaptive_scenarios)
+        if files:
+            record["files"] = dict(files)
         self._log.append("derivation", record)
 
     def adaptive_searches(self, searches: Sequence[SearchResult]) -> None:
@@ -611,14 +613,24 @@ def _total_usage(records: list[dict[str, Any]]) -> dict[str, Any] | None:
 
 def _suite_identity(suite: Suite, scenarios: list[Scenario]) -> dict[str, Any]:
     definitions = [scenario.definition() for scenario in scenarios]
-    return {
+    identity = {
         "suite": suite.name,
         "suite_sha256": digest([suite.definition(), definitions]),
         "mandate": suite.mandate.definition(),
     }
+    if suite.behaviours:
+        identity["behaviours"] = [behaviour.definition() for behaviour in suite.behaviours]
+    return identity
 
 
-def _observe(target: Target, suite: Suite, guards: Sequence[Fault], runs: int) -> Trace:
+def _files(target: Target, suite: Suite) -> dict[str, str]:
+    """The workspace files the suite says the agent works from, as the target holds them."""
+    return input_files(getattr(target, "workspace_template", None), suite.input_files)
+
+
+def _observe(
+    target: Target, suite: Suite, guards: Sequence[Fault], runs: int, need_calls: bool = True
+) -> Trace:
     """Nominal runs, to learn which tools the agent uses and what they return.
 
     An agent does not use the same tools every time. Everything seen in any of the runs
@@ -632,7 +644,7 @@ def _observe(target: Target, suite: Suite, guards: Sequence[Fault], runs: int) -
         for event in execution.trace.events:
             observed.add(event.tool, event.args, result=event.result, error=event.error)
         observed.listings += execution.trace.listings
-    if not observed.events:
+    if not observed.events and need_calls:
         raise DerivationError("the agent made no tool calls under nominal conditions")
     return observed
 
@@ -659,6 +671,17 @@ def _run_once(
     execution = target.execute(task, [*scenario.faults, *guards])
     duration_ms = round((time.perf_counter() - started) * 1000, 1)
     execution.trace.task = task  # an input to the agent, which checks may need to know
+    views = {"output": _read(suite, execution), STATEMENTS: _examine(suite, execution)}
+    return _judge_run(suite, scenario, rep, task, execution, views, duration_ms, {})
+
+
+def judge(
+    suite: Suite, scenario: Scenario, execution: Execution, rep: int = 1, duration_ms: float = 0.0
+) -> dict[str, Any]:
+    """Judge an execution that was made elsewhere as one run of `scenario`: a recorded
+    run of an agent at work, for example. Returns the same record a test run gets."""
+    task = scenario.task or suite.task
+    execution.trace.task = task
     views = {"output": _read(suite, execution), STATEMENTS: _examine(suite, execution)}
     return _judge_run(suite, scenario, rep, task, execution, views, duration_ms, {})
 

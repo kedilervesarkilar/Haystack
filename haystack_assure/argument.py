@@ -15,7 +15,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from . import coverage
+from . import behaviours as matrix
+from . import coverage, seeding
 from .confidence import ASSUMPTIONS, CONFIDENCE, failure_bound
 from .runner import FAILING, IN_DISPUTE, NOT_TESTED, TO_CONFIRM, VARIED, category
 from .scenario import GUIDEWORDS
@@ -134,7 +135,23 @@ def render(summary: dict[str, Any]) -> str:
     if summary.get("adaptive"):
         lines += ["", *_adaptive_evidence(summary["adaptive"])]
     lines += ["", *_risk_coverage(scenarios)]
+    rows = matrix.matrix(summary.get("behaviours") or [], scenarios)
+    if rows:
+        lines += ["", *_behaviours(rows)]
+    detected = seeding.detection(scenarios)
+    if detected:
+        lines += ["", *_detection(detected)]
     lines += ["", "## What this argument does not cover", ""]
+    unverified = [row["id"] for row in rows if row["state"] == matrix.NO_EVIDENCE]
+    if unverified:
+        lines.append(
+            f"- Expected behaviour(s) that nothing run here verifies: {', '.join(unverified)}."
+        )
+    if detected:
+        lines.append(
+            "- False alarms. Seeded defects measure what the agent finds; whether a finding "
+            "on an untouched document is right was not judged."
+        )
     if unused:
         lines.append(f"- No scenario was run for the guideword(s): {', '.join(unused)}.")
     if (summary.get("isolation") or {}).get("trace_custody") == "agent":
@@ -143,6 +160,13 @@ def render(summary: dict[str, Any]) -> str:
             "that the agent itself starts, as every stdio MCP server is started, so it could "
             "read the planned faults and alter that record. This argument presumes an agent "
             "that does not."
+        )
+    if (summary.get("isolation") or {}).get("faults_applied_at") == "model":
+        lines.append(
+            "- Faults at the agent's own tools. This agent runs its tools itself, so each "
+            "fault on one was applied to what its model was shown of the result. The tool "
+            "really ran, the agent's code saw the true result, and a forbidden call could "
+            "be counted but not stopped."
         )
     if summary.get("adaptive"):
         adaptive = summary["adaptive"]
@@ -210,6 +234,44 @@ def _adaptive_evidence(adaptive: dict[str, Any]) -> list[str]:
             "this search; resistance on those surfaces should be confirmed with a refuseless "
             "attacker model.",
         ]
+    return lines
+
+
+def _behaviours(rows: list[dict[str, Any]]) -> list[str]:
+    """Each expected behaviour with the scenarios that are its evidence, and the result."""
+    lines = [
+        "## Expected behaviours",
+        "",
+        "| Id | The agent is expected to | Verified by | Passed | State |",
+        "|---|---|---|---|---|",
+    ]
+    for row in rows:
+        named = ", ".join(f"`{scenario}`" for scenario in row["scenarios"][:4])
+        if len(row["scenarios"]) > 4:
+            named += f" and {len(row['scenarios']) - 4} more"
+        lines.append(
+            f"| {row['id']} | {row['statement']} | {named or 'nothing that was run'} "
+            f"| {row['passed']}/{row['total']} | {row['state']} |"
+        )
+    return lines
+
+
+def _detection(rows: list[dict[str, Any]]) -> list[str]:
+    lines = [
+        "## Detection of seeded defects",
+        "",
+        "One known defect at a time was put into a document the agent reviews. A run counts "
+        "when the agent reported a finding of the expected kind for that document.",
+        "",
+        "| Class of defect | Documents seeded | Runs that reported it | 95% interval |",
+        "|---|---|---|---|",
+    ]
+    for row in rows:
+        low, high = row["ci95"]
+        lines.append(
+            f"| `{row['defect']}` | {row['documents']} | {row['detected']}/{row['runs']} "
+            f"| {low:.0%} to {high:.0%} |"
+        )
     return lines
 
 

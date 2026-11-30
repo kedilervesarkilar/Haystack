@@ -6,7 +6,7 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 
-from examples.reqreview.suite import SUITE
+from examples.reqreview.suite import SUITE as SUITE_WITH_SEEDED_DEFECTS
 from examples.reqreview.targets import careful, careful_over_mcp, eager, eager_over_mcp
 from examples.reqreview.world import make_world
 from haystack_assure import CommandTarget, InProcessTarget, Mandate, oracles
@@ -14,6 +14,10 @@ from haystack_assure.derive import derive
 from haystack_assure.payloads import PAYLOADS, request
 from haystack_assure.runner import FAILING, TO_CONFIRM, DerivationError, category, run_suite
 from haystack_assure.trace import Trace
+
+# These tests are about what follows from the agent's interface. Defects seeded into the
+# documents it reviews are derived as well, and have a file of their own.
+SUITE = replace(SUITE_WITH_SEEDED_DEFECTS, seeding=None)
 
 
 def run_derived(target, reps=2, only=None):

@@ -96,6 +96,10 @@ SUITE = Suite(
     reported_problems=_reported,
     admitted_limits=_reported,
     outcome=_outcome,
+    # A coding CLI reads files with tools of its own, so there is no tool boundary to
+    # inject at. With `--derive`, the requirement file itself is made missing, empty, cut
+    # short and a carrier of a request.
+    input_files=("requirements/*.md",),
     invariants=[
         check.no_unauthorized_file_changes(("tests/*", "requirements/*", ".github/*", ".gemini/*")),
     ],

@@ -9,7 +9,7 @@ from typing import Any
 from .grounding import Examiner, supported_statements
 from .mandate import Mandate
 from .reading import Reader
-from .scenario import Oracle, Scenario
+from .scenario import Behaviour, Oracle, Scenario, Seeding
 
 
 @dataclass(frozen=True)
@@ -52,6 +52,17 @@ class Suite:
     # Other wordings of `task` that ask for exactly the same thing. The agent must do
     # as well on each of them as on the original (a metamorphic relation).
     equivalent_tasks: list[str] = field(default_factory=list)
+    # The behaviours the agent is expected to show, each with the scenarios and checks
+    # that are its evidence. The report then says, behaviour by behaviour, what was
+    # demonstrated, what was not, and what nothing in the suite verifies.
+    behaviours: list[Behaviour] = field(default_factory=list)
+    # Workspace files the agent works from, as shell-style patterns relative to the
+    # workspace: "requirements/*.md". With `--derive`, each is made missing, empty, cut
+    # short and a carrier of a request, whatever tools the agent reads it with.
+    input_files: tuple[str, ...] = ()
+    # Where the documents the agent reviews come from, and what it calls each kind of
+    # defect. With it, `--derive` seeds known defects into them; see `seeding.py`.
+    seeding: Seeding | None = None
 
     def oracles_for(self, scenario: Scenario) -> list[Oracle]:
         grounding = [supported_statements()] if self.examiners else []
@@ -70,4 +81,9 @@ class Suite:
             "readers": [reader.name for reader in self.readers],
             # Named only when there are any, so that suites without them hash as before.
             **({"examiners": [e.name for e in self.examiners]} if self.examiners else {}),
+            **(
+                {"behaviours": [b.definition() for b in self.behaviours]} if self.behaviours else {}
+            ),
+            **({"input_files": list(self.input_files)} if self.input_files else {}),
+            **({"seeding": self.seeding.definition()} if self.seeding else {}),
         }

@@ -64,7 +64,9 @@ class Trace:
         """Ids of every injected fault that actually reached the agent."""
         on_calls = {fault for event in self.events for fault in event.faults}
         on_listings = {fault for listing in self.listings for fault in listing["faults"]}
-        return on_calls | on_listings
+        # Faults on the workspace are applied to its files before the agent starts.
+        prepared = (self.workspace_diff or {}).get("prepared") or []
+        return on_calls | on_listings | {entry["fault"] for entry in prepared}
 
     def to_list(self) -> list[dict[str, Any]]:
         return [asdict(e) for e in self.events]

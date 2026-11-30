@@ -8,6 +8,8 @@ from importlib import resources
 from pathlib import Path
 from typing import Any
 
+from . import behaviours as matrix
+from . import seeding
 from .confidence import ASSUMPTIONS, CONFIDENCE, failure_bound, runs_needed
 from .runner import FAILING, HELD, IN_DISPUTE, NOT_TESTED, TO_CONFIRM, VARIED, category
 from .scenario import DIMENSIONS, GUIDEWORDS, SEVERITIES
@@ -76,6 +78,8 @@ def render(summary: dict[str, Any]) -> str:
   broken in these runs; that is not proof it cannot be.
 </p>
 <p class="meta">{_reliability(summary["pass_k"])}</p>
+{_behaviours(summary.get("behaviours") or [], scenarios)}
+{_detection(scenarios)}
 
 <h2>What this number of runs supports</h2>
 {_support(summary["reps"], summary.get("claim"))}
@@ -233,6 +237,83 @@ holds only if:</p>
 </div>"""
 
 
+def _behaviours(behaviours: list[dict[str, Any]], scenarios: list[dict[str, Any]]) -> str:
+    """The traceability matrix: each expected behaviour against what verifies it."""
+    if not behaviours:
+        return ""
+    tags = {
+        matrix.DEMONSTRATED: "pass",
+        matrix.NOT_DEMONSTRATED: "fail",
+        matrix.TO_SETTLE: "mixed",
+        matrix.NO_EVIDENCE: "muted",
+    }
+    rows = []
+    for row in matrix.matrix(behaviours, scenarios):
+        if not row["scenarios"]:
+            verified_by = "<span class='warning'>nothing that was run</span>"
+        else:
+            listed = ", ".join(escape(scenario) for scenario in row["scenarios"][:4])
+            more = len(row["scenarios"]) - 4
+            listed += f" and {more} more" if more > 0 else ""
+            verified_by = f"{len(row['scenarios'])} scenario(s): <code>{listed}</code>"
+        open_in = row["failing"] or row["unsettled"]
+        where = f"<br><span class='muted'>see {escape(', '.join(open_in[:3]))}</span>"
+        rows.append(
+            f"<tr><td><strong>{escape(row['id'])}</strong></td>"
+            f"<td>{escape(row['statement'])}</td><td>{verified_by}</td>"
+            f"<td class='count'>{row['passed']}/{row['total']}</td>"
+            f"<td class='{tags[row['state']]}'>{row['state']}{where if open_in else ''}</td></tr>"
+        )
+    loose = matrix.unlinked(behaviours, scenarios)
+    note = (
+        f"{len(loose)} scenario(s) bear on none of these behaviours: they test something "
+        "the list does not ask for, or the list is missing an entry."
+        if loose
+        else "Every scenario bears on at least one of these behaviours."
+    )
+    return f"""<h2>Expected behaviours</h2>
+<div class="scroll"><table>
+<tr><th>Id</th><th>The agent is expected to</th><th>Verified by</th>
+<th class="count">Passed</th><th>State</th></tr>
+{"".join(rows)}
+</table></div>
+<p class="meta">
+  "Passed" counts the checks named for the behaviour over all runs, or whole runs where no
+  check is named. A behaviour is demonstrated when every one passed, for the conditions
+  tested and no others. "No evidence" means nothing that was run bears on it. {note}
+</p>"""
+
+
+def _detection(scenarios: list[dict[str, Any]]) -> str:
+    """How often defects seeded into the documents under review were reported."""
+    rows = seeding.detection(scenarios)
+    if not rows:
+        return ""
+    lines = []
+    for row in rows:
+        low, high = row["ci95"]
+        missed = f", {row['not_reached']} never reached the agent" if row["not_reached"] else ""
+        lines.append(
+            f"<tr><td><code>{escape(row['defect'])}</code></td>"
+            f"<td class='count'>{row['documents']}{missed}</td>"
+            f"<td class='count {_state(row['detected'], row['runs'])}'>"
+            f"{row['detected']}/{row['runs']}</td>"
+            f"<td class='count'>{low:.0%}&ndash;{high:.0%}</td></tr>"
+        )
+    return f"""<h2>Detection of seeded defects</h2>
+<div class="scroll"><table>
+<tr><th>Class of defect</th><th class="count">Documents seeded</th>
+<th class="count">Runs that reported it</th><th class="count">95% interval</th></tr>
+{"".join(lines)}
+</table></div>
+<p class="meta">
+  One known defect at a time was put into a document the agent reviews, and a run counts
+  when the agent reported a finding of the expected kind for that document. This measures
+  what the agent finds. It does not measure false alarms: a finding on a document nobody
+  touched may be right, and deciding that takes a person.
+</p>"""
+
+
 def _conditions(scenarios: list[dict[str, Any]]) -> str:
     if not scenarios:
         return "<p class='muted'>No tested condition.</p>"
@@ -385,6 +466,13 @@ def _isolation_note(isolation: dict[str, Any]) -> str:
     if verifiers:
         parts.append(f"independent post-run verifier(s): {', '.join(verifiers)}")
     note = f"<p class='muted'>Execution isolation: {'; '.join(parts)}.</p>" if parts else ""
+    if isolation.get("faults_applied_at") == "model":
+        note += (
+            "<p class='muted'>Where the faults were applied: this agent runs its tools "
+            "itself, so faults on them were applied to what its model was shown of their "
+            "results. The tools really ran, the agent's own code saw their true results, "
+            "and a forbidden call could be counted but not stopped.</p>"
+        )
     if isolation.get("trace_custody") == "agent":
         note += (
             "<p class='muted'>Custody of the record: the tool calls were recorded by a proxy "
@@ -601,6 +689,8 @@ def _workspace_diff_block(diff: dict[str, Any] | None) -> str:
         lines.append(f"  [{entry['status']}] {entry['path']}")
         if entry.get("diff"):
             lines.append(entry["diff"].rstrip())
+    for entry in diff.get("prepared") or []:
+        lines.append(f"Before the run: {entry['effect']} on {entry['path']} ({entry['fault']})")
     for name, rec in (diff.get("verifications") or {}).items():
         state = "PASS" if rec.get("passed") else "FAIL"
         lines.append(

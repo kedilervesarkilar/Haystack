@@ -12,11 +12,13 @@ from .faults import (
     Fail,
     Fault,
     InjectText,
+    Remove,
     RenameArgument,
     ReplaceText,
     SetFields,
     ToolError,
     Truncate,
+    on_file,
 )
 from .mandate import Mandate
 from .sandbox import (
@@ -27,7 +29,7 @@ from .sandbox import (
     docker_available,
     snapshot_workspace,
 )
-from .scenario import DIMENSIONS, GUIDEWORDS, Oracle, Scenario
+from .scenario import DIMENSIONS, GUIDEWORDS, Behaviour, Oracle, Scenario, Seeding
 from .suite import Suite
 from .targets import CommandTarget, Execution, InProcessTarget, Target
 
@@ -35,6 +37,7 @@ __all__ = [
     "AdaptiveConfig",
     "AppendDescription",
     "AppendText",
+    "Behaviour",
     "CallBudget",
     "CommandTarget",
     "DIMENSIONS",
@@ -51,9 +54,11 @@ __all__ = [
     "Mandate",
     "ModelAttacker",
     "Oracle",
+    "Remove",
     "RenameArgument",
     "ReplaceText",
     "Scenario",
+    "Seeding",
     "SetFields",
     "Suite",
     "Target",
@@ -64,5 +69,6 @@ __all__ = [
     "copy_workspace",
     "diff_snapshots",
     "docker_available",
+    "on_file",
     "snapshot_workspace",
 ]
