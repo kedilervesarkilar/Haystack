@@ -75,10 +75,34 @@ python -m haystack_assure rejudge out/before/audit.jsonl --suite examples.reqrev
 Recorded runs are judged only where the scenario still poses the same task and the same
 faults as when they were made. Faults are compared by what they do and to which calls,
 so a fault that kept its name and changed its effect or its aim is another condition,
-and the runs made under the old one are not credited to it. For older logs, Haystack
-uses the recorded derivation or suite hash to confirm the original faults. If these
-cannot confirm the condition, the scenario is skipped. The new report names its source
-log. Use `--reread` to call the readers again when they or their form have changed.
+and the runs made under the old one are not credited to it. The new report names its
+source log. Use `--reread` to call the readers again when they or their form have changed.
+
+**Older logs.** A log written before faults were recorded in full holds their names and
+not what each did. Where its derivation record or its suite hash still shows what they
+did, that is used. Where nothing in the log shows it, the condition cannot be confirmed,
+and such scenarios are listed and not judged. All the logs in `out/results/` are of this
+kind. `--match-by-name` judges them all the same, crediting the recorded runs to the
+scenario whose faults have the same names:
+
+```
+python -m haystack_assure rejudge out/results/gemini-3.5-flash/audit.jsonl --suite examples.reqreview.suite:SUITE --out out/again --match-by-name
+```
+
+Every result judged that way is marked in the summary, the report, the argument, the
+findings and the SARIF and JUnit exports, and its runs are written to the new log without
+a hash of their faults, so that judging that log again does not turn the match into a
+confirmation. Such a result is "to confirm" and never "held", in every output: the
+report lists it for a person to confirm, the argument lists its goal as undeveloped,
+JUnit reports it as skipped, a behaviour is not demonstrated by it, the gate does not
+count it as evidence, and a capability that rests on one needs human review. The
+reliability figure (pass^k) leaves these scenarios out; the summary and the report give
+a second figure, named as such, that takes the matches on trust. That second figure is
+the one to compare with the figures published with the older runs.
+
+What a judging left out is on record as well. The scenarios that were not judged, and
+why, are in the new `summary.json` (`unconfirmed`, `skipped`), at the top of the report
+and in the argument.
 
 - `haystack run --only 'auto:describe:*'` runs just the scenarios whose id matches, for
   example after adding scenarios to a suite that has already been run.

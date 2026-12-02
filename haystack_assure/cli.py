@@ -222,6 +222,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="transcribe recorded prose answers afresh; this calls the suite's readers",
     )
     again.add_argument(
+        "--match-by-name",
+        action="store_true",
+        help="for a log that does not record what its faults did, credit its runs to "
+        "scenarios whose faults have the same names; every result so judged is marked",
+    )
+    again.add_argument(
         "--sarif", action="store_true", help="also write SARIF 2.1.0 findings (results.sarif)"
     )
     again.add_argument(
@@ -310,6 +316,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--strict",
         action="store_true",
         help="also send to review a run under a condition where test conclusions varied",
+    )
+    live.add_argument(
+        "--evidence-head",
+        metavar="HASH",
+        help="the hash the evidence's audit log must end at, kept somewhere else; without "
+        "it a log whose last void was cut off again cannot be told from one never voided",
     )
 
     approve = commands.add_parser(
@@ -453,6 +465,8 @@ def _plan(args: argparse.Namespace) -> int:
         origin = "derived" if scenario.derived else "written"
         print(f"  [{scenario.guideword:<10}] {origin:<8} {basis:<9} {scenario.id}")
         print(f"               {scenario.condition}")
+        if not suite.oracles_for(scenario):
+            print("               NO CHECK APPLIES: whatever its runs do, they will show nothing")
     if suite.behaviours:
         print("\nExpected behaviours and the scenarios that would bear on each:")
         for behaviour, bearing in matrix.planned(suite, scenarios):
@@ -490,13 +504,26 @@ def _rejudge(args: argparse.Namespace) -> int:
             on_result=_print_result,
             reread=args.reread,
             replace=args.replace,
+            by_name=args.match_by_name,
         )
     except (ValueError, OSError, LogBusy) as exc:
         raise SystemExit(str(exc)) from exc
     if summary["skipped"]:
         print(
-            f"\nnot judged, the recorded condition could not be matched: "
-            f"{', '.join(summary['skipped'])}"
+            f"\nnot judged, the scenario poses another condition today than when its runs "
+            f"were made: {', '.join(summary['skipped'])}"
+        )
+    if summary["unconfirmed"]:
+        print(
+            f"\nnot judged, {len(summary['unconfirmed'])} scenario(s) whose runs are in an older "
+            f"log that does not record what their faults did: {', '.join(summary['unconfirmed'])}"
+            "\n--match-by-name judges them on the names of their faults and marks each result"
+        )
+    named = [s["id"] for s in summary["scenarios"] if s.get("matched_by_name")]
+    if named:
+        print(
+            f"\njudged on the names of their faults only: {len(named)} scenario(s). They are "
+            "marked in the summary, the report, the argument, the findings and the exports"
         )
     for void in summary["voided"]:
         runs = len(void["runs"])
@@ -525,6 +552,7 @@ def _gate(args: argparse.Namespace) -> int:
             version=args.agent_version,
             model=args.model,
             strict=args.strict,
+            evidence_head=args.evidence_head,
         )
         written = gate.record(args.log, assessment)
     except (ValueError, OSError, LLMUnavailable, LogBusy) as exc:

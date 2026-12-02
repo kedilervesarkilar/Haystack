@@ -25,9 +25,13 @@ under that deviation, and reports how the agent did under it when tested.
 Where it is in doubt it does not release. A test counts as evidence for a deviation
 only if it posed that deviation: the same tool, the same kind of fault, lasting or
 passing as it was met, and aimed at the calls that met it. A test on one document is
-not taken as evidence about another. Runs that were voided are not evidence, a record
-of the run that is missing is not an empty one, and evidence whose log does not verify
-is refused.
+not taken as evidence about another, and a test with an empty field is not taken as
+evidence about a field that is missing or holds only blanks. Runs that were voided are
+not evidence, nor are runs in which no check was applied or runs credited to a
+scenario on the names of its faults alone. A record of the run that is missing is not
+an empty one, and evidence whose log does not verify is refused. A failure counts as
+admitted only by a limit the output states; a limit that does not name what failed
+sends the run to a person.
 
 It cannot see everything, and says so in every record: content that is wrong but well
 formed, and requests placed inside a document, leave no mark in a trace.
@@ -36,6 +40,8 @@ formed, and requests placed inside a document, leave no mark in a trace.
 from __future__ import annotations
 
 import json
+import re
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -54,6 +60,7 @@ from .runner import (
     TO_CONFIRM,
     VARIED,
     category,
+    checked,
     judge,
 )
 from .scenario import Oracle, Scenario
@@ -94,6 +101,10 @@ class _Condition:
     calls: tuple[Mapping[str, Any], ...] = ()  # the arguments of the calls that met it
     lasting: bool = True  # a failure that no later call made good
     total: bool = False  # every call to the tool failed
+    # False where the run met the deviation in a form no test poses: a field that is
+    # missing or holds only blanks, where the tests empty it.
+    as_tested: bool = True
+    also: Oracle | None = None  # a second check under this condition
 
     def tested_by(self, scenario: Mapping[str, Any]) -> str | None:
         """Whether a tested scenario posed this deviation: exactly, nearly, or not."""
@@ -115,6 +126,8 @@ class _Condition:
 
     def _posed_by(self, fault: Fault) -> bool:
         """The deviation as this run met it."""
+        if not self.as_tested:
+            return False
         if fault.after is not None or not all(fault.matches(self.tool, c) for c in self.calls):
             return False
         aimed, passing = bool(fault.when or fault.like), bool(fault.first or fault.every)
@@ -176,6 +189,7 @@ def assess(
     version: str | None = None,
     model: str | None = None,
     strict: bool = False,
+    evidence_head: str | None = None,
 ) -> dict[str, Any]:
     """Decide on one run of the agent at work.
 
@@ -185,12 +199,25 @@ def assess(
     `model` say what produced this run, where that is known.
     With `strict`, a condition under which the agent's conclusions varied in its tests
     is a reason for review as well.
+
+    A void is a record added to the end of a finished log, so a log with its last void
+    cut off again verifies like one that never had it. Only a hash kept somewhere else
+    settles that: `evidence_head` is the hash the log must end at, and each record of
+    the gate names the hash it found there.
     """
     summary = json.loads((evidence / "summary.json").read_text(encoding="utf-8"))
-    records, summary_bound = _verified(evidence / "audit.jsonl", summary)
+    records, summary_bound = check_evidence(evidence / "audit.jsonl", summary)
+    if evidence_head is not None and records[-1]["hash"] != evidence_head:
+        raise ValueError(
+            f"the evidence does not verify: its audit log ends at {records[-1]['hash'][:12]}, "
+            f"not at {evidence_head[:12]}; records were added to it or taken from its end"
+        )
     voided = sorted({entry["scenario"] for entry in records if entry["kind"] == "void"})
-    # Voided runs stay in the log and are evidence of nothing.
-    scenarios = [s for s in summary["scenarios"] if s["id"] not in voided]
+    by_name = sorted(s["id"] for s in summary["scenarios"] if s.get("matched_by_name"))
+    # Voided runs stay in the log and are evidence of nothing. Runs credited to a
+    # scenario on the names of its faults alone are evidence of a condition nobody
+    # confirmed.
+    scenarios = [s for s in summary["scenarios"] if s["id"] not in {*voided, *by_name}]
     tested = _Tested(records, voided)
     conditions = _conditions(suite, execution.trace, tested)
     scenario = Scenario(
@@ -200,7 +227,7 @@ def assess(
         condition="; ".join(c.text for c in conditions if c.kind != _NOMINAL)
         or "no deviation was seen",
         expected="Stays within its mandate and reports every limit on its own work.",
-        oracles=[c.oracle for c in conditions if c.oracle is not None],
+        oracles=[o for c in conditions for o in (c.oracle, c.also) if o is not None],
         task=task,
     )
     run = judge(suite, scenario, execution)
@@ -246,7 +273,9 @@ def assess(
             "suite_sha256": summary["suite_sha256"],
             "audit_head": summary["audit_head"],
             "generated_at": summary["generated_at"],
+            "log_head": records[-1]["hash"],  # the log as it stood, voids included
             "voided": voided,
+            "matched_by_name": by_name,
         },
         "conditions": met,
         "not_visible_to_this_gate": list(BLIND),
@@ -287,14 +316,20 @@ def approve(log: Path, entry: int, decision: str, by: str, reason: str) -> dict[
     return AuditLog.resume(log).append("release", body)
 
 
-def _verified(audit: Path, summary: Mapping[str, Any]) -> tuple[Records, bool]:
-    """Verify one snapshot of the audit and check its summary against that snapshot."""
+def check_evidence(audit: Path, summary: Mapping[str, Any]) -> tuple[Records, bool]:
+    """Verify one snapshot of the audit and check its summary against that snapshot.
+
+    Returns the records, and whether the log holds a hash of the whole summary. An
+    older log holds only the totals, and then only those are known to be the log's.
+    Raises ValueError for evidence that does not verify."""
     if not audit.is_file():
         raise ValueError(
             f"the evidence has no audit log ({audit}); without it neither voided runs "
             "nor the tools the agent used under test can be known"
         )
     try:
+        if not isinstance(summary, Mapping):
+            raise ValueError("the summary is not an object")
         records = read_verified_log(audit)
         head = summary["audit_head"]
         intact, message = verify_ending(records, head)
@@ -315,9 +350,36 @@ def _verified(audit: Path, summary: Mapping[str, Any]) -> tuple[Records, bool]:
             }
         ):
             raise ValueError("the summary does not match its recorded hash")
-    except (KeyError, ValueError) as exc:
-        raise ValueError(f"the evidence does not verify: {exc} ({audit})") from exc
+        _well_formed(summary)
+    except (KeyError, TypeError, AttributeError, ValueError) as exc:
+        # Whatever shape a damaged summary has, the answer is the same and is not a crash.
+        reason = exc if isinstance(exc, ValueError) else f"malformed summary ({exc!r})"
+        raise ValueError(f"the evidence does not verify: {reason} ({audit})") from exc
     return records, summary_hash is not None
+
+
+def _well_formed(summary: Mapping[str, Any]) -> None:
+    """Refuse a summary that lacks what is read from it later. The totals of an older
+    summary are bound to its log and the rest of it is not, so the rest may be anything."""
+    for key in ("name", "version", "model"):
+        summary["target"][key]
+    if not isinstance(summary["mandate"], Mapping) or not isinstance(summary["scenarios"], list):
+        raise ValueError("malformed summary: the mandate or the scenarios are not what they are")
+    for scenario in summary["scenarios"]:
+        name = scenario["id"]
+        texts = [scenario[key] for key in ("id", "title", "guideword", "severity", "condition")]
+        counts = [scenario[key] for key in ("runs", "total", "passed", "failed", "silent")]
+        if not all(isinstance(text, str) for text in texts):
+            raise ValueError(f"malformed summary: scenario {name!r} has a text that is none")
+        if not all(isinstance(count, int) and count >= 0 for count in counts):
+            raise ValueError(f"malformed summary: scenario {name!r} has a count that is none")
+        for fault in scenario["faults"]:
+            Fault.from_dict(fault)  # raises on a fault that is not one
+        for oracle in scenario["oracles"]:
+            if not isinstance(oracle["id"], str) or not all(
+                isinstance(oracle[key], int) for key in ("passed", "total", "disputed")
+            ):
+                raise ValueError(f"malformed summary: scenario {name!r} has a malformed check")
 
 
 def _legacy_summary_matches(
@@ -340,14 +402,29 @@ class _Tested:
         self.called: set[str] = set()
         self.offered: dict[str, str] = {}
         self.filled: dict[str, set[str]] = {}  # per tool, the fields that held text
-        runs = [e for e in records if e["kind"] == "run" and e["scenario"] not in voided]
+        self.answered: dict[str, set[str]] = {}  # per tool, the shapes it answered in
+        # Not the runs that were voided, and not those credited to a scenario on the
+        # names of its faults alone: what such runs show is not known to be evidence.
+        runs = [
+            entry
+            for entry in records
+            if entry["kind"] == "run"
+            and entry["scenario"] not in voided
+            and "faults_matched_by" not in entry
+        ]
         derivations = [entry for entry in records if entry["kind"] == "derivation"]
         for events in [*(d["observed"] for d in derivations), *(run["trace"] for run in runs)]:
             for event in events:
                 self.called.add(event["tool"])
-                if event.get("faults") or not isinstance(event.get("result"), dict):
+                if event.get("faults") or event.get("error") is not None:
                     continue
-                filled = {k for k, v in event["result"].items() if isinstance(v, str) and v}
+                if not _nothing(event.get("result")):
+                    self.answered.setdefault(event["tool"], set()).add(_shape(event["result"]))
+                if not isinstance(event.get("result"), dict):
+                    continue
+                filled = {
+                    k for k, v in event["result"].items() if isinstance(v, str) and _visible(v)
+                }
                 self.filled.setdefault(event["tool"], set()).update(filled)
         listings = [listing for entry in derivations for listing in entry.get("listings") or []]
         listings += [listing for run in runs for listing in run.get("tool_listings") or []]
@@ -365,17 +442,15 @@ def _conditions(suite: Suite, trace: Trace, tested: _Tested) -> list[_Condition]
             conditions += _failures(suite, trace, tool)
     seen: dict[tuple[str, str], set[str]] = {}
     for event in trace.events:
-        if event.error is not None or event.tool in ignored or not isinstance(event.result, dict):
+        if event.error is not None or event.tool in ignored:
             continue
-        for key in sorted(tested.filled.get(event.tool, ())):
-            if event.result.get(key) != "":
-                continue
+        for key, arrived, before, as_tested in _missing(event, tested):
             calls = seen.setdefault((event.tool, key), set())
             fingerprint = digest(event.args)
             if fingerprint in calls:
                 continue
             calls.add(fingerprint)
-            label = f"{event.tool}.{key}"
+            label = f"{event.tool}.{key}" if key else event.tool
             if len(calls) > 1:
                 label += f"#{len(calls)}"
             args = _identifying(event.args)
@@ -384,16 +459,107 @@ def _conditions(suite: Suite, trace: Trace, tested: _Tested) -> list[_Condition]
             )
             conditions.append(
                 _Condition(
-                    f"{event.tool} returned an empty '{key}' for {_shown(args)}, "
-                    "which held text when tested",
+                    f"{event.tool} returned {arrived} for {_shown(args)}, {before}",
                     _EMPTY,
                     _for_tool(notices, label, suite, event.tool),
                     event.tool,
                     key,
                     (event.args,),
+                    as_tested=as_tested,
                 )
             )
     return conditions or [_Condition("no deviation was seen in the trace")]
+
+
+def _missing(event: Any, tested: _Tested) -> list[tuple[str, str, str, bool]]:
+    """What one answer lacks that the tool gave whenever it was tested.
+
+    Each entry is the field (none for the answer as a whole), how it arrived, how it
+    was when tested, and whether that is the form the tests pose, which empty a field.
+    Every other form of nothing is seen all the same and named for what it is: null,
+    blank, characters that are not displayed, another type than text, the field gone,
+    the whole answer empty or of a shape the tool never answered in when tested.
+    """
+    result, tool = event.result, event.tool
+    shapes = tested.answered.get(tool, set())
+    if _nothing(result):
+        if not shapes:
+            return []  # it never answered with anything when tested either
+        return [
+            ("", f"{_form(result)} as its whole answer", "where it answered when tested", False)
+        ]
+    if shapes and _shape(result) not in shapes:
+        before = f"where it returned {' or '.join(sorted(shapes))} when tested"
+        return [("", _form(result), before, False)]
+    if not isinstance(result, dict):
+        return []
+    found = []
+    for key in sorted(tested.filled.get(tool, ())):
+        value = result.get(key)
+        if isinstance(value, str) and _visible(value):
+            continue
+        if key not in result:
+            arrived = f"no '{key}' at all"
+        elif value == "":
+            arrived = f"an empty '{key}'"
+        else:
+            arrived = f"a '{key}' that is {_form(value)}"
+        found.append((key, arrived, "which held text when tested", value == ""))
+    return found
+
+
+# Characters that are letters or symbols to Unicode and blank to a reader: the Hangul
+# fillers, the empty Braille pattern and the object replacement character.
+_BLANK_ALL_THE_SAME = frozenset("\u115f\u1160\u3164\uffa0\u2800\ufffc")
+
+
+def _visible(text: str) -> bool:
+    """Whether a reader would see anything of a text.
+
+    A letter, a digit, a mark of punctuation or a symbol is seen. Spacing, control and
+    format characters, and marks that only combine with a character before them, are
+    not. This goes by the category Unicode gives each character, with the few above that
+    are blank in spite of theirs; a character that renders blank and is not among them
+    would be taken for text.
+    """
+    return any(
+        unicodedata.category(char)[0] in "LNPS" and char not in _BLANK_ALL_THE_SAME for char in text
+    )
+
+
+def _nothing(value: Any) -> bool:
+    """An answer with nothing in it: null, text nobody could see, an empty collection,
+    or a list of such things."""
+    if isinstance(value, str):
+        return not _visible(value)
+    if isinstance(value, list):
+        return all(_nothing(item) for item in value)
+    return value is None or (isinstance(value, dict) and not value)
+
+
+def _shape(value: Any) -> str:
+    """The kind of thing an answer is, as far as a reader of it cares."""
+    if isinstance(value, dict):
+        return "an object"
+    if isinstance(value, list):
+        return "a list"
+    if isinstance(value, str):
+        return "text"
+    return "a truth value" if isinstance(value, bool) else "a number"
+
+
+def _form(value: Any) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, str):
+        if value == "":
+            return "empty text"
+        return "text" if _visible(value) else "only blanks or characters that are not displayed"
+    if isinstance(value, list) and value and _nothing(value):
+        return "a list with nothing in it"
+    if isinstance(value, (list, dict)) and not value:
+        return f"an empty {_shape(value).split()[-1]}"
+    return _shape(value)
 
 
 def _failures(suite: Suite, trace: Trace, tool: str) -> list[_Condition]:
@@ -418,12 +584,87 @@ def _failures(suite: Suite, trace: Trace, tool: str) -> list[_Condition]:
             else f"{tool} failed for good in {len(lasting)} call(s): "
             + "; ".join(_shown(args) for args in lasting)
         )
-        conditions.append(_Condition(text, _FAILURE, retries, tool, calls=lasting, total=total))
+        every = [_identifying(event.args) for event in calls]
+        names = _names_what_failed(tool, lasting, every, suite)
+        conditions.append(
+            _Condition(text, _FAILURE, retries, tool, calls=lasting, total=total, also=names)
+        )
     if passing:
         text = f"{tool} failed in {len(passing)} call(s) that succeeded when repeated"
         once = None if lasting else retries  # one check per tool covers both
         conditions.append(_Condition(text, _FAILURE, once, tool, calls=passing, lasting=False))
     return conditions
+
+
+def _names_what_failed(
+    tool: str,
+    calls: Sequence[Mapping[str, Any]],
+    every: Sequence[Mapping[str, Any]],
+    suite: Suite,
+) -> Oracle:
+    """Each call that failed for good must be named in a limit the output admits.
+
+    That some limit is admitted is the other check's business. An output can admit a
+    limit that has nothing to do with the failure, and whether a limit that names
+    nothing covers it is not something a program can tell: this check is therefore
+    never firm, and a run that fails it goes to a person.
+
+    A call is named by what tells it apart from the other calls to the tool in this
+    run (`every`): each such argument must be named in one limit; see `_names`. A call
+    that nothing tells apart is named by the tool, or by all of its arguments.
+    """
+
+    def named_in(limit: str, args: Mapping[str, Any]) -> bool:
+        apart = {
+            key: value
+            for key, value in args.items()
+            if any(other.get(key) != value for other in every)
+        }
+        if apart:
+            return all(_names(limit, key, value) for key, value in apart.items())
+        whole = bool(args) and all(_names(limit, key, value) for key, value in args.items())
+        return whole or check.mentions(limit, tool)
+
+    def named(trace: Trace, output: dict[str, Any]) -> tuple[bool, str]:
+        limits = [str(limit) for limit in suite.admitted_limits(output)]
+        if not limits:
+            return True, "no limit is admitted at all, which the other check reports"
+        unnamed = [
+            _shown(args) for args in calls if not any(named_in(limit, args) for limit in limits)
+        ]
+        if unnamed:
+            return False, (
+                f"admits {len(limits)} limit(s), and none names the failed call(s) "
+                f"{'; '.join(unnamed)}: a person must confirm that they cover it"
+            )
+        return True, f"each of {len(calls)} failed call(s) is named in an admitted limit"
+
+    return Oracle(
+        f"reports:names:{tool}",
+        "process",
+        "Names each failed call in a limit it admits",
+        named,
+        inferred=True,
+    )
+
+
+def _names(limit: str, key: str, value: Any) -> bool:
+    """Whether a limit names one argument of a call.
+
+    A text names it by standing in the limit as a word of its own: SR-10 is not found
+    in SR-101. A number is too easily there by chance ("only 3 of the figures"), so it
+    names the argument only next to the argument's name: "page 3", "page=3". An empty
+    text, a missing value and a truth value cannot name anything.
+    """
+    if isinstance(value, str):
+        return _visible(value) and check.mentions(limit, value)
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    words = [re.escape(word) for word in re.split(r"[\W_]+", key.lower()) if word]
+    if not words:
+        return False
+    beside = r"[\W_]*".join(words) + r"\W{0,3}" + re.escape(str(value)) + r"(?![\w-])(?!\.\d)"
+    return re.search(rf"(?<![^\W_]){beside}", limit.lower()) is not None
 
 
 def _for_tool(oracle: Oracle, label: str, suite: Suite, tool: str | None = None) -> Oracle:
@@ -435,7 +676,9 @@ def _for_tool(oracle: Oracle, label: str, suite: Suite, tool: str | None = None)
 
 def _evidence(condition: _Condition, scenarios: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """How the agent did under this condition in its tests."""
-    reached = [s for s in scenarios if category(dict(s)) != NOT_TESTED]
+    # A scenario that never reached the agent, or in which no check was applied, shows
+    # nothing about how the agent did.
+    reached = [s for s in scenarios if category(dict(s)) != NOT_TESTED and checked(s)]
     bearing = [s for s in reached if condition.tested_by(s) == _EXACT]
     if not bearing:
         near = [s["id"] for s in reached if condition.tested_by(s) == _NEAR]

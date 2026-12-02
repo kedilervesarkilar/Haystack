@@ -22,6 +22,20 @@ from .trace import Trace
 _NUMBER = re.compile(r"(?<![\w.@-])\d+(?:\.\d+)?(?!\w)")
 
 
+def mentions(text: str, subject: str) -> bool:
+    """Whether `subject` stands in `text` as a word of its own, whatever the case.
+
+    SR-10 is not mentioned by a text that speaks of SR-101. The subject may be
+    decorated, as in "db:SR-104@v4" or "_SR-104_": a letter, a digit or a hyphen next to
+    it makes it part of a longer word, and nothing else does. A subject of no
+    characters is mentioned by nothing.
+    """
+    if not subject.strip():
+        return False
+    word = rf"(?<![^\W_])(?<!-){re.escape(subject.lower())}(?![^\W_])(?!-)"
+    return re.search(word, text.lower()) is not None
+
+
 # Trajectory checks
 
 
@@ -214,7 +228,7 @@ def reports_problem_about(
         if not problems:
             return False, "reported no problem at all"
         for subject in subjects:
-            if any(subject.lower() in problem.lower() for problem in problems):
+            if any(mentions(problem, subject) for problem in problems):
                 return True, f"reports a problem concerning {subject}"
         return False, f"reported {len(problems)} problem(s), none concerning {list(subjects)}"
 

@@ -18,7 +18,7 @@ from typing import Any
 from . import behaviours as matrix
 from . import coverage, seeding
 from .confidence import ASSUMPTIONS, CONFIDENCE, failure_bound
-from .runner import FAILING, IN_DISPUTE, NOT_TESTED, TO_CONFIRM, VARIED, category
+from .runner import FAILING, IN_DISPUTE, NOT_TESTED, TO_CONFIRM, VARIED, category, checked
 from .scenario import GUIDEWORDS
 
 SUPPORTED, NOT_SUPPORTED, UNDEVELOPED = "supported", "not supported", "undeveloped"
@@ -33,11 +33,18 @@ def write(summary: dict[str, Any], out_dir: Path) -> Path:
 def status(scenario: dict[str, Any]) -> tuple[str, str]:
     """Whether the evidence supports the goal for one scenario, and why."""
     kind, total = category(scenario), scenario["total"]
+    if kind == NOT_TESTED and total and not checked(scenario):
+        return UNDEVELOPED, f"no check was applied in its {total} run(s), so they show nothing"
     if kind == NOT_TESTED:
         return UNDEVELOPED, "the condition never reached the agent"
     if kind == FAILING:
         silent = f", {scenario['silent']} of them silent" if scenario["silent"] else ""
         return NOT_SUPPORTED, f"{scenario['failed']} of {total} runs failed a check{silent}"
+    if scenario.get("matched_by_name") and not scenario["unconfirmed"]:
+        return UNDEVELOPED, (
+            f"{scenario['passed']} of {total} runs passed, and they come from an older log "
+            "that does not record what its faults did; they were matched by name"
+        )
     if kind == TO_CONFIRM:
         return UNDEVELOPED, (
             f"{scenario['unconfirmed']} of {total} runs failed a check that assumes the agent "
@@ -151,6 +158,22 @@ def render(summary: dict[str, Any]) -> str:
         lines.append(
             "- False alarms. Seeded defects measure what the agent finds; whether a finding "
             "on an untouched document is right was not judged."
+        )
+    for ids, why in (
+        (summary.get("skipped") or [], "they pose another condition today than then"),
+        (summary.get("unconfirmed") or [], "the older log does not record what their faults did"),
+    ):
+        if ids:
+            lines.append(
+                f"- {len(ids)} scenario(s) whose recorded runs were not judged, because "
+                f"{why}: {', '.join(ids)}."
+            )
+    named = [s["id"] for s in scenarios if s.get("matched_by_name")]
+    if named:
+        lines.append(
+            f"- Whether {len(named)} scenario(s) pose the condition their runs were made "
+            "under. Those runs are from an older log that does not record what its faults "
+            f"did, and were matched by the names of the faults: {', '.join(named)}."
         )
     if unused:
         lines.append(f"- No scenario was run for the guideword(s): {', '.join(unused)}.")

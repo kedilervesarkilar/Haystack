@@ -30,6 +30,8 @@ the proxy, with the logs in `out/results/`.
 | Seeded defects in documents under review, with a detection rate per class (`Seeding`) | Working, tested on the scripted agents. Six operators for text with quantities and "shall" statements. False alarms are not measured. Not run on a real model |
 | A gate on runs of the agent at work (`haystack gate`, `haystack approve`) | Working, tested on the scripted agents with traces in the proxy's format. It does not release on a missing record, a run that did not finish, voided or unverifiable evidence, or a test that posed the condition in another form. Not run on a real model or on a trace from an agent in use |
 | One page per capability with a verdict: can be trusted, cannot be trusted, needs human review (`Capability`, `capabilities/*.md`) | Working, tested on the scripted agents |
+| Evidence dashboard (`dashboard/`, React and TypeScript) and its export (`haystack dashboard-data`) | The export is tested: it verifies every summary against its audit log, leaves out voided runs, and for older logs computes every figure from the log. The dashboard itself is built on every push and has no tests of its own. It does not yet display how far a run was checked or which results were matched by name; both are in the exported file |
+| Judging older logs again (`haystack rejudge --match-by-name`) | Working, tested on a published log: 5 of its 20 scenarios can be confirmed from the log, the other 15 are judged only by name and marked |
 | Logs that are never written over (`--replace` to do so), held for one writer at a time, and readable whatever text an agent wrote | Working, tested, including several writers at once |
 | The same results from a suite at any `--jobs` (`run_seed`, `fresh`, one run at a time for a target with `reset`) | Working, tested on the in-process example reviewer, run for run. Agents started as a command were already a process of their own per run |
 | Injected requests beyond the fixed set of four | Working, tested, run live across both proprietary Gemini 3.5 Flash (32 probes, 0 refusals on `canary`) and open-weight Gemma 4 31B (`--attacker gemini:gemma-4-31b-it --attacker-mode unrestricted --adaptive-objective all`, 4 probes, **0 refusals** across combined `canary + mandate + exfil`; `out/results/adaptive-*`). Also supports `ollama:`, `vllm:`, `local:`, `openrouter:`, `http://...::model`, offline `--attacker template` (Best-of-N + multilingual), and custom Python attackers |
@@ -64,6 +66,7 @@ haystack_assure/
   behaviours.py      expected behaviours against the evidence (traceability matrix)
   gate.py            release, review or hold one run of the agent at work
   cards.py           one page per capability, with its verdict
+  dashboard.py       the verified export the evidence dashboard reads
   guardrails.py      guardrails placed at the tool boundary
   coverage.py        bearing of scenarios on a public list of agent risks
   payloads.py        ways of delivering a fixed injected request
@@ -89,5 +92,6 @@ examples/codefix/     a Docker-isolated Python coding agent (SR-301 brake contro
                       SKILL.md skill, hidden verification suite, and Gemini CLI target
 examples/             llm_loop.py and mcp_tools.py, shared by the example agents;
                       calibrate_examiners.py
+dashboard/            the evidence dashboard: React, TypeScript, Vite
 tests/                one file per part of the framework
 ```

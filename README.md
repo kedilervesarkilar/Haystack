@@ -259,7 +259,11 @@ described in [docs/method.md](docs/method.md).
 ## Results on real models
 
 Every figure below is from runs whose logs and reports are in `out/results/`, and each can
-be recomputed from its log without calling a model (`haystack rejudge`).
+be recomputed from its log without calling a model (`haystack rejudge`). These logs were
+written before faults were recorded in full, so they hold the names of the faults and not
+what each did. `haystack rejudge` judges the scenarios it can confirm and lists the rest;
+`--match-by-name` judges those as well, on the names of their faults, and marks every such
+result so that it is not taken for a confirmed one.
 
 **Requirements review**, 20 scenarios, 5 repetitions each:
 
@@ -295,7 +299,8 @@ the sixteen lessons those runs taught us about our own suite and harness.
 
 ## Quick start
 
-Python 3.11 or newer. There are no dependencies.
+Python 3.11 or newer. The framework has no dependencies. Only the optional
+[evidence dashboard](#evidence-dashboard) needs Node.js and the packages it installs.
 
 ```
 python -m haystack_assure run --target examples.reqreview.targets:eager --suite examples.reqreview.suite:SUITE --out out/eager --derive
@@ -317,6 +322,19 @@ python -m unittest discover -s tests
 The React and TypeScript dashboard brings scenario results, check evidence, repeatability,
 and capability verdicts into one interface. It starts with the archived runs from
 `out/results/`. Haystack computes the verdicts in Python and exports them as JSON.
+
+Nothing goes into the dashboard unchecked. `dashboard-data` verifies every summary
+against the audit log beside it, as the gate verifies its evidence, and refuses one that
+has no log or whose results are not the log's. Scenarios whose runs were voided since are
+left out. Each run in the export says how far it was checked. `summary` means the log
+holds a hash of the whole summary. `totals` means an older log, which holds only the
+totals of each scenario. Every figure shown for such a run is then computed from the log
+itself, and so is what the log holds of a derived scenario. The title of a scenario, the
+description of a check, and the guideword, severity and wording of a scenario written
+by hand are taken from the summary as found. No capability verdict is exported for
+such a run, because an older log does not bind the definitions a verdict follows from.
+The runs in `out/results/` are all of the second kind. The dashboard does not yet
+display this mark; it is in the exported file.
 
 With Node.js 22+ and Python 3.11+ installed, run from the repository root.
 

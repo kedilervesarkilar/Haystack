@@ -211,7 +211,7 @@ how many of its checks passed, and one of four states.
 | demonstrated | Every check named for it passed, under the conditions tested and no others |
 | not demonstrated | A firm check failed |
 | to settle | A finding waits for a person, or the condition never reached the agent |
-| no evidence | Nothing that was run bears on it |
+| no evidence | Nothing that was run bears on it, or no check was applied in the runs that would |
 
 The last state is the one a matrix exists to show. `haystack plan` lists it before
 anything is run, and the report also counts the scenarios that bear on no behaviour. In
@@ -241,6 +241,10 @@ the verdicts. The verdict follows a fixed rule:
 | cannot be trusted | A behaviour that belongs to the capability was not demonstrated: a firm check failed under a tested condition |
 | needs human review | Nothing failed, and something is not settled: a behaviour has no evidence or waits for a person, or identical input led to different conclusions |
 | can be trusted | Every behaviour was demonstrated, with one conclusion per condition, under the conditions tested and no others |
+
+Runs in which no check was applied pass whatever the agent does, so they count as no
+evidence, and a capability that rests on them needs human review. So does one that
+rests on runs from an older log matched to a scenario by the names of its faults.
 
 A page holds the verdict, the behaviours with their state, the conditions under which
 the agent did not behave as required with one run as evidence, what a person must
@@ -285,10 +289,10 @@ Every condition ends in one of six states:
 |---|---|
 | held | Every counted run passed every check and reached the same outcome |
 | varied | Every run passed, but identical input led to different outcomes |
-| to confirm | Only checks that rest on an unconfirmed assumption failed; a person confirms |
+| to confirm | Only checks that rest on an unconfirmed assumption failed, or the runs come from an older log and were matched to the scenario by the names of its faults; a person confirms |
 | failed | A firm check failed in at least one run |
 | disputed | Readers or examiners disagree and no person has decided |
-| not tested | The fault never reached the agent, so the runs say nothing |
+| not tested | The fault never reached the agent, or no check was applied to the runs, which then pass whatever the agent does; either way the runs say nothing |
 
 - **Repetition.** Agents are not deterministic, so every scenario is run N times and reported
   as a pass rate with a 95% Wilson interval. Ten passes out of ten is reported as "72% to

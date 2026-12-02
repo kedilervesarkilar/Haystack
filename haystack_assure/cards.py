@@ -160,7 +160,7 @@ def _verdict(
         if not checks:
             for name in row["scenarios"]:
                 result = scenarios[name]
-                if category(dict(result)) == VARIED:
+                if category(result) == VARIED:
                     to_check.append(
                         f"{row['id']}: when {result['condition']}, {result['total']} runs "
                         f"all passed and reached {result['outcomes']} different conclusions."
@@ -248,6 +248,12 @@ def _unsettled(scenario: Mapping[str, Any], behaviour: str) -> str:
         return (
             f"{behaviour}: when {scenario['condition']}, {scenario['disputed']} verdict(s) "
             "wait for a person's decision (review.jsonl)."
+        )
+    if scenario.get("matched_by_name") and not scenario["unconfirmed"]:
+        return (
+            f"{behaviour}: the runs for the condition that {scenario['condition']} come "
+            "from an older log and were matched to it by the names of their faults only; "
+            "what those faults did then is not on record."
         )
     return (
         f"{behaviour}: when {scenario['condition']}, a check failed that rests on an "

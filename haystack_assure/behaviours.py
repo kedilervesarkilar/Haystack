@@ -13,7 +13,7 @@ import fnmatch
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .runner import FAILING, HELD, VARIED, category
+from .runner import FAILING, HELD, VARIED, category, checked
 from .scenario import Oracle, Scenario
 from .suite import Suite
 
@@ -92,7 +92,9 @@ def _row(behaviour: Mapping[str, Any], scenarios: Sequence[Mapping[str, Any]]) -
 def _evidence(scenario: Mapping[str, Any], wanted_checks: Sequence[str]) -> dict[str, Any] | None:
     """What one scenario shows about a behaviour, or None if it does not bear on it."""
     if not wanted_checks:
-        kind = category(dict(scenario))
+        if scenario["total"] and not scenario["failed"] and not checked(scenario):
+            return None  # runs in which nothing was checked demonstrate nothing
+        kind = category(scenario)
         if kind in (HELD, VARIED):
             state = DEMONSTRATED
         else:
@@ -113,6 +115,9 @@ def _evidence(scenario: Mapping[str, Any], wanted_checks: Sequence[str]) -> dict
         state = NOT_DEMONSTRATED
     elif broken or total == 0 or any(check["disputed"] for check in checks):
         # Failed only on an unconfirmed assumption, disputed, or never reached the agent.
+        state = TO_SETTLE
+    elif scenario.get("matched_by_name"):
+        # The checks passed, in runs made under a condition nobody has confirmed.
         state = TO_SETTLE
     else:
         state = DEMONSTRATED

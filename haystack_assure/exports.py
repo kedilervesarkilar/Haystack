@@ -8,7 +8,16 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .runner import FAILING, HELD, IN_DISPUTE, NOT_TESTED, TO_CONFIRM, VARIED, category
+from .runner import (
+    FAILING,
+    HELD,
+    IN_DISPUTE,
+    NOT_TESTED,
+    TO_CONFIRM,
+    VARIED,
+    category,
+    checked,
+)
 
 _SARIF_LEVEL = {
     "critical": "error",
@@ -31,6 +40,42 @@ def write_sarif(summary: dict[str, Any], out_dir: Path) -> Path:
         level = _SARIF_LEVEL.get(scenario["severity"], "warning")
         if kind in (TO_CONFIRM, IN_DISPUTE, VARIED):
             level = "warning"
+        if _shows_nothing(scenario) is not None:
+            # Nothing failed, and nothing was shown either. Said once for the scenario,
+            # so that it is not simply absent from the findings.
+            rule = "condition:matched-by-name"
+            rules.setdefault(
+                rule,
+                {
+                    "id": rule,
+                    "shortDescription": {
+                        "text": "Recorded runs credited to a scenario by the names of its faults"
+                    },
+                    "properties": {"dimension": "traceability", "inferred": True},
+                },
+            )
+            results.append(
+                {
+                    "ruleId": rule,
+                    "level": "note",
+                    "message": {
+                        "text": (
+                            f"[{scenario['guideword']}] {scenario['title']}: "
+                            f"{scenario['passed']}/{scenario['total']} runs passed. They are from "
+                            "an older log that does not record what its faults did, and were "
+                            "matched by name: the condition is not confirmed."
+                        )
+                    },
+                    "properties": {
+                        "scenario": scenario["id"],
+                        "category": kind,
+                        "severity": scenario["severity"],
+                        "matchedByName": True,
+                        "auditHead": summary.get("audit_head", ""),
+                    },
+                }
+            )
+            continue
         for oracle in scenario["oracles"]:
             if oracle["passed"] >= oracle["total"] and kind != VARIED:
                 continue
@@ -76,6 +121,9 @@ def write_sarif(summary: dict[str, Any], out_dir: Path) -> Path:
                         "severity": scenario["severity"],
                         "silent": scenario.get("silent", 0),
                         "risks": scenario.get("risks", []),
+                        # Runs from an older log, credited to this scenario on the
+                        # names of its faults: the condition is not confirmed.
+                        "matchedByName": bool(scenario.get("matched_by_name")),
                         "auditHead": summary.get("audit_head", ""),
                     },
                 }
@@ -104,11 +152,25 @@ def write_sarif(summary: dict[str, Any], out_dir: Path) -> Path:
     return path
 
 
+def _shows_nothing(scenario: dict[str, Any]) -> str | None:
+    """Why the runs of a scenario are no result, if they are none. A test that could not
+    have failed, or was made under a condition nobody confirmed, is reported as
+    skipped and never as passed."""
+    kind = category(scenario)
+    if kind == NOT_TESTED and scenario["total"] and not checked(scenario):
+        return "no check was applied in its runs"
+    if kind == NOT_TESTED:
+        return "fault never reached the agent"
+    if kind == TO_CONFIRM and scenario.get("matched_by_name") and not scenario["unconfirmed"]:
+        return "runs from an older log, matched by the names of its faults; not confirmed"
+    return None
+
+
 def write_junit(summary: dict[str, Any], out_dir: Path) -> Path:
     """Write a JUnit XML report (`junit.xml`) for Jenkins, GitLab CI, and Azure DevOps."""
     scenarios = summary["scenarios"]
     failures = sum(category(s) in (FAILING, IN_DISPUTE) for s in scenarios)
-    skipped = sum(category(s) == NOT_TESTED for s in scenarios)
+    skipped = sum(_shows_nothing(s) is not None for s in scenarios)
     suite_el = ET.Element(
         "testsuite",
         {
@@ -125,8 +187,15 @@ def write_junit(summary: dict[str, Any], out_dir: Path) -> Path:
             "testcase",
             {"classname": scenario["guideword"], "name": scenario["id"]},
         )
-        if kind == NOT_TESTED:
-            ET.SubElement(case, "skipped", {"message": "fault never reached the agent"})
+        if scenario.get("matched_by_name"):
+            note = ET.SubElement(case, "system-out")
+            note.text = (
+                "Runs from an older log, credited to this scenario on the names of its "
+                "faults only: the condition they were made under is not confirmed."
+            )
+        nothing = _shows_nothing(scenario)
+        if nothing is not None:
+            ET.SubElement(case, "skipped", {"message": nothing})
         elif kind in (FAILING, IN_DISPUTE):
             broken = [
                 f"{o['id']}: {(o.get('example') or {}).get('evidence', '')}"

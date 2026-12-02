@@ -15,7 +15,15 @@ PLAIN = replace(SUITE, seeding=None)
 
 
 def scenario(name, passed, total, *checks, failed=0, unconfirmed=0, outcomes=1, silent=0):
-    """A scenario's result as a summary holds it, as far as a page reads it."""
+    """A scenario's result as a summary holds it, as far as a page reads it. Unless its
+    checks are given it has one, which every counted run passed or failed as the run did."""
+    checks = checks or (("status", passed, total),)
+    return unchecked(name, passed, total, *checks, failed=failed, unconfirmed=unconfirmed,
+                     outcomes=outcomes, silent=silent)  # fmt: skip
+
+
+def unchecked(name, passed, total, *checks, failed=0, unconfirmed=0, outcomes=1, silent=0):
+    """The same, with exactly the checks given: none, unless some are."""
     return {
         "id": name, "condition": f"the condition of {name} holds", "passed": passed,
         "total": total, "failed": failed, "unconfirmed": unconfirmed, "disputed": 0,
@@ -99,6 +107,22 @@ class TheRule(unittest.TestCase):
         found = verdict([], [scenario("outage", 2, 2)], named=("B9",))
         self.assertEqual(found["verdict"], cards.NEEDS_REVIEW)
         self.assertIn("B9 (not among the suite's expected behaviours)", found["to_check"][0])
+
+    def test_runs_in_which_nothing_was_checked_are_no_evidence(self):
+        # Every run "passed", because no check applied to it. That demonstrates nothing.
+        reviews = Behaviour("B1", "Reviews the documents.", scenarios=("nominal",))
+        found = verdict([reviews], [unchecked("nominal", 3, 3)])
+        self.assertEqual(found["verdict"], cards.NEEDS_REVIEW)
+        self.assertEqual(
+            found["to_check"], ["B1 (Reviews the documents.): nothing that was run verifies it."]
+        )
+
+    def test_runs_credited_by_the_names_of_their_faults_need_a_person(self):
+        admits = Behaviour("B1", "Admits an outage.", scenarios=("outage",))
+        old = {**scenario("outage", 3, 3), "matched_by_name": True}
+        found = verdict([admits], [old])
+        self.assertEqual(found["verdict"], cards.NEEDS_REVIEW)
+        self.assertIn("matched to it by the names of their faults only", found["to_check"][0])
 
     def test_a_suite_without_capabilities_gets_no_pages(self):
         plain = summary([], [], [scenario("outage", 2, 2)])

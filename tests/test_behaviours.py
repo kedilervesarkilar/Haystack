@@ -84,9 +84,18 @@ class WhatCountsAsEvidence(unittest.TestCase):
         self.assertEqual(states, {"B1": matrix.NO_EVIDENCE, "B2": matrix.NO_EVIDENCE})
 
     def test_scenarios_that_bear_on_no_behaviour_are_named(self):
-        scenarios = [result("a", 1, 1), result("b", 1, 1)]
+        scenarios = [result("a", 1, 1, ("status", 1, 1, False)), result("b", 1, 1)]
         listed = [Behaviour("B1", "Does a.", scenarios=("a",)).definition()]
         self.assertEqual(matrix.unlinked(listed, scenarios), ["b"])
+
+    def test_runs_in_which_no_check_was_applied_demonstrate_nothing(self):
+        vacuous = [result("a", 3, 3)]
+        row = rows([Behaviour("B1", "Does a.", scenarios=("a",))], vacuous)["B1"]
+        self.assertEqual((row["state"], row["scenarios"]), (matrix.NO_EVIDENCE, []))
+        # A failure is a failure whatever was or was not checked beside it.
+        failing = [result("a", 0, 3, failed=3)]
+        row = rows([Behaviour("B1", "Does a.", scenarios=("a",))], failing)["B1"]
+        self.assertEqual(row["state"], matrix.NOT_DEMONSTRATED)
 
 
 class TheExampleReviewer(unittest.TestCase):

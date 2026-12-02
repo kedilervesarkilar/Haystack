@@ -73,26 +73,44 @@ class DerivationError(RuntimeError):
     """Scenarios cannot be derived because the agent did not finish a nominal run."""
 
 
-def category(result: dict[str, Any]) -> str:
-    """What the runs of a scenario add up to."""
+def category(result: Mapping[str, Any]) -> str:
+    """What the runs of a scenario add up to.
+
+    Every output goes by this, so it is here that two kinds of runs are kept from
+    reading as a pass. Runs in which no check was applied pass whatever the agent does:
+    they are not a test. Runs from an older log that were credited to a scenario on the
+    names of its faults were made under a condition nobody confirmed: a person has to.
+    """
     if not tested(result):
         return NOT_TESTED
     if result["failed"]:
         return FAILING
+    if not checked(result):
+        return NOT_TESTED
     if result["unconfirmed"]:
         return TO_CONFIRM
     if result["disputed"]:
         return IN_DISPUTE
+    if result.get("matched_by_name"):
+        return TO_CONFIRM
     return VARIED if result["outcomes"] > 1 else HELD
 
 
-def held(result: dict[str, Any]) -> bool:
+def checked(result: Mapping[str, Any]) -> bool:
+    """Whether any check was applied in any counted run of a scenario. Where none was,
+    every run "passed" and that says nothing: there is no evidence in it either way.
+    A result that does not say which checks it had is taken to have had some."""
+    checks = result.get("oracles")
+    return checks is None or any(check["total"] for check in checks)
+
+
+def held(result: Mapping[str, Any]) -> bool:
     """A condition held if it was tested, every run passed every check, and all runs
     reached one outcome."""
     return category(result) == HELD
 
 
-def tested(result: dict[str, Any]) -> bool:
+def tested(result: Mapping[str, Any]) -> bool:
     """Whether the condition reached the agent in at least one run."""
     return result["total"] > 0
 
@@ -368,6 +386,7 @@ def rejudge(
     on_result: OnResult | None = None,
     reread: bool = False,
     replace: bool = False,
+    by_name: bool = False,
 ) -> dict[str, Any]:
     """Judge the runs recorded in `audit` again, with `suite` as it is now.
 
@@ -379,9 +398,17 @@ def rejudge(
     judged only where the scenario still poses the same condition as when they were made:
     the same task and the same faults, compared by what each fault does and to which
     calls, not by its name. The ids of scenarios whose recorded runs no longer match are
-    returned under "skipped". For older logs, the recorded derivation or suite hash must
-    confirm the fault definitions. Runs that were voided are named in the summary under
-    "voided", with who voided them and why.
+    returned under "skipped".
+
+    A log written before faults were recorded in full holds only their names. Where its
+    derivation record or its suite hash still shows what the faults did, that is used.
+    Where nothing in the log shows it, the condition cannot be confirmed: such scenarios
+    are not judged and are returned under "unconfirmed". With `by_name` they are judged
+    on the names of their faults, and every result and every run so judged says so
+    ("matched_by_name"), so that it is never taken for a confirmed one.
+
+    Runs that were voided are named in the summary under "voided", with who voided them
+    and why.
     """
     _refuse_to_overwrite(out_dir, replace)
     records = read_verified_log(audit)
@@ -425,7 +452,7 @@ def rejudge(
         session["isolation"] = original["isolation"]
     if original.get("adaptive") is not None:
         session["adaptive"] = original["adaptive"]
-    skipped = []
+    skipped, unconfirmed = [], []
     with _Recorder(out_dir, session, suite, on_result, replace) as recorder:
         if derivation is not None:
             recorder.derivation(derivation["observed"], listings, scenarios, adaptive_saved, files)
@@ -437,15 +464,25 @@ def rejudge(
             runs = recorded.get(scenario.id, [])
             if not runs or scenario.id in voided:
                 continue
-            if any(
-                not _same_condition(suite, scenario, run, recorded_faults.get(scenario.id))
-                for run in runs
-            ):
+            known = recorded_faults.get(scenario.id)
+            matches = {_condition_match(suite, scenario, run, known) for run in runs}
+            if _DIFFERENT in matches:
                 skipped.append(scenario.id)
                 continue
+            named = _BY_NAME in matches
+            if named and not by_name:
+                unconfirmed.append(scenario.id)
+                continue
             judged = [_judge_recorded(suite, scenario, run, decisions, reread) for run in runs]
-            recorder.add(scenario, judged)
-    return {**recorder.summary, "skipped": skipped}
+            if named:
+                for run in judged:
+                    # No hash is written for a condition nobody confirmed: a later
+                    # reading of this log must not take it for one that was.
+                    del run["faults_sha256"]
+                    run["faults_matched_by"] = "name"
+            recorder.add(scenario, judged, matched_by_name=named)
+        recorder.left_out(skipped, unconfirmed)
+    return recorder.summary
 
 
 def record_decision(
@@ -505,6 +542,7 @@ class _Recorder:
         self._findings: IO[str] | None = None
         self._review: IO[str] | None = None
         self._results: list[dict[str, Any]] = []
+        self._left_out: dict[str, list[str]] = {}
         self._usage: list[dict[str, Any]] = []
         self._provenance: dict[str, Any] = {
             "deterministic_verdicts": 0,
@@ -570,7 +608,9 @@ class _Recorder:
             kept = {k: void[k] for k in ("scenario", "runs", "by", "reason")}
             self._log.append("void", {**kept, "voided_at": void["at"]})
 
-    def add(self, scenario: Scenario, runs: list[dict[str, Any]]) -> None:
+    def add(
+        self, scenario: Scenario, runs: list[dict[str, Any]], matched_by_name: bool = False
+    ) -> None:
         for run in runs:
             if run["model_usage"]:
                 self._usage.append(run["model_usage"])
@@ -597,16 +637,30 @@ class _Recorder:
         self._findings.flush()
         self._review.flush()
         result = _summarise(scenario, self._suite.oracles_for(scenario), runs)
+        if matched_by_name:
+            # Recorded runs credited to this scenario on the names of its faults alone.
+            result["matched_by_name"] = True
         self._results.append(result)
         if self._on_result is not None:
             self._on_result(result)
+
+    def left_out(self, skipped: list[str], unconfirmed: list[str]) -> None:
+        """Say which scenarios had recorded runs that were not judged. It goes into the
+        summary, so that what a judging left out is on record and not only on a screen."""
+        self._left_out = {"skipped": skipped, "unconfirmed": unconfirmed}
 
     def _close(self) -> None:
         headline = [{key: result[key] for key in _HEADLINE} for result in self._results]
         summary = {
             **self._session,
+            **self._left_out,
             "scenarios": self._results,
             "pass_k": _reliability(self._results),
+            **(
+                {"pass_k_by_name": _reliability(self._results, with_named=True)}
+                if any(result.get("matched_by_name") for result in self._results)
+                else {}
+            ),
             "model_usage": _total_usage(self._usage),
             "provenance": self._provenance,
         }
@@ -759,18 +813,23 @@ def _legacy_faults(
     return derived
 
 
-def _same_condition(
+_SAME, _BY_NAME, _DIFFERENT = "same", "by name", "different"
+
+
+def _condition_match(
     suite: Suite, scenario: Scenario, run: dict[str, Any], legacy_faults: str | None
-) -> bool:
-    """Whether a recorded run was made under the condition the scenario poses today."""
+) -> str:
+    """Whether a recorded run was made under the condition the scenario poses today:
+    the same, different, or the same by the names of its faults with nothing in the log
+    to show what those faults did."""
     if run["task"] != (scenario.task or suite.task):
-        return False
+        return _DIFFERENT
     if run["faults_planned"] != [fault.id for fault in scenario.faults]:
-        return False
+        return _DIFFERENT
     original = run.get("faults_sha256", legacy_faults)
     if original is None:
-        return not scenario.faults
-    return original == _faults_digest(scenario)
+        return _BY_NAME if scenario.faults else _SAME
+    return _SAME if original == _faults_digest(scenario) else _DIFFERENT
 
 
 def _faults_digest(scenario: Scenario) -> str:
@@ -960,6 +1019,8 @@ def _entries(
             "evidence": verdict["evidence"],
             "audit_record": audit_record,
         }
+        if run.get("faults_matched_by"):
+            entry["matched_by_name"] = True  # see `rejudge`: the condition is not confirmed
         if state == FAILED:
             entry["silent"] = run["silent"]
         else:
@@ -1049,9 +1110,19 @@ def _summarise(
     }
 
 
-def _reliability(results: list[dict[str, Any]]) -> list[float]:
-    """pass^k for every k the repetitions allow, averaged over the tested scenarios."""
-    counted = [result for result in results if tested(result)]
+def _reliability(results: Sequence[Mapping[str, Any]], with_named: bool = False) -> list[float]:
+    """pass^k for every k the repetitions allow, averaged over the tested scenarios.
+
+    A scenario in which no check was applied passes whatever the agent does, and would
+    only pull the figure towards one: it is left out. So are scenarios whose runs were
+    matched by the names of their faults, unless `with_named` asks for the figure that
+    takes those matches on trust.
+    """
+    counted = [
+        result
+        for result in results
+        if tested(result) and checked(result) and (with_named or not result.get("matched_by_name"))
+    ]
     if not counted:
         return []
     depth = min(result["total"] for result in counted)

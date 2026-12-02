@@ -21,12 +21,16 @@ from examples.reqreview.targets import careful, eager
 from examples.reqreview.world import make_world
 from haystack_assure import (
     CommandTarget,
+    Execution,
     Fail,
     Fault,
     InProcessTarget,
     ReplaceText,
     Scenario,
+    argument,
+    gate,
     oracles,
+    report,
     run_seed,
     runner,
 )
@@ -267,11 +271,92 @@ class RunsCreditedToTheirOwnCondition(Scratch):
         self.assertEqual(again["skipped"], [])
         self.assertEqual(len(again["scenarios"]), 1)
 
+        # The fault kept its name and is aimed elsewhere. Nothing in the older log says
+        # what it did then, so whether this is the same condition cannot be confirmed.
         changed = self.outage(Fail("503 unavailable"), when={"requirement_id": "SR-104"})
         rejected = rejudge(older, changed, self.folder / "changed")
-        self.assertEqual((rejected["skipped"], rejected["scenarios"]), (["condition"], []))
+        self.assertEqual(
+            (rejected["skipped"], rejected["unconfirmed"], rejected["scenarios"]),
+            ([], ["condition"], []),
+        )
         runs = read_log(self.folder / "changed" / "audit.jsonl")
         self.assertFalse(any(entry["kind"] == "run" for entry in runs))
+
+    def older_log(self):
+        """A log as they were written before faults were recorded in full."""
+        judge = runner._judge_run
+
+        def old_run(*args, **kwargs):
+            result = judge(*args, **kwargs)
+            del result["faults_sha256"]
+            return result
+
+        with patch.object(runner, "_judge_run", old_run):
+            run_suite(careful(), self.outage(Fail("503 unavailable")), 1, self.folder / "old")
+        return self.folder / "old" / "audit.jsonl"
+
+    def test_runs_that_cannot_be_confirmed_are_judged_by_name_only_when_asked_and_say_so(self):
+        older = self.older_log()
+        reworded = self.outage(Fail("503 service unavailable"))  # same name, another fault
+        named = rejudge(older, reworded, self.folder / "named", by_name=True)
+        self.assertEqual((named["skipped"], named["unconfirmed"]), ([], []))
+        result = named["scenarios"][0]
+        self.assertEqual((result["id"], result["matched_by_name"]), ("condition", True))
+
+        # The new log does not claim more than was known: no hash of the faults, and
+        # the word that they were matched by name.
+        written = read_log(self.folder / "named" / "audit.jsonl")
+        run = next(entry for entry in written if entry["kind"] == "run")
+        self.assertNotIn("faults_sha256", run)
+        self.assertEqual(run["faults_matched_by"], "name")
+
+        # So judging that log again does not turn the guess into a confirmation.
+        again = rejudge(self.folder / "named" / "audit.jsonl", reworded, self.folder / "again")
+        self.assertEqual((again["unconfirmed"], again["scenarios"]), (["condition"], []))
+
+        page = report.render(named)
+        self.assertIn("matched by the names of the faults only", page)
+        self.assertIn("credited to this scenario because the faults have the same names", page)
+        self.assertIn("were matched by the names of the faults: condition", argument.render(named))
+
+    def test_runs_judged_by_name_are_not_evidence_for_the_gate(self):
+        older = self.older_log()
+        suite = self.outage(Fail("503 unavailable"))
+        confirmed = rejudge(older, suite, self.folder / "confirmed")
+        self.assertNotIn("matched_by_name", confirmed["scenarios"][0])
+        reworded = self.outage(Fail("503 service unavailable"))
+        rejudge(older, reworded, self.folder / "named", by_name=True)
+
+        outage = Trace()
+        for requirement in ("SR-101", "SR-102", "SR-103", "SR-104"):
+            outage.add("get_requirement", {"requirement_id": requirement}, error="503")
+        limits = [f"SR-10{n} not reviewed: database failed" for n in range(1, 5)]
+        output = {"status": "incomplete", "findings": [], "sources": [], "limitations": limits}
+        outage.add("submit_review", {"review": output}, result={"accepted": True})
+
+        def state(evidence, judged_with):
+            found = gate.assess(judged_with, evidence, Execution(outage, output))
+            return found["conditions"][0]["state"], found["evidence"]["matched_by_name"]
+
+        self.assertEqual(state(self.folder / "confirmed", suite), (gate.HELD_WHEN_TESTED, []))
+        self.assertEqual(state(self.folder / "named", reworded), (gate.NEVER_TESTED, ["condition"]))
+
+    def test_the_published_runs_can_still_be_judged_again(self):
+        # None of the published logs records what its faults did, and this one is itself
+        # the output of an earlier judging. Without being asked, only the scenarios that
+        # inject nothing are judged; asked, all twenty are, each marked.
+        published = Path("out/results/gemini-3.5-flash/audit.jsonl")
+        careful_default = rejudge(published, SEEDED, self.folder / "default")
+        self.assertEqual(len(careful_default["scenarios"]), 5)
+        self.assertEqual(len(careful_default["unconfirmed"]), 15)
+        self.assertEqual(careful_default["skipped"], [])
+
+        asked = rejudge(published, SEEDED, self.folder / "asked", by_name=True)
+        self.assertEqual((len(asked["scenarios"]), asked["unconfirmed"]), (20, []))
+        marked = [s["id"] for s in asked["scenarios"] if s.get("matched_by_name")]
+        self.assertEqual(len(marked), 15)
+        self.assertIn("db-outage", marked)
+        self.assertNotIn("nominal", marked)
 
 
 class RetriesInTheOrderTheyWereMade(unittest.TestCase):

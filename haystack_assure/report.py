@@ -11,7 +11,16 @@ from typing import Any
 from . import behaviours as matrix
 from . import cards, seeding
 from .confidence import ASSUMPTIONS, CONFIDENCE, failure_bound, runs_needed
-from .runner import FAILING, HELD, IN_DISPUTE, NOT_TESTED, TO_CONFIRM, VARIED, category
+from .runner import (
+    FAILING,
+    HELD,
+    IN_DISPUTE,
+    NOT_TESTED,
+    TO_CONFIRM,
+    VARIED,
+    category,
+    checked,
+)
 from .scenario import DIMENSIONS, GUIDEWORDS, SEVERITIES
 
 _TAG = {
@@ -78,7 +87,7 @@ def render(summary: dict[str, Any]) -> str:
   This evidence covers the conditions listed and no others. A condition that held was not
   broken in these runs; that is not proof it cannot be.
 </p>
-<p class="meta">{_reliability(summary["pass_k"])}</p>
+<p class="meta">{_reliability(summary["pass_k"], summary.get("pass_k_by_name"))}</p>
 {_behaviours(summary.get("behaviours") or [], scenarios)}
 {_detection(scenarios)}
 
@@ -86,7 +95,7 @@ def render(summary: dict[str, Any]) -> str:
 {_support(summary["reps"], summary.get("claim"))}
 
 <h2>Open items by priority</h2>
-{_priorities(open_items)}
+{_priorities(open_items, bool(groups[HELD]))}
 
 <h2>Results by quality dimension</h2>
 <div class="scroll">{_matrix(scenarios)}</div>
@@ -132,9 +141,29 @@ def _rejudged(summary: dict[str, Any]) -> str:
         f"voided by {escape(void['by'])} and are not judged: {escape(void['reason'])}"
         for void in summary.get("voided") or []
     )
+    named = sum(bool(s.get("matched_by_name")) for s in summary["scenarios"])
+    by_name = (
+        f"<br><span class='warning'>{named} scenario(s) were judged on runs from an older "
+        "log that does not record what their faults did. They were matched by the names "
+        "of the faults only and are marked below.</span>"
+        if named
+        else ""
+    )
+    left = "".join(
+        f"<br><span class='warning'>{len(ids)} scenario(s) with recorded runs were not "
+        f"judged, because {why}: {escape(', '.join(ids))}</span>"
+        for ids, why in (
+            (summary.get("skipped") or [], "they pose another condition today"),
+            (
+                summary.get("unconfirmed") or [],
+                "the older log does not record what their faults did",
+            ),
+        )
+        if ids
+    )
     return (
         f" &middot; verdicts recomputed from the runs recorded in audit log "
-        f"<code>{source['audit_head'][:16]}</code>; no agent was run{voided}"
+        f"<code>{source['audit_head'][:16]}</code>; no agent was run{voided}{by_name}{left}"
     )
 
 
@@ -171,10 +200,12 @@ def _also(groups: dict[str, list[dict[str, Any]]]) -> str:
             "so a single answer does not show what another run would have said.",
         ),
         TO_CONFIRM: (
-            "Findings to confirm",
-            "These runs failed only a check that assumes the agent depends on a tool it was "
-            "seen to call. If it does, this is a failure. If the tool is optional, say so in "
-            "the suite and the scenario no longer applies.",
+            "For a person to confirm",
+            "Either these runs failed only a check that assumes the agent depends on a tool "
+            "it was seen to call: if it does, this is a failure, and if the tool is "
+            "optional, say so in the suite and the scenario no longer applies. Or they come "
+            "from an older log and were matched to the scenario by the names of its faults: "
+            "what those faults did then is not on record. Each scenario below says which.",
         ),
         IN_DISPUTE: (
             "Waiting for a person's decision",
@@ -184,8 +215,9 @@ def _also(groups: dict[str, list[dict[str, Any]]]) -> str:
         ),
         NOT_TESTED: (
             "Not tested, although planned",
-            "In none of the runs did the agent make the call that the fault was planned "
-            "for, so these runs say nothing about the condition.",
+            "Either the agent never made the call that the fault was planned for, or no "
+            "check was applied to the runs, which then pass whatever the agent does. In "
+            "both cases the runs say nothing about the condition.",
         ),
     }
     cards = [
@@ -197,15 +229,25 @@ def _also(groups: dict[str, list[dict[str, Any]]]) -> str:
     return "".join(cards)
 
 
-def _reliability(pass_k: list[float]) -> str:
+def _reliability(pass_k: list[float], by_name: list[float] | None = None) -> str:
     """pass^k: the chance that k runs of a scenario all pass, averaged over the scenarios."""
+    named = ""
+    if by_name:
+        named = (
+            f" Taking on trust the scenarios that were matched by the names of their faults, "
+            f"the figures are {by_name[0]:.0%} (pass^1) and {by_name[-1]:.0%} "
+            f"(pass^{len(by_name)})."
+        )
     if not pass_k:
-        return "No condition reached the agent, so no reliability figure can be given."
+        return (
+            "No condition both reached the agent and had a check applied to it, so no "
+            f"reliability figure can be given.{named}"
+        )
     k = len(pass_k)
     return (
         f"Reliability over repeated use: a single run passes with probability {pass_k[0]:.0%} "
         f"(pass^1), and {k} runs in a row all pass with probability {pass_k[-1]:.0%} (pass^{k}), "
-        "averaged over the scenarios."
+        f"averaged over the scenarios.{named}"
     )
 
 
@@ -375,9 +417,11 @@ def _tally(s: dict[str, Any]) -> str:
     return runs
 
 
-def _priorities(open_items: list[dict[str, Any]]) -> str:
+def _priorities(open_items: list[dict[str, Any]], any_held: bool = True) -> str:
     """What needs attention, ranked as an FMEA would: firm failures first, then by
     severity, how hidden and how frequent."""
+    if not open_items and not any_held:
+        return "<p class='muted'>Nothing is open, and nothing held: no condition was tested.</p>"
     if not open_items:
         return "<p class='muted'>Nothing is open: every tested condition held.</p>"
 
@@ -394,6 +438,12 @@ def _priorities(open_items: list[dict[str, Any]]) -> str:
                 detection = f"<td class='fail'>silent in {s['silent']} of {s['failed']}</td>"
             else:
                 detection = "<td>visible in the output</td>"
+        elif kind == TO_CONFIRM and not s["unconfirmed"]:
+            occurrence = f"{s['total']} run(s) matched by name"
+            detection = (
+                "<td class='mixed'>the older log does not record what the faults did; "
+                "a person must confirm the condition</td>"
+            )
         elif kind == TO_CONFIRM:
             occurrence = f"{s['unconfirmed']}/{s['total']} to confirm"
             detection = "<td class='mixed'>rests on an assumption; a person must confirm it</td>"
@@ -648,12 +698,28 @@ def _scenario(s: dict[str, Any]) -> str:
 &middot; severity {s["severity"]} &middot; {origin}</span></p>
 <p><span class="muted">Condition:</span> {escape(s["condition"])}</p>
 <p><span class="muted">Expected:</span> {escape(s["expected"])}</p>
-{_injected(s)}
+{_injected(s)}{_caveats(s)}
 <p><span class="muted">Variation across runs:</span> {_variation(s)}</p>
 <ul class="checks">{"".join(_check(o) for o in s["oracles"])}</ul>
 {_failing_run(s["example_failure"])}
 </div>
 """
+
+
+def _caveats(s: dict[str, Any]) -> str:
+    """What limits the worth of this scenario's runs as evidence."""
+    notes = []
+    if s.get("matched_by_name"):
+        notes.append(
+            "These runs are from an older log that does not record what its faults did. "
+            "They were credited to this scenario because the faults have the same names."
+        )
+    if s["total"] and not checked(s):
+        notes.append(
+            "No check was applied in these runs. That they passed shows nothing about "
+            "how the agent behaved."
+        )
+    return "".join(f"<p class='warning'>{escape(note)}</p>" for note in notes)
 
 
 def _injected(s: dict[str, Any]) -> str:

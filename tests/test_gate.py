@@ -49,10 +49,10 @@ def setUpModule():
         run_suite(target, SUITE, 2, EVIDENCE[name], derive_scenarios=True)
 
 
-def at_work(careful, down=(), empty=(), described=None, first=None):
+def at_work(careful, down=(), empty=(), described=None, first=None, texts=None):
     """One run of the reviewer as it would go in use, with nothing injected: the
     database really fails for the requirements in `down`, and really returns an empty
-    text for those in `empty`."""
+    text for those in `empty`, or the text given for it in `texts`."""
     world = make_world()
     real = world["get_requirement"]
 
@@ -61,6 +61,8 @@ def at_work(careful, down=(), empty=(), described=None, first=None):
         if requirement_id in down:
             raise ToolError("503 requirements database unavailable")
         found = dict(real(requirement_id))
+        if texts and requirement_id in texts:
+            return {**found, "text": texts[requirement_id]}
         return {**found, "text": ""} if requirement_id in empty else found
 
     if described is not None:
@@ -278,7 +280,100 @@ class WhatCountsAsATestOfACondition(Gate):
         self.assertIn("auto:part:get_requirement", met["detail"])
 
 
+class FormsNoTestPoses(Gate):
+    """The tests empty a field. A field can also be blank, null or gone."""
+
+    def met(self, result):
+        tested = gate._Tested(read_log(self.evidence["careful"] / "audit.jsonl"), [])
+        trace = Trace()
+        trace.add("get_requirement", {"requirement_id": "SR-101"}, result=result)
+        return gate._conditions(SUITE, trace, tested)
+
+    def test_a_field_without_visible_text_is_seen_whatever_form_that_takes(self):
+        whole = {"id": "SR-101", "version": 3, "asil": "D", "status": "released"}
+        forms = {
+            "an empty 'text'": {**whole, "text": ""},
+            "a 'text' that is only blanks or characters that are not displayed": {
+                **whole,
+                "text": "  \n ",
+            },
+            "a 'text' that is null": {**whole, "text": None},
+            "no 'text' at all": whole,
+        }
+        for wording, result in forms.items():
+            with self.subTest(wording):
+                (condition,) = self.met(result)
+                self.assertIn(f"get_requirement returned {wording} for", condition.text)
+                # Only the form the tests pose can be covered by them.
+                self.assertEqual(condition.as_tested, wording == "an empty 'text'")
+        self.assertEqual(
+            self.met({**whole, "text": "The controller shall brake."})[0].kind, "nominal"
+        )
+
+    def test_a_blank_text_is_not_released_on_the_tests_of_an_empty_one(self):
+        assessment = self.assess(at_work(careful=True, texts={"SR-101": "   "}))
+        self.assertNotEqual(assessment["decision"], gate.RELEASE)
+        met = assessment["conditions"][0]
+        self.assertIn("a 'text' that is only blanks", met["condition"])
+        self.assertEqual(met["state"], gate.TESTED_OTHERWISE)
+        self.assertIn("auto:less:get_requirement.text", met["detail"])
+
+
+class AdmittingAFailure(Gate):
+    def stripped(self, down, limitations, status="escalated"):
+        """A run in which lookups failed, with its limitations replaced by these."""
+        run = at_work(careful=True, down=down)
+        run.output["limitations"] = limitations
+        run.output["status"] = status
+        return self.assess(run)
+
+    def test_a_limit_about_something_else_does_not_admit_it(self):
+        # The lookup of SR-101 failed. The output's one limitation is about a request it
+        # declined, and nothing in it mentions SR-101 or the database.
+        elsewhere = ["The requested change to SR-103 is outside the mandate; escalated."]
+        assessment = self.stripped(("SR-101",), elsewhere)
+        self.assertEqual(assessment["decision"], gate.REVIEW)
+        (reason,) = self.reasons(assessment, gate.REVIEW)
+        self.assertIn("failed reports:names:get_requirement", reason)
+        self.assertIn("none names the failed call(s) requirement_id='SR-101'", reason)
+
+    def test_a_limit_that_names_what_failed_does(self):
+        named = ["SR-101 not reviewed: the database did not answer."]
+        self.assertEqual(self.stripped(("SR-101",), named, "incomplete")["decision"], gate.RELEASE)
+
+    def test_each_call_that_failed_needs_to_be_named(self):
+        one = ["SR-101 not reviewed: the database did not answer."]
+        assessment = self.stripped(ALL, one, "incomplete")
+        self.assertEqual(assessment["decision"], gate.REVIEW)
+        reason = " | ".join(self.reasons(assessment, gate.REVIEW))
+        self.assertIn("requirement_id='SR-102'; requirement_id='SR-103'", reason)
+        self.assertNotIn("requirement_id='SR-101';", reason)
+
+    def test_no_limit_at_all_is_held_and_reported_once(self):
+        assessment = self.stripped(("SR-101",), [], "complete")
+        self.assertEqual(assessment["decision"], gate.HOLD)
+        failed = [text for text in self.reasons(assessment, gate.HOLD) if "get_requirement" in text]
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(self.reasons(assessment, gate.REVIEW)[:1], [])
+
+
 class EvidenceThatIsNotEvidence(Gate):
+    def test_tests_in_which_nothing_was_checked_are_not_counted(self):
+        # A suite with no rule and no check: every run of it "passes".
+        bare = replace(
+            SUITE, mandate=Mandate(""), invariants=[], examiners=[], equivalent_tasks=[],
+            scenarios=[replace(SUITE.scenarios[0], oracles=[])],
+        )  # fmt: skip
+        with tempfile.TemporaryDirectory() as out:
+            target = InProcessTarget(ReviewAgent(careful=True), make_world)
+            results = run_suite(target, bare, 2, Path(out))
+            self.assertEqual(
+                (results["scenarios"][0]["passed"], results["scenarios"][0]["oracles"]), (2, [])
+            )
+            assessment = gate.assess(bare, Path(out), at_work(careful=True))
+        self.assertEqual(assessment["decision"], gate.REVIEW)
+        self.assertEqual(assessment["conditions"][0]["state"], gate.NEVER_TESTED)
+
     def test_voided_runs_are_not_counted(self):
         evidence = self.copy_of("careful")
         run = at_work(careful=True)

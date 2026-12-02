@@ -37,6 +37,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from .faults import GUARD_PREFIX, CallBudget, Fail, Fault, FaultNotApplicable, Injector
+from .refusal import refuse
 from .trace import Trace
 
 _NOT_FORWARDED = {"host", "content-length", "accept-encoding", "connection"}
@@ -117,7 +118,7 @@ class ModelProxy:
         path = handler.path
         if self._prefix:
             if not path.startswith(self._prefix + "/"):
-                handler.send_error(403, "forbidden")
+                refuse(handler)  # before anything of the request is read
                 return
             path = path[len(self._prefix) :]
         body = handler.rfile.read(int(handler.headers.get("Content-Length") or 0))

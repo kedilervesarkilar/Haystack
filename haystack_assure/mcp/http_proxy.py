@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from ..refusal import refuse
 from . import wire
 from .intercept import Interceptor, Pending, is_response, load_plan
 
@@ -109,7 +110,7 @@ class HttpProxy:
             return "/"
         if path.startswith(self._prefix + "/"):
             return path[len(self._prefix) :]
-        handler.send_error(403, "forbidden")
+        refuse(handler)  # before anything of the request is read
         return None
 
     def _post(self, handler: BaseHTTPRequestHandler) -> None:

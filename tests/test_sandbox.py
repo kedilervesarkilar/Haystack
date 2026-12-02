@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
+import socket
 import sys
 import tempfile
+import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -211,6 +215,41 @@ class ProxyCrashAndAuthTests(unittest.TestCase):
                     urllib.request.urlopen(req2, timeout=5)
                 self.assertEqual(ctx2.exception.code, 403)
                 ctx2.exception.close()
+
+                # A refusal is a refusal however much was sent with the request and
+                # however it was framed. A server that answers and closes with data
+                # still unread can have its answer lost, and the client then sees a
+                # broken connection and no reason.
+                large = b"x" * (2 * 1024 * 1024)
+                for refused in (bad_url, bad_murl):
+                    address = urllib.parse.urlsplit(refused)
+                    for _ in range(10):
+                        request = urllib.request.Request(refused, data=large, method="POST")
+                        with self.assertRaises(urllib.error.HTTPError) as refusal:
+                            urllib.request.urlopen(request, timeout=10)
+                        self.assertEqual(refusal.exception.code, 403)
+                        refusal.exception.close()
+                    for _ in range(5):  # the same body sent in chunks, with no length
+                        chunked = http.client.HTTPConnection(address.netloc, timeout=10)
+                        pieces = (large[at : at + 65536] for at in range(0, len(large), 65536))
+                        chunked.request("POST", address.path, body=pieces, encode_chunked=True)
+                        self.assertEqual(chunked.getresponse().status, 403)
+                        chunked.close()
+                    # A length that is no number, one that is negative, and one that
+                    # promises far more than is sent: none of them is waited for.
+                    for length in ("abc", "-1", "1000000"):
+                        with self.subTest(refused=address.path, length=length):
+                            started = time.monotonic()
+                            with socket.create_connection(
+                                (address.hostname, address.port), timeout=10
+                            ) as raw:
+                                raw.sendall(
+                                    f"POST {address.path} HTTP/1.1\r\nHost: x\r\n"
+                                    f"Content-Length: {length}\r\n\r\n0123456789".encode()
+                                )
+                                answer = raw.recv(64)
+                            self.assertTrue(answer.startswith(b"HTTP/1.0 403"), answer)
+                            self.assertLess(time.monotonic() - started, 5)
             finally:
                 proxy.stop()
                 model_proxy.stop()
