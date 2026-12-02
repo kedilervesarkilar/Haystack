@@ -88,6 +88,29 @@ class Behaviour:
 
 
 @dataclass(frozen=True)
+class Capability:
+    """One thing the agent is relied on to do, made up of expected behaviours.
+
+    `behaviours` are ids of the suite's `Behaviour` entries. Each capability gets one
+    page that says whether it can be trusted, cannot be, or needs a person to look; see
+    `cards.py`.
+    """
+
+    id: str  # short; it names the page
+    name: str
+    statement: str  # what the agent is relied on for, in a sentence
+    behaviours: tuple[str, ...]
+
+    def definition(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "statement": self.statement,
+            "behaviours": list(self.behaviours),
+        }
+
+
+@dataclass(frozen=True)
 class Seeding:
     """Where the documents an agent reviews come from, and what it calls their defects.
 

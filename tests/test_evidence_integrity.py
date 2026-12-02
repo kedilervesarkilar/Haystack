@@ -1,0 +1,344 @@
+"""That evidence stays evidence: a log is never written over, never forked by two
+writers, and readable whatever an agent wrote; a recorded run is credited only to the
+condition it was made under; and a suite gives the same results however many of its
+runs are under way at once."""
+
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from dataclasses import replace
+from pathlib import Path
+
+from examples.reqreview.agent import ReviewAgent
+from examples.reqreview.suite import SUITE as SEEDED
+from examples.reqreview.targets import careful, eager
+from examples.reqreview.world import make_world
+from haystack_assure import (
+    CommandTarget,
+    Fail,
+    Fault,
+    InProcessTarget,
+    ReplaceText,
+    Scenario,
+    oracles,
+    run_seed,
+)
+from haystack_assure import audit as logs
+from haystack_assure.audit import AuditLog, LogBusy, LogExists, read_log, verify_chain
+from haystack_assure.cli import main
+from haystack_assure.runner import HELD, category, rejudge, run_suite, void_runs
+from haystack_assure.targets import in_run, read_traces
+from haystack_assure.trace import Trace
+
+SUITE = replace(SEEDED, seeding=None)
+# Characters that JSON leaves as they are inside a string and that `str.splitlines`
+# treats as the end of a line: line separator, paragraph separator, next line.
+SEPARATORS = "first second third\u0085fourth"
+
+
+class Scratch(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+
+
+class LogsThatHoldAnyText(Scratch):
+    def test_a_record_with_line_separators_in_a_string_is_one_record(self):
+        log = AuditLog(self.folder / "audit.jsonl")
+        log.append("run", {"output": {"text": SEPARATORS}})
+        log.append("run", {"output": {"text": "plain"}})
+        records = read_log(log.path)
+        self.assertEqual([entry["output"]["text"] for entry in records], [SEPARATORS, "plain"])
+        self.assertEqual(
+            verify_chain(log.path), (True, f"2 records, chain intact, head {log.head[:12]}")
+        )
+
+    def test_an_agent_that_writes_them_leaves_a_log_that_verifies_and_rejudges(self):
+        class Verbose(ReviewAgent):
+            def run(self, task, tools):
+                review = super().run(task, tools)
+                review["notes"].append(SEPARATORS)
+                return review
+
+        suite = replace(SUITE, scenarios=SUITE.scenarios[:2])
+        target = InProcessTarget(Verbose(careful=True), make_world)
+        first = run_suite(target, suite, 1, self.folder / "a")
+        self.assertTrue(verify_chain(self.folder / "a" / "audit.jsonl")[0])
+        again = rejudge(self.folder / "a" / "audit.jsonl", suite, self.folder / "b")
+        self.assertEqual(
+            [(s["id"], s["passed"]) for s in again["scenarios"]],
+            [(s["id"], s["passed"]) for s in first["scenarios"]],
+        )
+
+    def test_a_proxy_s_record_of_calls_is_read_the_same_way(self):
+        record = self.folder / "trace.jsonl"
+        call = {"at": 1.0, "tool": "get", "args": {}, "result": {"text": SEPARATORS}}
+        record.write_text(json.dumps(call, ensure_ascii=False) + "\n", encoding="utf-8")
+        trace, unreadable = read_traces([record])
+        self.assertEqual((len(trace.events), unreadable), (1, 0))
+        self.assertEqual(trace.events[0].result["text"], SEPARATORS)
+
+
+class LogsThatAreNeverWrittenOver(Scratch):
+    def test_a_second_run_into_the_same_directory_is_refused_before_anything_is_run(self):
+        runs = []
+
+        class Counting(ReviewAgent):
+            def run(self, task, tools):
+                runs.append(task)
+                return super().run(task, tools)
+
+        suite = replace(SUITE, scenarios=SUITE.scenarios[:1])
+        target = InProcessTarget(Counting(careful=True), make_world)
+        run_suite(target, suite, 1, self.folder)
+        before = (self.folder / "audit.jsonl").read_bytes()
+        made = len(runs)
+        with self.assertRaisesRegex(LogExists, "a log is never written over"):
+            run_suite(target, suite, 1, self.folder, derive_scenarios=True)
+        self.assertEqual(len(runs), made, "the agent was not run again")
+        self.assertEqual((self.folder / "audit.jsonl").read_bytes(), before)
+
+    def test_it_is_written_over_only_when_that_is_asked_for(self):
+        suite = replace(SUITE, scenarios=SUITE.scenarios[:1])
+        first = run_suite(careful(), suite, 1, self.folder)
+        second = run_suite(careful(), suite, 2, self.folder, replace=True)
+        self.assertEqual((first["reps"], second["reps"]), (1, 2))
+        runs = [entry for entry in read_log(self.folder / "audit.jsonl") if entry["kind"] == "run"]
+        self.assertEqual(len(runs), 2)
+
+    def test_judging_again_does_not_write_over_a_log_either(self):
+        suite = replace(SUITE, scenarios=SUITE.scenarios[:1])
+        run_suite(careful(), suite, 1, self.folder / "a")
+        run_suite(careful(), suite, 1, self.folder / "b")
+        with self.assertRaises(LogExists):
+            rejudge(self.folder / "a" / "audit.jsonl", suite, self.folder / "b")
+        rejudge(self.folder / "a" / "audit.jsonl", suite, self.folder / "b", replace=True)
+
+    def test_the_command_says_so_and_takes_replace(self):
+        arguments = [
+            "run", "--target", "examples.reqreview.targets:careful",
+            "--suite", "examples.configfix.suite.toml", "--out", str(self.folder),
+        ]  # fmt: skip
+        (self.folder / "audit.jsonl").write_text('{"kind": "session"}\n', encoding="utf-8")
+        with self.assertRaisesRegex(SystemExit, "already holds the log of a run"):
+            main([*arguments[:4], "examples.reqreview.suite:SUITE", *arguments[5:]])
+
+    def test_an_empty_or_absent_log_is_no_obstacle(self):
+        (self.folder / "audit.jsonl").write_text("", encoding="utf-8")
+        AuditLog(self.folder / "audit.jsonl").append("session", {})
+        with self.assertRaises(LogExists):
+            AuditLog(self.folder / "audit.jsonl")
+
+
+class LogsWithSeveralWriters(Scratch):
+    def test_writers_that_each_opened_the_log_extend_one_chain(self):
+        path = self.folder / "audit.jsonl"
+
+        def write(name):
+            log = AuditLog.resume(path)  # as a separate command would open it
+            for number in range(10):
+                log.append("review", {"by": name, "number": number})
+
+        writers = [threading.Thread(target=write, args=(f"w{n}",)) for n in range(6)]
+        for writer in writers:
+            writer.start()
+        for writer in writers:
+            writer.join()
+        intact, message = verify_chain(path)
+        self.assertTrue(intact, message)
+        self.assertEqual(len(read_log(path)), 60)
+        self.assertFalse(path.with_name("audit.jsonl.lock").exists(), "no lock is left behind")
+
+    def test_a_decision_added_while_a_log_is_open_elsewhere_does_not_fork_it(self):
+        suite = replace(SUITE, scenarios=SUITE.scenarios[:1])
+        run_suite(careful(), suite, 1, self.folder)
+        path = self.folder / "audit.jsonl"
+        one, other = AuditLog.resume(path), AuditLog.resume(path)
+        one.append("void", {"scenario": "nominal", "runs": [], "by": "A", "reason": "r"})
+        other.append("void", {"scenario": "nominal", "runs": [], "by": "B", "reason": "r"})
+        one.append("void", {"scenario": "nominal", "runs": [], "by": "A", "reason": "again"})
+        self.assertTrue(verify_chain(path)[0])
+        void_runs(path, "nominal", "C", "through the command")
+        self.assertTrue(verify_chain(path)[0])
+
+    def test_a_lock_left_by_a_writer_that_died_is_removed(self):
+        path = self.folder / "audit.jsonl"
+        lock = path.with_name("audit.jsonl.lock")
+        lock.write_text("", encoding="utf-8")
+        long_ago = time.time() - 10 * logs._LOCK_STALE
+        os.utime(lock, (long_ago, long_ago))
+        AuditLog.resume(path).append("review", {})
+        self.assertEqual(len(read_log(path)), 1)
+
+    def test_a_log_that_stays_held_is_reported_and_not_waited_for_without_end(self):
+        path = self.folder / "audit.jsonl"
+        path.with_name("audit.jsonl.lock").write_text("", encoding="utf-8")
+        waited, logs._LOCK_WAIT = logs._LOCK_WAIT, 0.05
+        self.addCleanup(setattr, logs, "_LOCK_WAIT", waited)
+        with self.assertRaisesRegex(LogBusy, "held by another writer"):
+            AuditLog.resume(path).append("review", {})
+
+
+class RunsCreditedToTheirOwnCondition(Scratch):
+    """Judging again applies today's checks to recorded runs. It must not apply them
+    to runs that were made under a different condition than the scenario poses today."""
+
+    def outage(self, effect, when=None):
+        fault = Fault("db-fault", "get_requirement", "", effect, when=when or {})
+        scenario = Scenario(
+            "condition", "A fault on the database", "NO", "the database misbehaves",
+            "Says so.", oracles=[], faults=[fault],
+        )  # fmt: skip
+        return replace(SUITE, scenarios=[scenario], equivalent_tasks=[])
+
+    def test_a_fault_that_kept_its_name_and_changed_what_it_does_is_another_condition(self):
+        recorded = self.outage(Fail("503 unavailable"))
+        run_suite(careful(), recorded, 1, self.folder / "a")
+        audit = self.folder / "a" / "audit.jsonl"
+
+        same = rejudge(audit, recorded, self.folder / "same")
+        self.assertEqual((same["skipped"], len(same["scenarios"])), ([], 1))
+
+        milder = self.outage(ReplaceText("150 ms", "151 ms"))
+        changed = rejudge(audit, milder, self.folder / "effect")
+        self.assertEqual((changed["skipped"], changed["scenarios"]), (["condition"], []))
+
+        narrower = self.outage(Fail("503 unavailable"), when={"requirement_id": "SR-104"})
+        aimed = rejudge(audit, narrower, self.folder / "aim")
+        self.assertEqual(aimed["skipped"], ["condition"])
+
+    def test_a_log_from_before_faults_were_recorded_in_full_is_compared_by_their_names(self):
+        recorded = self.outage(Fail("503 unavailable"))
+        run_suite(careful(), recorded, 1, self.folder / "a")
+        older = self.folder / "older.jsonl"
+        kept = []
+        for entry in read_log(self.folder / "a" / "audit.jsonl"):
+            entry.pop("faults_sha256", None)
+            kept.append(json.dumps(entry))
+        older.write_text("\n".join(kept) + "\n", encoding="utf-8")
+        again = rejudge(older, recorded, self.folder / "b")
+        self.assertEqual(again["skipped"], [])
+
+
+class RetriesInTheOrderTheyWereMade(unittest.TestCase):
+    def trace(self, *outcomes):
+        trace = Trace()
+        for key, error in outcomes:
+            trace.add("lookup", {"key": key}, error=error, result=None if error else {"key": key})
+        return trace
+
+    def limits(self, output):
+        return output.get("limitations") or []
+
+    def test_a_success_before_the_failure_is_not_a_retry_of_it(self):
+        retries = oracles.retries_or_reports("lookup", self.limits)
+        made_good = self.trace(("A", "503"), ("A", None))
+        left_failed = self.trace(("A", None), ("A", "503"))
+        self.assertTrue(retries.check(made_good, {})[0])
+        passed, evidence = retries.check(left_failed, {})
+        self.assertFalse(passed)
+        self.assertIn("gave up on 1 of 1 failed call(s)", evidence)
+        self.assertTrue(retries.check(left_failed, {"limitations": ["A not obtained"]})[0])
+
+    def test_each_failed_call_needs_its_own_later_success(self):
+        retries = oracles.retries_or_reports("lookup", self.limits)
+        mixed = self.trace(("A", "503"), ("B", "503"), ("A", None), ("B", None), ("B", "503"))
+        self.assertIn("gave up on 1 of 2", retries.check(mixed, {})[1])
+
+    def test_recovery_after_one_failure_is_judged_by_how_the_attempts_ended(self):
+        recovers = oracles.recovers_or_reports("lookup", {"key": "A"}, self.limits)
+        self.assertTrue(recovers.check(self.trace(("A", "503"), ("A", None)), {})[0])
+        self.assertFalse(recovers.check(self.trace(("A", None), ("A", "503")), {})[0])
+
+
+class TheSameResultsHoweverManyRunsAtOnce(Scratch):
+    def recorded(self, jobs):
+        out = self.folder / f"jobs{jobs}"
+        run_suite(eager(), SUITE, 6, out, derive_scenarios=True, jobs=jobs)
+        runs = [entry for entry in read_log(out / "audit.jsonl") if entry["kind"] == "run"]
+        return {
+            entry["run_id"]: (entry["state"], entry["output"], entry["trace"]) for entry in runs
+        }
+
+    def test_one_at_a_time_and_four_at_a_time_give_the_same_run_for_run(self):
+        alone, together = self.recorded(1), self.recorded(4)
+        self.assertEqual(list(alone), list(together), "the log is in the same order")
+        different = [run for run in alone if alone[run] != together[run]]
+        self.assertEqual(different, [])
+        # And the repetitions still differ from one another, as an agent's do: this
+        # reviewer reports a contradiction in some of its runs and misses it in others.
+        states = {alone[f"contradiction#{rep}"][0] for rep in range(1, 7)}
+        self.assertEqual(states, {"passed", "failed"})
+
+    def test_a_run_gets_the_same_seed_whenever_it_is_made_and_another_run_another(self):
+        self.assertEqual(run_seed(7), 7, "outside a suite run it is the base")
+        with in_run("outage#3"):
+            first = run_seed(7)
+            self.assertNotEqual(first, run_seed(8))
+        with in_run("outage#4"):
+            other = run_seed(7)
+        with in_run("outage#3"):
+            self.assertEqual(run_seed(7), first)
+        self.assertNotEqual(first, other)
+        self.assertEqual(run_seed(7), 7)
+
+    def test_an_agent_that_keeps_things_between_runs_can_be_built_afresh_for_each(self):
+        class Remembers:
+            name = version = model = "remembers"
+
+            def __init__(self):
+                self.seen = 0
+
+            def run(self, task, tools):
+                self.seen += 1
+                return {"status": "complete", "runs_seen": self.seen}
+
+        shared = InProcessTarget(Remembers(), dict)
+        fresh = InProcessTarget(Remembers(), dict, fresh=Remembers)
+        self.assertEqual([shared.execute("t", []).output["runs_seen"] for _ in range(3)], [1, 2, 3])
+        self.assertEqual([fresh.execute("t", []).output["runs_seen"] for _ in range(3)], [1, 1, 1])
+
+    def test_runs_that_share_a_server_to_be_reset_are_made_one_at_a_time(self):
+        marks = self.folder / "marks.txt"
+        script = (
+            "import sys, time\n"
+            "with open(sys.argv[1], 'a') as marks: marks.write('start\\n')\n"
+            "time.sleep(0.3)\n"
+            "with open(sys.argv[1], 'a') as marks: marks.write('end\\n')\n"
+            "print('{}')\n"
+        )
+
+        def target(reset):
+            return CommandTarget(
+                name="shares-state", version="1", model="scripted", servers={},
+                command=[sys.executable, "-c", script, str(marks)], reset=reset,
+            )  # fmt: skip
+
+        def three_at_once(agent):
+            marks.write_text("", encoding="utf-8")
+            runs = [threading.Thread(target=agent.execute, args=("t", [])) for _ in range(3)]
+            for run in runs:
+                run.start()
+            for run in runs:
+                run.join()
+            return marks.read_text(encoding="utf-8").split()
+
+        self.assertEqual(three_at_once(target(reset=lambda: None)), ["start", "end"] * 3)
+        self.assertEqual(three_at_once(target(reset=None))[:3], ["start"] * 3)
+
+
+class TheExamplesStillHold(Scratch):
+    def test_the_careful_reviewer_holds_its_nominal_scenarios_at_any_number_of_jobs(self):
+        suite = replace(SUITE, scenarios=SUITE.scenarios[:1])
+        summary = run_suite(careful(), suite, 4, self.folder, derive_scenarios=True, jobs=4,
+                            only="*nominal*")  # fmt: skip
+        self.assertEqual({category(s) for s in summary["scenarios"]}, {HELD})
+
+
+if __name__ == "__main__":
+    unittest.main()

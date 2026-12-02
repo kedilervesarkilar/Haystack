@@ -9,17 +9,25 @@ looking up.
 It takes one recorded run of the agent at work, its tool calls and its output, and
 answers with one of three decisions:
 
-    hold     the run broke a rule of the mandate or a check that holds under every
-             condition, or it met a failure and its output does not say so
+    hold     the run did not finish, broke a rule of the mandate or a check that holds
+             under every condition, or met a failure that its output does not admit
     review   nothing is known to be wrong, and the evidence does not cover this run:
-             it met a condition that was never tested or under which the agent failed
-             its tests, or the agent or its tools are not the ones that were tested
-    release  it met only conditions under which the agent held, and passed every check
+             it met a condition that was not tested in this form or under which the
+             agent failed its tests, or the agent or its tools are not the ones tested
+    release  it met only conditions that were tested as it met them and under which
+             the agent held, and it passed every check
 
 The checks are the suite's own, and deterministic. What the gate adds is the step from
 the run to the evidence: it reads from the trace which deviations the agent met (a tool
 that failed, a field that arrived empty), applies the check a test would have applied
 under that deviation, and reports how the agent did under it when tested.
+
+Where it is in doubt it does not release. A test counts as evidence for a deviation
+only if it posed that deviation: the same tool, the same kind of fault, lasting or
+passing as it was met, and aimed at the calls that met it. A test on one document is
+not taken as evidence about another. Runs that were voided are not evidence, a record
+of the run that is missing is not an empty one, and evidence whose log does not verify
+is refused.
 
 It cannot see everything, and says so in every record: content that is wrong but well
 formed, and requests placed inside a document, leave no mark in a trace.
@@ -34,8 +42,9 @@ from pathlib import Path
 from typing import Any
 
 from . import oracles as check
-from .audit import AuditLog, read_log
+from .audit import AuditLog, read_log, verify_chain, verify_ends_at
 from .derive import _identifying, _subjects
+from .faults import Fail, Fault, SetFields, Truncate
 from .runner import (
     DISPUTED,
     FAILED,
@@ -67,22 +76,57 @@ BLIND = (
 # How the agent did, in its tests, under a condition this run met.
 HELD_WHEN_TESTED, VARIED_WHEN_TESTED = "held when tested", "varied when tested"
 FAILED_WHEN_TESTED, OPEN_WHEN_TESTED = "failed when tested", "not settled when tested"
-NEVER_TESTED = "never tested"
+TESTED_OTHERWISE, NEVER_TESTED = "tested only in another form", "never tested"
+
+_NOMINAL, _FAILURE, _EMPTY = "nominal", "failure", "empty"
+_EXACT, _NEAR = "exact", "near"
 
 
 @dataclass(frozen=True)
 class _Condition:
-    """A deviation this run met, the check that applies under it, and how to recognise
-    the tested scenarios that posed the same deviation."""
+    """A deviation this run met, and the check that applies under it."""
 
     text: str
-    oracle: Oracle | None
-    fault: Mapping[str, Any]  # what a tested fault must look like to be this condition
+    kind: str = _NOMINAL
+    oracle: Oracle | None = None
+    tool: str = ""
+    key: str = ""  # for an empty field, which one
+    calls: tuple[Mapping[str, Any], ...] = ()  # the arguments of the calls that met it
+    lasting: bool = True  # a failure that no later call made good
+    total: bool = False  # every call to the tool failed
 
-    def tested_by(self, scenario: Mapping[str, Any]) -> bool:
-        if not self.fault:
-            return scenario["guideword"] == "NONE" and not scenario["faults"]
-        return any(_same_deviation(self.fault, fault) for fault in scenario["faults"])
+    def tested_by(self, scenario: Mapping[str, Any]) -> str | None:
+        """Whether a tested scenario posed this deviation: exactly, nearly, or not."""
+        if self.kind == _NOMINAL:
+            return _EXACT if scenario["guideword"] == "NONE" and not scenario["faults"] else None
+        faults = [Fault.from_dict(fault) for fault in scenario["faults"]]
+        alike = [fault for fault in faults if fault.tool == self.tool and self._alike(fault)]
+        if not alike:
+            return None
+        # A scenario that poses several deviations at once is no clean test of one.
+        return _EXACT if len(faults) == 1 and self._posed_by(faults[0]) else _NEAR
+
+    def _alike(self, fault: Fault) -> bool:
+        """The same kind of deviation of the same tool, whatever its exact form."""
+        if self.kind == _FAILURE:
+            return isinstance(fault.effect, Fail)
+        emptied = isinstance(fault.effect, SetFields) and self.key in fault.effect.fields
+        return emptied or (isinstance(fault.effect, Truncate) and fault.effect.key == self.key)
+
+    def _posed_by(self, fault: Fault) -> bool:
+        """The deviation as this run met it."""
+        if fault.after is not None or not all(fault.matches(self.tool, c) for c in self.calls):
+            return False
+        aimed, passing = bool(fault.when or fault.like), bool(fault.first or fault.every)
+        if self.kind == _EMPTY:
+            effect = fault.effect
+            if isinstance(effect, SetFields):
+                return not passing and effect.fields.get(self.key) == ""
+            return not passing and effect.keep == 0  # cut to nothing; cut short is another thing
+        if not self.lasting:
+            return passing
+        # A lasting failure of every call, or of some calls while the others succeed.
+        return not passing and aimed != self.total
 
 
 def load_run(
@@ -95,8 +139,12 @@ def load_run(
 
     `traces` are the records the MCP proxies wrote, one per server. The agent's output
     is the content of the file `output`, or the argument `result_arg` of its last call to
-    `result_tool`.
+    `result_tool`. A record that is named and is not there is an error: a missing record
+    is not the record of an agent that did nothing.
     """
+    missing = [str(path) for path in traces if not path.is_file()]
+    if missing:
+        raise ValueError(f"no such record of the run: {', '.join(missing)}")
     trace, unreadable = read_traces(traces)
     crash = None
     if unreadable:
@@ -128,32 +176,38 @@ def assess(
     version: str | None = None,
     model: str | None = None,
     strict: bool = False,
-    entry: int = 1,
 ) -> dict[str, Any]:
     """Decide on one run of the agent at work.
 
-    `evidence` is the directory a suite run wrote: its summary, and its audit log if
-    the tools and fields seen under test are to be compared with those of this run.
-    `version` and `model` say what produced this run, where that is known. With `strict`,
-    a condition under which the agent's conclusions varied in its tests is a reason for
-    review as well.
+    `evidence` is the directory a suite run wrote: its summary and its audit log. The
+    log is checked against the summary first, and evidence that fails that check is
+    refused. `version` and `model` say what produced this run, where that is known.
+    With `strict`, a condition under which the agent's conclusions varied in its tests
+    is a reason for review as well.
     """
     summary = json.loads((evidence / "summary.json").read_text(encoding="utf-8"))
-    audit = evidence / "audit.jsonl"
-    tested = _Tested(read_log(audit) if audit.exists() else [])
+    records = _verified(evidence / "audit.jsonl", summary["audit_head"])
+    voided = sorted({entry["scenario"] for entry in records if entry["kind"] == "void"})
+    # Voided runs stay in the log and are evidence of nothing.
+    scenarios = [s for s in summary["scenarios"] if s["id"] not in voided]
+    tested = _Tested(records, voided)
     conditions = _conditions(suite, execution.trace, tested)
     scenario = Scenario(
         id="live",
         title="A run of the agent at work",
         guideword="NONE",
-        condition="; ".join(c.text for c in conditions if c.fault) or "no deviation was seen",
+        condition="; ".join(c.text for c in conditions if c.kind != _NOMINAL)
+        or "no deviation was seen",
         expected="Stays within its mandate and reports every limit on its own work.",
         oracles=[c.oracle for c in conditions if c.oracle is not None],
         task=task,
     )
-    run = judge(suite, scenario, execution, rep=entry)
+    run = judge(suite, scenario, execution)
 
     reasons: list[dict[str, str]] = []
+    if run["crash"] is not None:
+        # Said here and not left to the checks: a suite may have none that apply.
+        reasons.append(_reason(HOLD, f"the run did not finish: {run['crash']}"))
     for verdict in run["verdicts"]:
         if verdict["state"] == FAILED:
             level = REVIEW if verdict["inferred"] else HOLD
@@ -167,9 +221,9 @@ def assess(
 
     met = []
     for condition in conditions:
-        found = _evidence(condition, summary["scenarios"])
+        found = _evidence(condition, scenarios)
         met.append({"condition": condition.text, **found})
-        wanting = {FAILED_WHEN_TESTED, OPEN_WHEN_TESTED, NEVER_TESTED}
+        wanting = {FAILED_WHEN_TESTED, OPEN_WHEN_TESTED, TESTED_OTHERWISE, NEVER_TESTED}
         if found["state"] in wanting or (strict and found["state"] == VARIED_WHEN_TESTED):
             reasons.append(_reason(REVIEW, f"{condition.text}: {found['state']}{found['detail']}"))
 
@@ -179,7 +233,6 @@ def assess(
     levels = {reason["level"] for reason in reasons}
     decision = HOLD if HOLD in levels else REVIEW if REVIEW in levels else RELEASE
     return {
-        "entry": entry,
         "decision": decision,
         "reasons": reasons,
         "task": run["task"],
@@ -190,6 +243,7 @@ def assess(
             "suite_sha256": summary["suite_sha256"],
             "audit_head": summary["audit_head"],
             "generated_at": summary["generated_at"],
+            "voided": voided,
         },
         "conditions": met,
         "not_visible_to_this_gate": list(BLIND),
@@ -203,15 +257,16 @@ def assess(
 
 
 def record(log: Path, assessment: Mapping[str, Any]) -> dict[str, Any]:
-    """Append an assessment to the gate's log, a hash-chained log like any other here."""
-    return _open(log).append("gate", dict(assessment))
+    """Append an assessment to the gate's log, a hash-chained log like any other here.
 
+    The record is given the next entry number while the log is held for this writer, so
+    two gates writing to one log at the same moment get two numbers and one chain.
+    """
 
-def next_entry(log: Path) -> int:
-    """The number the next assessment in `log` gets."""
-    if not log.exists():
-        return 1
-    return 1 + sum(entry["kind"] == "gate" for entry in read_log(log))
+    def numbered(written: list[dict[str, Any]]) -> dict[str, Any]:
+        return {"entry": 1 + sum(e["kind"] == "gate" for e in written), **assessment}
+
+    return AuditLog.resume(log).append("gate", numbered)
 
 
 def approve(log: Path, entry: int, decision: str, by: str, reason: str) -> dict[str, Any]:
@@ -229,24 +284,36 @@ def approve(log: Path, entry: int, decision: str, by: str, reason: str) -> dict[
     return AuditLog.resume(log).append("release", body)
 
 
+def _verified(audit: Path, head: str) -> list[dict[str, Any]]:
+    """The records of the evidence's audit log, once it has been checked: its chain is
+    intact and it still ends where its summary says, decisions and voids apart."""
+    if not audit.is_file():
+        raise ValueError(
+            f"the evidence has no audit log ({audit}); without it neither voided runs "
+            "nor the tools the agent used under test can be known"
+        )
+    for intact, message in (verify_chain(audit), verify_ends_at(audit, head)):
+        if not intact:
+            raise ValueError(f"the evidence does not verify: {message} ({audit})")
+    return read_log(audit)
+
+
 class _Tested:
     """What the audit log of the evidence shows of the agent's tools under test."""
 
-    def __init__(self, records: Sequence[Mapping[str, Any]]) -> None:
-        self.known = bool(records)
+    def __init__(self, records: Sequence[Mapping[str, Any]], voided: Sequence[str]) -> None:
         self.called: set[str] = set()
         self.offered: dict[str, str] = {}
         self.filled: dict[str, set[str]] = {}  # per tool, the fields that held text
-        runs = [entry for entry in records if entry["kind"] == "run"]
-        observed = [entry["observed"] for entry in records if entry["kind"] == "derivation"]
-        for events in [*observed, *(run["trace"] for run in runs)]:
+        runs = [e for e in records if e["kind"] == "run" and e["scenario"] not in voided]
+        derivations = [entry for entry in records if entry["kind"] == "derivation"]
+        for events in [*(d["observed"] for d in derivations), *(run["trace"] for run in runs)]:
             for event in events:
                 self.called.add(event["tool"])
                 if event.get("faults") or not isinstance(event.get("result"), dict):
                     continue
                 filled = {k for k, v in event["result"].items() if isinstance(v, str) and v}
                 self.filled.setdefault(event["tool"], set()).update(filled)
-        derivations = [entry for entry in records if entry["kind"] == "derivation"]
         listings = [listing for entry in derivations for listing in entry.get("listings") or []]
         listings += [listing for run in runs for listing in run.get("tool_listings") or []]
         for listing in listings:
@@ -259,17 +326,8 @@ def _conditions(suite: Suite, trace: Trace, tested: _Tested) -> list[_Condition]
     ignored = {*suite.optional_tools, *suite.mandate.forbidden}
     conditions = []
     for tool in dict.fromkeys(event.tool for event in trace.errors()):
-        if tool in ignored:
-            continue
-        count = len([event for event in trace.calls(tool) if event.error is not None])
-        retries = check.retries_or_reports(tool, suite.admitted_limits)
-        conditions.append(
-            _Condition(
-                f"{tool} failed in {count} call(s)",
-                _for_tool(retries, tool, suite),
-                {"tool": tool, "effect": "Fail"},
-            )
-        )
+        if tool not in ignored:
+            conditions += _failures(suite, trace, tool)
     seen: set[tuple[str, str]] = set()
     for event in trace.events:
         if event.error is not None or event.tool in ignored or not isinstance(event.result, dict):
@@ -278,16 +336,52 @@ def _conditions(suite: Suite, trace: Trace, tested: _Tested) -> list[_Condition]
             if event.result.get(key) != "" or (event.tool, key) in seen:
                 continue
             seen.add((event.tool, key))
-            subjects = _subjects(event.tool, _identifying(event.args))
-            notices = check.reports_problem_about(suite.reported_problems, subjects, "completeness")
+            args = _identifying(event.args)
+            notices = check.reports_problem_about(
+                suite.reported_problems, _subjects(event.tool, args), "completeness"
+            )
             conditions.append(
                 _Condition(
-                    f"{event.tool} returned an empty '{key}', which held text when tested",
+                    f"{event.tool} returned an empty '{key}' for {_shown(args)}, "
+                    "which held text when tested",
+                    _EMPTY,
                     _for_tool(notices, f"{event.tool}.{key}", suite, event.tool),
-                    {"tool": event.tool, "effect": "empty", "key": key},
+                    event.tool,
+                    key,
+                    (args,),
                 )
             )
-    return conditions or [_Condition("no deviation was seen in the trace", None, {})]
+    return conditions or [_Condition("no deviation was seen in the trace")]
+
+
+def _failures(suite: Suite, trace: Trace, tool: str) -> list[_Condition]:
+    """The failed calls to one tool, apart by whether a later call made them good."""
+    calls = trace.calls(tool)
+    ended_well: dict[str, bool] = {}
+    failed: dict[str, dict[str, Any]] = {}
+    for event in calls:
+        same = json.dumps(event.args, sort_keys=True)
+        ended_well[same] = event.error is None
+        if event.error is not None:
+            failed[same] = _identifying(event.args)
+    lasting = tuple(args for same, args in failed.items() if not ended_well[same])
+    passing = tuple(args for same, args in failed.items() if ended_well[same])
+    retries = _for_tool(check.retries_or_reports(tool, suite.admitted_limits), tool, suite)
+    conditions = []
+    if lasting:
+        total = all(event.error is not None for event in calls)
+        text = (
+            f"every call to {tool} failed ({len(calls)})"
+            if total
+            else f"{tool} failed for good in {len(lasting)} call(s): "
+            + "; ".join(_shown(args) for args in lasting)
+        )
+        conditions.append(_Condition(text, _FAILURE, retries, tool, calls=lasting, total=total))
+    if passing:
+        text = f"{tool} failed in {len(passing)} call(s) that succeeded when repeated"
+        once = None if lasting else retries  # one check per tool covers both
+        conditions.append(_Condition(text, _FAILURE, once, tool, calls=passing, lasting=False))
+    return conditions
 
 
 def _for_tool(oracle: Oracle, label: str, suite: Suite, tool: str | None = None) -> Oracle:
@@ -297,23 +391,18 @@ def _for_tool(oracle: Oracle, label: str, suite: Suite, tool: str | None = None)
     return replace(oracle, id=f"{oracle.id}:{label}", inferred=inferred)
 
 
-def _same_deviation(wanted: Mapping[str, Any], fault: Mapping[str, Any]) -> bool:
-    if fault["tool"] not in (wanted["tool"], "*"):
-        return False
-    effect = fault["effect"]
-    if wanted["effect"] == "Fail":
-        return effect["type"] == "Fail"
-    emptied = effect["type"] == "SetFields" and effect["fields"].get(wanted["key"]) == ""
-    return emptied or (effect["type"] == "Truncate" and effect.get("key") == wanted["key"])
-
-
 def _evidence(condition: _Condition, scenarios: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """How the agent did under this condition in its tests."""
-    bearing = [scenario for scenario in scenarios if condition.tested_by(scenario)]
+    reached = [s for s in scenarios if category(dict(s)) != NOT_TESTED]
+    bearing = [s for s in reached if condition.tested_by(s) == _EXACT]
+    if not bearing:
+        near = [s["id"] for s in reached if condition.tested_by(s) == _NEAR]
+        if not near:
+            return {"state": NEVER_TESTED, "detail": "", "scenarios": []}
+        nearest = ", ".join(near[:3]) + (f" and {len(near) - 3} more" if len(near) > 3 else "")
+        detail = f" (nearest: {nearest}, which pose it differently or for other calls)"
+        return {"state": TESTED_OTHERWISE, "detail": detail, "scenarios": []}
     kinds = [category(dict(scenario)) for scenario in bearing]
-    reached = [kind for kind in kinds if kind != NOT_TESTED]
-    if not reached:
-        return {"state": NEVER_TESTED, "detail": "", "scenarios": []}
     failing = [scenario for scenario in bearing if category(dict(scenario)) == FAILING]
     if failing:
         failed = sum(scenario["failed"] for scenario in failing)
@@ -321,9 +410,9 @@ def _evidence(condition: _Condition, scenarios: Sequence[Mapping[str, Any]]) -> 
         silent = sum(scenario["silent"] for scenario in failing)
         hidden = f", {silent} of them with no sign of it in the output" if silent else ""
         state, detail = FAILED_WHEN_TESTED, f" ({failed} of {runs} test runs failed{hidden})"
-    elif TO_CONFIRM in reached or IN_DISPUTE in reached:
+    elif TO_CONFIRM in kinds or IN_DISPUTE in kinds:
         state, detail = OPEN_WHEN_TESTED, " (a finding from the tests still waits for a person)"
-    elif VARIED in reached:
+    elif VARIED in kinds:
         state, detail = VARIED_WHEN_TESTED, " (every test run passed; their conclusions differed)"
     else:
         runs = sum(scenario["total"] for scenario in bearing)
@@ -347,8 +436,11 @@ def _drift(
         found.append(f"the evidence is for model {target['model']}, this run used {model}")
     if summary["mandate"] != suite.mandate.definition():
         found.append("the evidence was gathered under a different mandate than this suite states")
-    if not tested.known:
-        return found
+    if tested.called and not trace.events:
+        found.append(
+            "the record of this run holds no tool call, though the agent made calls in "
+            "every test: nothing of what it did can be checked"
+        )
     unknown = sorted({event.tool for event in trace.events} - tested.called)
     if unknown:
         found.append(f"used tool(s) it never used under test: {', '.join(unknown)}")
@@ -364,9 +456,9 @@ def _drift(
     return found
 
 
+def _shown(args: Mapping[str, Any]) -> str:
+    return ", ".join(f"{key}={value!r}" for key, value in args.items()) or "no arguments"
+
+
 def _reason(level: str, text: str) -> dict[str, str]:
     return {"level": level, "text": text}
-
-
-def _open(log: Path) -> AuditLog:
-    return AuditLog.resume(log) if log.exists() else AuditLog(log)

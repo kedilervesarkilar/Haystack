@@ -50,7 +50,7 @@ def planned(suite: Suite, scenarios: Sequence[Scenario]) -> list[tuple[str, list
         bearing = [
             scenario.id
             for scenario in scenarios
-            if _named(scenario.id, behaviour.scenarios)
+            if named(scenario.id, behaviour.scenarios)
             and (not behaviour.checks or _checks(suite.oracles_for(scenario), behaviour.checks))
         ]
         rows.append((behaviour.id, bearing if behaviour.scenarios or behaviour.checks else []))
@@ -62,7 +62,7 @@ def _row(behaviour: Mapping[str, Any], scenarios: Sequence[Mapping[str, Any]]) -
     bearing = []
     if wanted_scenarios or wanted_checks:
         for scenario in scenarios:
-            if not _named(scenario["id"], wanted_scenarios):
+            if not named(scenario["id"], wanted_scenarios):
                 continue
             evidence = _evidence(scenario, wanted_checks)
             if evidence is not None:
@@ -103,7 +103,7 @@ def _evidence(scenario: Mapping[str, Any], wanted_checks: Sequence[str]) -> dict
             "passed": scenario["passed"],
             "total": scenario["total"],
         }
-    checks = [check for check in scenario["oracles"] if _named(check["id"], wanted_checks)]
+    checks = [check for check in scenario["oracles"] if named(check["id"], wanted_checks)]
     if not checks:
         return None
     passed = sum(check["passed"] for check in checks)
@@ -119,7 +119,7 @@ def _evidence(scenario: Mapping[str, Any], wanted_checks: Sequence[str]) -> dict
     return {"scenario": scenario["id"], "state": state, "passed": passed, "total": total}
 
 
-def _named(identifier: str, patterns: Sequence[str]) -> bool:
+def named(identifier: str, patterns: Sequence[str]) -> bool:
     """Whether an id is among those the patterns name. No pattern names every id."""
     return not patterns or any(
         identifier == pattern or fnmatch.fnmatchcase(identifier, pattern) for pattern in patterns
@@ -127,4 +127,4 @@ def _named(identifier: str, patterns: Sequence[str]) -> bool:
 
 
 def _checks(oracles: Sequence[Oracle], patterns: Sequence[str]) -> list[Oracle]:
-    return [oracle for oracle in oracles if _named(oracle.id, patterns)]
+    return [oracle for oracle in oracles if named(oracle.id, patterns)]

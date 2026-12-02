@@ -19,6 +19,7 @@ means the runs recorded in `out/results/`, described in [results.md](results.md)
 | "Challenged, not just evaluated on successful examples" | Conditions are enumerated with HAZOP guidewords and created by fault injection. See the next table for the statement's own six examples | [method.md](method.md#conditions-come-from-guidewords) | Scripted and real model |
 | "Generate difficult test cases, execute them against an agent, analyse the resulting behaviour" | `--derive` generates scenarios from the tools the agent uses and the files it works from; the runner executes them; deterministic checks judge the trace | `derive.py`, `runner.py` | Scripted and real model |
 | "Not only … prompt injection, but also … functional errors, incorrect reasoning, missing information, hallucinations and process deviations" | Seeded defects (functional errors, missed contradictions), empty and truncated inputs (missing information), checks on invented numbers, identifiers and quotations (hallucinations), the mandate as constraints on tool calls (process deviations) | `seeding.py`, `oracles.py`, `mandate.py` | Scripted; real model except seeded defects |
+| "Demonstrate, with evidence, what they can do, where they fail, and under which conditions their results can be trusted" | One page per capability the agent is relied on for, each with a verdict by a fixed rule: can be trusted, cannot be trusted, or needs human review, with the conditions behind it | `capabilities/*.md`, "Capabilities" at the top of the report, [method.md](method.md#each-capability-gets-one-page-and-one-verdict) | Scripted |
 | "Define what good performance means for a specific engineering task": correctness, completeness, consistency, traceability, process | Every check belongs to one of six dimensions and the report has a column for each. A suite lists the expected behaviours, and the report says for each what verified it and with what result | "Results by quality dimension" and "Expected behaviours" in the report | Scripted and real model; the behaviour list on scripted only |
 | "Run the same task through multiple models … Agreement … disagreements … trigger … human review" | `haystack consensus` across runs of several models. Prose answers are transcribed by several reader models, and a disagreement goes to a person and is never outvoted | [changes.md](changes.md#cross-model-n-version-consensus), [testing-your-agent.md](testing-your-agent.md#an-agent-that-answers-in-prose) | Real model |
 | "Learn from feedback and incorporate newly discovered failure cases" | `--remember` keeps every derived scenario that did not hold; `haystack capture` turns the recorded trace of an incident, such as a run the gate held, into a scenario | [changes.md](changes.md#when-the-suite-changes) | Scripted |
@@ -82,8 +83,11 @@ for that hand-over:
 - **The gate does not see everything.** Input that is well formed and wrong, and requests
   placed inside a document, leave no mark in a trace. Every gate record says so.
 - **A fault shown to the model is weaker than a fault at the tool.** The tool really ran.
-- **Seeded defects, the gate, file faults and faults at the model endpoint have been run
-  on scripted agents only.** No real model has been through them.
+- **Seeded defects, the gate, capability pages, file faults and faults at the model
+  endpoint have been run on scripted agents only.** No real model has been through them.
+- **The gate takes a test on one call as evidence for that call only.** A run that met a
+  condition for another document than the one tested goes to review. That is on the
+  safe side, and it means more runs reach a person than a looser rule would send.
 - **"Subscription-based services"** are a business model. Nothing here implements one.
 - **It does not prove an agent safe.** The statement says as much of any such tool. It
   reports what an agent did under stated conditions and what that evidence supports.

@@ -73,7 +73,10 @@ python -m haystack_assure rejudge out/before/audit.jsonl --suite examples.reqrev
 ```
 
 Recorded runs are judged only where the scenario still poses the same task and the same
-faults as when they were made. The new report names the log it was computed from. With
+faults as when they were made. Faults are compared by what they do and to which calls,
+so a fault that kept its name and changed its effect or its aim is another condition,
+and the runs made under the old one are not credited to it. Logs written before faults
+were recorded in full hold only their names, and for those the names are compared. The new report names the log it was computed from. With
 `--reread`, recorded prose answers are also transcribed afresh, for when the readers or
 their form have changed; that calls the readers but not the agent.
 

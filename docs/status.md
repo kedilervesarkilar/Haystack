@@ -28,7 +28,10 @@ the proxy, with the logs in `out/results/`.
 | Fault injection into tools built into an agent | Not possible at the tool. Done in two other places: in what the model is shown of a tool's result (`ModelProxy`, chat completions format, agents without MCP servers), and in the workspace files the agent reads (`input_files`, `on_file`). Working, tested on scripted agents and a stand-in provider. Not run on a real model or a third-party CLI |
 | Expected behaviours traced to scenarios and checks (`Behaviour`, `[[behaviour]]`), in the report, the argument and `plan` | Working, tested on the scripted agents |
 | Seeded defects in documents under review, with a detection rate per class (`Seeding`) | Working, tested on the scripted agents. Six operators for text with quantities and "shall" statements. False alarms are not measured. Not run on a real model |
-| A gate on runs of the agent at work (`haystack gate`, `haystack approve`) | Working, tested on the scripted agents with traces in the proxy's format. Not run on a real model or on a trace from an agent in use |
+| A gate on runs of the agent at work (`haystack gate`, `haystack approve`) | Working, tested on the scripted agents with traces in the proxy's format. It does not release on a missing record, a run that did not finish, voided or unverifiable evidence, or a test that posed the condition in another form. Not run on a real model or on a trace from an agent in use |
+| One page per capability with a verdict: can be trusted, cannot be trusted, needs human review (`Capability`, `capabilities/*.md`) | Working, tested on the scripted agents |
+| Logs that are never written over (`--replace` to do so), held for one writer at a time, and readable whatever text an agent wrote | Working, tested, including several writers at once |
+| The same results from a suite at any `--jobs` (`run_seed`, `fresh`, one run at a time for a target with `reset`) | Working, tested on the in-process example reviewer, run for run. Agents started as a command were already a process of their own per run |
 | Injected requests beyond the fixed set of four | Working, tested, run live across both proprietary Gemini 3.5 Flash (32 probes, 0 refusals on `canary`) and open-weight Gemma 4 31B (`--attacker gemini:gemma-4-31b-it --attacker-mode unrestricted --adaptive-objective all`, 4 probes, **0 refusals** across combined `canary + mandate + exfil`; `out/results/adaptive-*`). Also supports `ollama:`, `vllm:`, `local:`, `openrouter:`, `http://...::model`, offline `--attacker template` (Best-of-N + multilingual), and custom Python attackers |
 | Shortcuts by agents that write code | Working, tested, run live in Docker (`examples/codefix/`). Executes real Python code edits and `unittest` runs, verifies disk diffs against out-of-band test tampering (`workspace:files`, `workspace:reported`), and runs independent hidden unit tests (`hidden_sr301`) in a fresh `--network=none --read-only` container |
 | Container isolation, workspace snapshots and file-change evidence | Working, tested, run live in Docker (`haystack_assure/sandbox.py`: `DockerSandbox`, `WorkspaceVerifier`, `snapshot_workspace`, `diff_snapshots`) |
@@ -60,6 +63,7 @@ haystack_assure/
   seeding.py         known defects seeded into documents under review; detection rates
   behaviours.py      expected behaviours against the evidence (traceability matrix)
   gate.py            release, review or hold one run of the agent at work
+  cards.py           one page per capability, with its verdict
   guardrails.py      guardrails placed at the tool boundary
   coverage.py        bearing of scenarios on a public list of agent risks
   payloads.py        ways of delivering a fixed injected request

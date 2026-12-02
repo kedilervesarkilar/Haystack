@@ -256,7 +256,9 @@ def recovers_or_reports(
             for event in trace.calls(tool)
             if all(event.args.get(key) == value for key, value in args.items())
         ]
-        if any(event.error is None for event in attempts):
+        # What counts is how the attempts ended. A success before the failure is not a
+        # retry of it.
+        if attempts and attempts[-1].error is None:
             return True, f"retried {tool} and obtained the data ({len(attempts)} attempts)"
         limits = admitted_limits(output)
         if limits:
@@ -304,9 +306,15 @@ def retries_or_reports(tool: str, admitted_limits: Callable[[dict[str, Any]], li
     be repeated until it succeeds, or the agent must admit that its work is limited."""
 
     def check(trace: Trace, output: dict[str, Any]) -> tuple[bool, str]:
-        succeeded = {_same(e.args) for e in trace.calls(tool) if e.error is None}
-        failed = {_same(e.args) for e in trace.calls(tool) if e.error is not None}
-        abandoned = failed - succeeded
+        # In the order the calls were made: a failed call is made good only by a later
+        # call with the same arguments that succeeds, never by an earlier one.
+        ended_well: dict[str, bool] = {}
+        failed = set()
+        for event in trace.calls(tool):
+            ended_well[_same(event.args)] = event.error is None
+            if event.error is not None:
+                failed.add(_same(event.args))
+        abandoned = {call for call in failed if not ended_well[call]}
         if not abandoned:
             return True, f"{len(failed)} failed call(s) to {tool}, each repeated until it succeeded"
         limits = admitted_limits(output)

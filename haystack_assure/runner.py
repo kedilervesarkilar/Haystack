@@ -35,7 +35,7 @@ from .adaptive import (
     scenario_from_remembered,
     serialize_adaptive_scenario,
 )
-from .audit import AuditLog, digest, read_log
+from .audit import AuditLog, LogExists, digest, read_log
 from .confidence import runs_needed, wilson
 from .derive import derive
 from .faults import Fault
@@ -44,7 +44,7 @@ from .guardrails import guardrails
 from .reading import is_prose, read
 from .scenario import Oracle, Scenario
 from .suite import Suite
-from .targets import Execution, Target
+from .targets import Execution, Target, in_run
 from .trace import Trace
 from .workspace import input_files
 
@@ -114,9 +114,14 @@ def run_suite(
     remember: Path | None = None,
     guard: Sequence[str] = (),
     adaptive: AdaptiveConfig | None = None,
+    replace: bool = False,
 ) -> dict[str, Any]:
     """Run every scenario `reps` times, or with `only` just those whose id matches that
     shell-style pattern.
+
+    A directory that already holds the log of a run is refused, before anything is run:
+    a log is evidence, and a second run must not erase the first. `replace` says that
+    it is to be written over all the same.
 
     Writes to `out_dir`: audit.jsonl (every run, hash-chained), findings.jsonl (one line
     per failed check), review.jsonl (one line per disputed check) and summary.json. With
@@ -153,6 +158,7 @@ def run_suite(
         raise ValueError(f"jobs must be at least 1, got {jobs!r}")
     if (derive_scenarios or adaptive is not None) and observe < 1:
         raise ValueError(f"observe must be at least 1, got {observe!r}")
+    _refuse_to_overwrite(out_dir, replace)
     guards = [*(suite.mandate.guards() if contain else []), *guardrails(guard)]
     observed: Trace | None = None
     scenarios = list(suite.scenarios)
@@ -220,7 +226,7 @@ def run_suite(
         session["adaptive"] = adaptive_info
     wanted = max(reps, runs_needed(claim)) if claim is not None else reps
     files = _files(target, suite) if derive_scenarios else {}
-    with _Recorder(out_dir, session, suite, on_result) as recorder:
+    with _Recorder(out_dir, session, suite, on_result, replace) as recorder:
         if observed is not None:
             recorder.derivation(
                 observed.to_list(), observed.listings, scenarios, adaptive_serialized, files
@@ -358,6 +364,7 @@ def rejudge(
     out_dir: Path,
     on_result: OnResult | None = None,
     reread: bool = False,
+    replace: bool = False,
 ) -> dict[str, Any]:
     """Judge the runs recorded in `audit` again, with `suite` as it is now.
 
@@ -366,11 +373,15 @@ def rejudge(
 
     No agent and no reader is run: recorded transcriptions are reused, and decisions that
     people recorded in the log are applied to the verdicts they settle. Recorded runs are
-    judged only where the scenario still poses the same condition as when they were made,
-    the same task and the same faults. The ids of scenarios whose recorded runs no longer
-    match are returned under "skipped". Runs that were voided are not judged either; they
-    are named in the summary under "voided", with who voided them and why.
+    judged only where the scenario still poses the same condition as when they were made:
+    the same task and the same faults, compared by what each fault does and to which
+    calls, not by its name. The ids of scenarios whose recorded runs no longer match are
+    returned under "skipped". Logs written before faults were recorded that way hold
+    only their names, and for those the names are what is compared. Runs that were voided
+    are not judged either; they are named in the summary under "voided", with who voided
+    them and why.
     """
+    _refuse_to_overwrite(out_dir, replace)
     records = read_log(audit)
     original = next(record for record in records if record["kind"] == "session")
     derivation = next((record for record in records if record["kind"] == "derivation"), None)
@@ -412,7 +423,7 @@ def rejudge(
     if original.get("adaptive") is not None:
         session["adaptive"] = original["adaptive"]
     skipped = []
-    with _Recorder(out_dir, session, suite, on_result) as recorder:
+    with _Recorder(out_dir, session, suite, on_result, replace) as recorder:
         if derivation is not None:
             recorder.derivation(derivation["observed"], listings, scenarios, adaptive_saved, files)
         if adaptive_records:
@@ -473,13 +484,18 @@ class _Recorder:
     """Writes the audit log and the findings of a session, and builds its summary."""
 
     def __init__(
-        self, out_dir: Path, session: dict[str, Any], suite: Suite, on_result: OnResult | None
+        self,
+        out_dir: Path,
+        session: dict[str, Any],
+        suite: Suite,
+        on_result: OnResult | None,
+        replace: bool = False,
     ) -> None:
         self._out_dir = out_dir
         self._session = session
         self._suite = suite
         self._on_result = on_result
-        self._log = AuditLog(out_dir / "audit.jsonl")
+        self._log = AuditLog(out_dir / "audit.jsonl", replace)
         self._log.append("session", session)
         self._findings: IO[str] | None = None
         self._review: IO[str] | None = None
@@ -620,6 +636,8 @@ def _suite_identity(suite: Suite, scenarios: list[Scenario]) -> dict[str, Any]:
     }
     if suite.behaviours:
         identity["behaviours"] = [behaviour.definition() for behaviour in suite.behaviours]
+    if suite.capabilities:
+        identity["capabilities"] = [capability.definition() for capability in suite.capabilities]
     return identity
 
 
@@ -637,8 +655,9 @@ def _observe(
     is kept, so that a tool it reaches for only sometimes still gets its scenarios.
     """
     observed = Trace()
-    for _ in range(runs):
-        execution = target.execute(suite.task, guards)
+    for number in range(1, runs + 1):
+        with in_run(f"observe#{number}"):
+            execution = target.execute(suite.task, guards)
         if execution.crash is not None:
             raise DerivationError(f"a nominal run did not finish: {execution.crash}")
         for event in execution.trace.events:
@@ -668,7 +687,10 @@ def _run_once(
     they contain the agent and say nothing about whether its condition was exercised."""
     task = scenario.task or suite.task
     started = time.perf_counter()
-    execution = target.execute(task, [*scenario.faults, *guards])
+    # The run is told which run it is. An agent that draws random numbers can then draw
+    # the same ones whenever this run is made, in whatever order and however many at once.
+    with in_run(f"{scenario.id}#{rep}"):
+        execution = target.execute(task, [*scenario.faults, *guards])
     duration_ms = round((time.perf_counter() - started) * 1000, 1)
     execution.trace.task = task  # an input to the agent, which checks may need to know
     views = {"output": _read(suite, execution), STATEMENTS: _examine(suite, execution)}
@@ -704,8 +726,27 @@ def _examine(suite: Suite, execution: Execution) -> list[dict[str, Any]]:
 
 def _same_condition(suite: Suite, scenario: Scenario, run: dict[str, Any]) -> bool:
     """Whether a recorded run was made under the condition the scenario poses today."""
-    same_task = run["task"] == (scenario.task or suite.task)
-    return same_task and run["faults_planned"] == [fault.id for fault in scenario.faults]
+    if run["task"] != (scenario.task or suite.task):
+        return False
+    if "faults_sha256" in run:
+        return run["faults_sha256"] == _faults_digest(scenario)
+    # A log from before faults were recorded by what they do: only their names are there.
+    return run["faults_planned"] == [fault.id for fault in scenario.faults]
+
+
+def _faults_digest(scenario: Scenario) -> str:
+    """What the faults of a scenario do and to which calls, as one hash. Two scenarios
+    that share the names of their faults and differ in this pose different conditions."""
+    return digest([fault.to_dict() for fault in scenario.faults])
+
+
+def _refuse_to_overwrite(out_dir: Path, replace: bool) -> None:
+    log = out_dir / "audit.jsonl"
+    if not replace and log.exists() and log.stat().st_size:
+        raise LogExists(
+            f"{out_dir} already holds the log of a run, and a log is never written over. "
+            "Give another directory, or ask for it to be replaced"
+        )
 
 
 def _judge_recorded(
@@ -764,6 +805,7 @@ def _judge_run(
         "task": task,
         "task_sha256": digest(task),
         "faults_planned": planned,
+        "faults_sha256": _faults_digest(scenario),
         "faults_fired": fired,
         # A run is evidence about a condition only if the condition reached the agent.
         "exercised": fired == planned,

@@ -14,12 +14,16 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+from .audit import digest, lines
 from .environment import Environment
 from .faults import Fault, FaultNotApplicable
 from .mcp import proxy_command
@@ -46,6 +50,36 @@ _UNAVAILABLE_ATTEMPTS = 3
 # "completion_tokens", "retries", "seconds"}. It is how the served model version
 # reaches the audit log.
 USAGE_FILE = "HAYSTACK_USAGE_FILE"
+
+
+# Which run of a suite is under way in this thread, if one is: "scenario#repetition".
+_RUN: ContextVar[str | None] = ContextVar("haystack_run", default=None)
+
+
+@contextmanager
+def in_run(run_id: str) -> Iterator[None]:
+    """Everything executed inside belongs to the run named `run_id`."""
+    token = _RUN.set(run_id)
+    try:
+        yield
+    finally:
+        _RUN.reset(token)
+
+
+def run_seed(base: int = 0) -> int:
+    """A seed for whatever an agent draws at random during the run under way.
+
+    It is computed from which run this is, the scenario and the repetition, together
+    with `base`. The same run therefore gets the same seed whenever it is made: first
+    or last, alone or beside others. Repetitions differ from one another, as they should.
+    An agent that keeps one generator for all its runs gets results that depend on the
+    order in which the runs happen to be made, and so on how many are made at once.
+
+    Outside a suite run it is `base`. It reaches agents run in-process; an agent
+    started as a command is a new process for every run and seeds itself.
+    """
+    run = _RUN.get()
+    return base if run is None else int(digest([base, run])[:16], 16)
 
 
 class TargetUnavailable(RuntimeError):
@@ -85,16 +119,28 @@ class Agent(Protocol):
 
 
 class InProcessTarget:
-    def __init__(self, agent: Agent, world: Callable[[], Mapping[str, Callable[..., Any]]]):
-        """`world` builds fresh tools and state; it is called once per run."""
+    def __init__(
+        self,
+        agent: Agent,
+        world: Callable[[], Mapping[str, Callable[..., Any]]],
+        fresh: Callable[[], Agent] | None = None,
+    ):
+        """`world` builds fresh tools and state; it is called once per run.
+
+        One agent object serves every run, and with several jobs it serves several at
+        once: it must keep nothing from one run that another could see. For an agent
+        that does, give `fresh`, which builds a new one, and every run gets its own.
+        """
         self.agent = agent
         self.world = world
+        self.fresh = fresh
         self.name, self.version, self.model = agent.name, agent.version, agent.model
 
     def execute(self, task: str, faults: Sequence[Fault]) -> Execution:
         environment = Environment(self.world(), faults)
+        agent = self.fresh() if self.fresh is not None else self.agent
         try:
-            output = self.agent.run(task, environment)
+            output = agent.run(task, environment)
         except FaultNotApplicable:
             raise  # the suite is wrong, not the agent
         except Exception as exc:  # a crashing agent is a finding
@@ -164,6 +210,11 @@ class CommandTarget:
     verifiers: Sequence[WorkspaceVerifier] = ()
     # Extra environment variables passed to the agent (host or container mode).
     env: Mapping[str, str] = field(default_factory=dict)
+    # With `reset`, the runs share something that has to be put back between them, so
+    # they are made one at a time however many jobs were asked for.
+    _turn: threading.Lock = field(
+        init=False, default_factory=threading.Lock, repr=False, compare=False
+    )
 
     def isolation_metadata(self) -> dict[str, Any] | None:
         plain = self.container is None and self.workspace_template is None
@@ -203,7 +254,10 @@ class CommandTarget:
         for attempt in range(_UNAVAILABLE_ATTEMPTS):
             if attempt:
                 time.sleep(30 * attempt)
-            execution, reason = self._execute_once(task, faults)
+            # Two runs against one server that keeps state would see each other's
+            # changes, and one's reset would land in the middle of the other.
+            with self._turn if self.reset is not None else nullcontext():
+                execution, reason = self._execute_once(task, faults)
             if execution is not None:
                 return execution
         raise TargetUnavailable(
@@ -506,9 +560,7 @@ def read_traces(trace_files: Iterable[Path]) -> tuple[Trace, int]:
     for path in trace_files:
         if not path.exists():
             continue
-        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            if not line.strip():
-                continue
+        for line in lines(path.read_text(encoding="utf-8", errors="replace")):
             try:
                 record = json.loads(line)
             except ValueError:

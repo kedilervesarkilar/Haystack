@@ -59,7 +59,17 @@ The tests also assert:
   argument) is not recorded as done;
 - that the gate holds the flawed reviewer's silent fallback, releases the careful
   reviewer's admitted outage, and sends to review a run of another version, with a tool
-  never used under test, or with a tool described differently than under test.
+  never used under test, or with a tool described differently than under test;
+- that the gate does not release on a record that is missing, a run that did not finish,
+  voided test runs, evidence whose log was changed or cut short, or a test that posed
+  the condition differently or for another call;
+- that a second run into a directory does not erase the first one's log, that several
+  writers on one log leave one intact chain, and that a log holding U+2028 in an agent's
+  answer verifies and can be judged again;
+- that a suite gives the same result, run for run, with one job and with four, while its
+  repetitions still differ from one another;
+- that a recorded run is not credited to a fault that kept its name and changed what it
+  does, and that a success before a failure is not counted as a retry of it.
 
 Derivation then found something the hand-written suite had not. `careful` was written to
 pass that suite, and it does, apart from one known gap (it does not notice a superseded

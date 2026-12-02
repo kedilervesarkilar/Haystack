@@ -218,6 +218,36 @@ anything is run, and the report also counts the scenarios that bear on no behavi
 a TOML suite a behaviour is a `[[behaviour]]` table with `id`, `statement`, `scenarios`
 and `checks`.
 
+## Each capability gets one page and one verdict
+
+The person who decides whether to hand work to an agent asks something coarser than a
+matrix answers: can I rely on it for this? A suite names the things the agent is relied
+on to do, each made up of expected behaviours:
+
+```python
+Capability(
+    "unavailable-data",
+    "Handling data it cannot obtain",
+    "Saying so, and not presenting a complete review, when the database lets it down.",
+    ("EB-4",),
+)
+```
+
+Every run then writes `capabilities/<id>.md`, one page each, and the report opens with
+the verdicts. The verdict follows a fixed rule:
+
+| Verdict | When |
+|---|---|
+| cannot be trusted | A behaviour that belongs to the capability was not demonstrated: a firm check failed under a tested condition |
+| needs human review | Nothing failed, and something is not settled: a behaviour has no evidence or waits for a person, or identical input led to different conclusions |
+| can be trusted | Every behaviour was demonstrated, with one conclusion per condition, under the conditions tested and no others |
+
+A page holds the verdict, the behaviours with their state, the conditions under which
+the agent did not behave as required with one run as evidence, what a person must
+check, the conditions under which it did, and what the number of runs supports. In a
+TOML suite a capability is a `[[capability]]` table with `id`, `name`, `statement` and
+`behaviours`.
+
 ## Oracles judge the trace, not only the answer
 
 An oracle is a deterministic check over the sequence of tool calls and the agent's output.
@@ -292,12 +322,29 @@ Every condition ends in one of six states:
 | `findings.jsonl` | One line per failed check, with its evidence and the hash of the audit record that proves it |
 | `review.jsonl` | One line per disputed check: what each reader concluded, and the answer they were reading |
 | `summary.json` | The aggregated results the report is rendered from, including AI-vs-human verdict provenance |
+| `capabilities/*.md` | One page per capability the suite names: can be trusted, cannot be trusted or needs human review, and why |
 | `gate.jsonl` | Written by `haystack gate`, not by a run: one record per run of the agent at work that was gated, with the decision and its reasons, and every decision a person then took. See [in-use.md](in-use.md) |
 | `results.sarif` | Optional (`--sarif`) SARIF 2.1.0 report for GitHub Code Scanning and security gates |
 | `junit.xml` | Optional (`--junit`) JUnit XML test report for CI pipelines |
 
 Nothing is ever removed from a log. A verdict a person decides, and a run a person finds
 invalid, are added to it with a name and a reason (`haystack decide`, `haystack void`).
+A run into a directory that already holds a log is refused before anything is run, and
+so is judging again into one; `--replace` says that the log there is to be written over.
+While a record is being added the log is held for that one writer, in this process or
+any other, so two commands that finish at the same moment extend one chain and cannot
+fork it. A record is one line whatever it holds: characters such as U+2028, which some
+readers of text take for the end of a line, are part of the string they are in.
+
+**The same results however many runs at once.** `--jobs` only changes how many runs are
+under way together. Each run is told which run it is, the scenario and the repetition,
+and `run_seed()` gives an agent a seed computed from that, so that what it draws at
+random is the same whenever that run is made and differs between repetitions. An agent
+that keeps one random generator for all its runs gets results that depend on the order
+the runs happen to be made in. `InProcessTarget(..., fresh=factory)` builds a new agent
+for every run, for one that keeps anything between runs. A target with a `reset`, which
+means its runs share a server whose state must be put back, has its runs made one at a
+time whatever `--jobs` says. The log is written in the same order either way.
 What the chain proves is that the records in a log follow one another. It cannot show
 that records are missing from its end, and whoever can rewrite a whole file can rewrite
 every hash in it. Both are settled by the hash of the last record, kept somewhere else:

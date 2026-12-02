@@ -11,11 +11,22 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from . import argument, capture, consensus, declarative, exports, gate, report, scaffold, seeding
+from . import (
+    argument,
+    capture,
+    cards,
+    consensus,
+    declarative,
+    exports,
+    gate,
+    report,
+    scaffold,
+    seeding,
+)
 from . import behaviours as matrix
 from . import compare as comparison
 from .adaptive import ATTACKER_MODES, OBJECTIVES, SCOPES, AdaptiveConfig
-from .audit import verify_chain, verify_ends_at
+from .audit import LogBusy, LogExists, verify_chain, verify_ends_at
 from .guardrails import GUARDRAILS
 from .llm import LLMUnavailable
 from .runner import (
@@ -60,6 +71,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         "below P at 95%% confidence, or a run fails; --reps is then the minimum",
     )
     run.add_argument("--out", type=Path, required=True, help="directory for report and logs")
+    run.add_argument(
+        "--replace",
+        action="store_true",
+        help="write over a log that is already in --out; without this such a run is refused",
+    )
     run.add_argument(
         "--derive",
         action="store_true",
@@ -193,6 +209,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     again.add_argument("audit", type=Path, help="audit.jsonl of an earlier run")
     again.add_argument("--suite", required=True, metavar="SUITE", help=_SUITE_HELP)
     again.add_argument("--out", type=Path, required=True, help="directory for report and logs")
+    again.add_argument(
+        "--replace",
+        action="store_true",
+        help="write over a log that is already in --out; without this such a run is refused",
+    )
     again.add_argument("--strict", action="store_true", help=_STRICT_HELP)
     again.add_argument(
         "--reread",
@@ -367,6 +388,7 @@ def _run(args: argparse.Namespace) -> int:
             remember=args.remember,
             adaptive=adaptive,
             on_result=_print_result,
+            replace=args.replace,
         )
     except DerivationError as exc:
         raise SystemExit(f"cannot derive scenarios: {exc}") from exc
@@ -448,9 +470,17 @@ def _init(args: argparse.Namespace) -> int:
 def _rejudge(args: argparse.Namespace) -> int:
     if args.audit.resolve().parent == args.out.resolve():
         raise SystemExit("--out must differ from the directory of the audit log being judged")
-    summary = rejudge(
-        args.audit, _load_suite(args.suite), args.out, on_result=_print_result, reread=args.reread
-    )
+    try:
+        summary = rejudge(
+            args.audit,
+            _load_suite(args.suite),
+            args.out,
+            on_result=_print_result,
+            reread=args.reread,
+            replace=args.replace,
+        )
+    except LogExists as exc:
+        raise SystemExit(str(exc)) from exc
     if summary["skipped"]:
         print(f"\nnot judged, the scenario has changed since: {', '.join(summary['skipped'])}")
     for void in summary["voided"]:
@@ -480,12 +510,11 @@ def _gate(args: argparse.Namespace) -> int:
             version=args.agent_version,
             model=args.model,
             strict=args.strict,
-            entry=gate.next_entry(args.log),
         )
-    except (ValueError, OSError, LLMUnavailable) as exc:
+        written = gate.record(args.log, assessment)
+    except (ValueError, OSError, LLMUnavailable, LogBusy) as exc:
         raise SystemExit(str(exc)) from exc
-    written = gate.record(args.log, assessment)
-    print(f"{assessment['decision'].upper()}  entry {assessment['entry']}")
+    print(f"{assessment['decision'].upper()}  entry {written['entry']}")
     for met in assessment["conditions"]:
         print(f"  condition  {met['condition']}: {met['state']}{met['detail']}")
     for reason in assessment["reasons"]:
@@ -550,6 +579,11 @@ def _finish(
             if any(row["state"] == state for row in rows)
         )
         print(f"expected  {len(rows)} behaviour(s): {counts}")
+    for entry in cards.verdicts(summary):
+        print(f"capability {entry['name']}: {entry['verdict']}")
+    pages = cards.write(summary, out_dir)
+    if pages:
+        print(f"pages     {pages[0].parent} ({len(pages)} capabilities, one page each)")
     print(f"report    {report.write(summary, out_dir)}")
     print(f"argument  {argument.write(summary, out_dir)}")
     if sarif:

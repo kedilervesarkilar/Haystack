@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from . import behaviours as matrix
-from . import seeding
+from . import cards, seeding
 from .confidence import ASSUMPTIONS, CONFIDENCE, failure_bound, runs_needed
 from .runner import FAILING, HELD, IN_DISPUTE, NOT_TESTED, TO_CONFIRM, VARIED, category
 from .scenario import DIMENSIONS, GUIDEWORDS, SEVERITIES
@@ -65,6 +65,7 @@ def render(summary: dict[str, Any]) -> str:
   &middot; {escape(summary["framework"])}{_rejudged(summary)}
 </p>
 {_model_usage(summary.get("model_usage"), str(target["model"]))}
+{_capabilities(summary)}
 
 <h2>Conditions of trust</h2>
 <div class="columns">
@@ -235,6 +236,45 @@ stronger.</p>
 holds only if:</p>
 <ul>{assumptions}</ul>
 </div>"""
+
+
+def _capabilities(summary: dict[str, Any]) -> str:
+    """The verdict on each capability: the first thing a reader wants to know."""
+    found = cards.verdicts(summary)
+    if not found:
+        return ""
+    tags = {cards.TRUSTED: "pass", cards.NOT_TRUSTED: "fail", cards.NEEDS_REVIEW: "mixed"}
+    rows = []
+    for entry in found:
+        if entry["failed"]:
+            basis = entry["failed"][0]
+        elif entry["to_check"]:
+            basis = entry["to_check"][0]
+        else:
+            basis = (
+                f"{entry['runs']} run(s) over {entry['scenarios']} scenario(s), all as required."
+            )
+        more = len(entry["failed"]) + len(entry["to_check"]) - 1
+        basis = escape(basis) + (
+            f" <span class='muted'>And {more} more.</span>" if more > 0 else ""
+        )
+        rows.append(
+            f"<tr><td><strong>{escape(entry['name'])}</strong><br>"
+            f"<span class='muted'>{escape(entry['statement'])}</span></td>"
+            f"<td class='{tags[entry['verdict']]}'>{entry['verdict']}</td><td>{basis}</td></tr>"
+        )
+    return f"""<h2>Capabilities</h2>
+<div class="scroll"><table>
+<tr><th>The agent is relied on for</th><th>Verdict</th><th>Because</th></tr>
+{"".join(rows)}
+</table></div>
+<p class="meta">
+  The verdict follows a fixed rule. Cannot be trusted: a behaviour that belongs to the
+  capability failed a firm check. Needs human review: nothing failed, and something is
+  not settled. Can be trusted: every behaviour was demonstrated, under the conditions
+  tested and no others. Each capability has a page of its own in the folder
+  <code>capabilities</code> beside this report.
+</p>"""
 
 
 def _behaviours(behaviours: list[dict[str, Any]], scenarios: list[dict[str, Any]]) -> str:

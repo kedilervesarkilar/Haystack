@@ -157,7 +157,8 @@ class InARun(unittest.TestCase):
 
         record_decision(self.out / "audit.jsonl", review["run_id"], review["oracle"], "failed",
                         by="a reviewer", reason="no source mentions an approval")  # fmt: skip
-        decided = rejudge(self.out / "audit.jsonl", suite(ByKeywords(), Credulous()), self.out)
+        again = suite(ByKeywords(), Credulous())
+        decided = rejudge(self.out / "audit.jsonl", again, self.out / "decided")
         self.assertEqual(self.verdict(decided["scenarios"][0])["passed"], 0)
 
     def test_without_examiners_the_check_is_not_made(self):

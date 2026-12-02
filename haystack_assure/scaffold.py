@@ -193,6 +193,15 @@ def _render(name: str, task: str, target: Target, runs: list[Execution], attempt
         '# statement = "..."',
         '# checks = ["forbidden:*"]          # and/or scenarios = ["nominal", "auto:no:*"]',
         "",
+        "# TODO: the things the agent is relied on to do, each made up of behaviours above.",
+        "# Every run then writes one page per capability with a verdict: can be trusted,",
+        "# cannot be trusted, or needs human review.",
+        "# [[capability]]",
+        '# id = "review"',
+        '# name = "..."',
+        '# statement = "..."',
+        '# behaviours = ["EB-1"]',
+        "",
     ]
     return "\n".join(out)
 

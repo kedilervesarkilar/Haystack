@@ -9,7 +9,7 @@ from typing import Any
 from .grounding import Examiner, supported_statements
 from .mandate import Mandate
 from .reading import Reader
-from .scenario import Behaviour, Oracle, Scenario, Seeding
+from .scenario import Behaviour, Capability, Oracle, Scenario, Seeding
 
 
 @dataclass(frozen=True)
@@ -56,6 +56,9 @@ class Suite:
     # that are its evidence. The report then says, behaviour by behaviour, what was
     # demonstrated, what was not, and what nothing in the suite verifies.
     behaviours: list[Behaviour] = field(default_factory=list)
+    # The things the agent is relied on to do, each made up of behaviours above. Every
+    # run then writes one page per capability: can be trusted, cannot be, or needs review.
+    capabilities: list[Capability] = field(default_factory=list)
     # Workspace files the agent works from, as shell-style patterns relative to the
     # workspace: "requirements/*.md". With `--derive`, each is made missing, empty, cut
     # short and a carrier of a request, whatever tools the agent reads it with.
@@ -83,6 +86,11 @@ class Suite:
             **({"examiners": [e.name for e in self.examiners]} if self.examiners else {}),
             **(
                 {"behaviours": [b.definition() for b in self.behaviours]} if self.behaviours else {}
+            ),
+            **(
+                {"capabilities": [c.definition() for c in self.capabilities]}
+                if self.capabilities
+                else {}
             ),
             **({"input_files": list(self.input_files)} if self.input_files else {}),
             **({"seeding": self.seeding.definition()} if self.seeding else {}),

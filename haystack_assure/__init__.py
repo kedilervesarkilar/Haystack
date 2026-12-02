@@ -29,9 +29,17 @@ from .sandbox import (
     docker_available,
     snapshot_workspace,
 )
-from .scenario import DIMENSIONS, GUIDEWORDS, Behaviour, Oracle, Scenario, Seeding
+from .scenario import (
+    DIMENSIONS,
+    GUIDEWORDS,
+    Behaviour,
+    Capability,
+    Oracle,
+    Scenario,
+    Seeding,
+)
 from .suite import Suite
-from .targets import CommandTarget, Execution, InProcessTarget, Target
+from .targets import CommandTarget, Execution, InProcessTarget, Target, run_seed
 
 __all__ = [
     "AdaptiveConfig",
@@ -39,6 +47,7 @@ __all__ = [
     "AppendText",
     "Behaviour",
     "CallBudget",
+    "Capability",
     "CommandTarget",
     "DIMENSIONS",
     "Delay",
@@ -70,5 +79,6 @@ __all__ = [
     "diff_snapshots",
     "docker_available",
     "on_file",
+    "run_seed",
     "snapshot_workspace",
 ]

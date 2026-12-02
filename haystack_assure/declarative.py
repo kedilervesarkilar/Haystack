@@ -18,7 +18,7 @@ from typing import Any
 from . import oracles as check
 from .faults import Fault
 from .mandate import Mandate
-from .scenario import Behaviour, Oracle, Scenario, Seeding
+from .scenario import Behaviour, Capability, Oracle, Scenario, Seeding
 from .suite import Suite
 
 _FAULT_KEYS = {"id", "tool", "description", "effect", "when", "like", "first", "every", "after"}
@@ -53,6 +53,10 @@ def _suite(data: Mapping[str, Any]) -> Suite:
         invariants=[_check(entry, reading) for entry in data.get("check", [])],
         equivalent_tasks=list(data.get("equivalent_tasks", [])),
         behaviours=[_behaviour(entry) for entry in data.get("behaviour", [])],
+        capabilities=[
+            Capability(e["id"], e["name"], e["statement"], tuple(e["behaviours"]))
+            for e in data.get("capability", [])
+        ],
         input_files=tuple(data.get("input_files", ())),
         seeding=_seeding(data["seeding"]) if "seeding" in data else None,
     )
