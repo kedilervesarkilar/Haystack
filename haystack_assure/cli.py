@@ -1,5 +1,5 @@
 """Command line interface: `haystack init`, `run`, `plan`, `rejudge`, `decide`, `void`,
-`compare`, `consensus`, `capture`, `gate`, `approve` and `verify`."""
+`compare`, `consensus`, `capture`, `gate`, `approve`, `verify` and `dashboard-data`."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from . import (
     capture,
     cards,
     consensus,
+    dashboard,
     declarative,
     exports,
     gate,
@@ -328,8 +329,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="the hash the log must still hold as its last record (default: from summary.json)",
     )
 
+    data = commands.add_parser("dashboard-data", help="export run summaries for the dashboard")
+    data.add_argument("sources", type=Path, nargs="+", help="summary files or run directories")
+    data.add_argument("--out", type=Path, required=True, help="output JSON file")
+
     args = parser.parse_args(argv)
     sys.path.insert(0, str(Path.cwd()))  # so suites in the working directory can be named
+    if args.command == "dashboard-data":
+        try:
+            count = dashboard.write(args.sources, args.out)
+        except (ValueError, OSError) as exc:
+            raise SystemExit(str(exc)) from exc
+        print(f"dashboard {args.out} ({count} evidence run(s))")
+        return 0
     if args.command == "verify":
         return _verify(args.log, args.head)
     if args.command == "compare":

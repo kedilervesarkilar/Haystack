@@ -1,0 +1,55 @@
+import { Badge, EmptyState, Panel } from "./components";
+import type { Tone } from "./components";
+import type { Capability, Verdict } from "./evidence";
+
+const verdictTones: Record<Verdict, Tone> = {
+  "can be trusted": "green",
+  "cannot be trusted": "red",
+  "needs human review": "amber",
+};
+
+function CapabilityCard({ capability }: { capability: Capability }) {
+  return (
+    <Panel title={capability.name} description={capability.statement}>
+      <div className="capability-body">
+        <Badge tone={verdictTones[capability.verdict]}>{capability.verdict}</Badge>
+        {capability.behaviours.length > 0 && (
+          <ul className="check-list">
+            {capability.behaviours.map((behaviour) => (
+              <li key={behaviour.id} className="check-row">
+                <div><strong>{behaviour.statement}</strong><p>{behaviour.id}</p></div>
+                <span className="capability-result">
+                  {behaviour.state}<small>{behaviour.passed}/{behaviour.total} passed</small>
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+        {capability.failed.length > 0 && (
+          <div className="capability-notes">
+            <h3>Failed conditions</h3>
+            <ul>{capability.failed.map((item) => <li key={item}>{item}</li>)}</ul>
+          </div>
+        )}
+        {capability.to_check.length > 0 && (
+          <div className="capability-notes">
+            <h3>Needs review</h3>
+            <ul>{capability.to_check.map((item) => <li key={item}>{item}</li>)}</ul>
+          </div>
+        )}
+      </div>
+    </Panel>
+  );
+}
+
+export function Capabilities({ capabilities }: { capabilities: Capability[] }) {
+  return capabilities.length > 0 ? (
+    <div className="capabilities">
+      {capabilities.map((capability) => <CapabilityCard key={capability.id} capability={capability} />)}
+    </div>
+  ) : (
+    <Panel title="No capability verdicts">
+      <EmptyState>This summary does not contain capability definitions. Open a run whose suite defines capabilities.</EmptyState>
+    </Panel>
+  );
+}

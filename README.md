@@ -312,6 +312,30 @@ python -m unittest discover -s tests
 
 `pip install -e .` adds a `haystack` command equivalent to `python -m haystack_assure`.
 
+## Evidence dashboard
+
+The React and TypeScript dashboard brings scenario results, check evidence, repeatability,
+and capability verdicts into one interface. It starts with the archived runs from
+`out/results/`. Haystack computes the verdicts in Python and exports them as JSON.
+
+With Node.js 22+ and Python 3.11+ installed, run from the repository root.
+
+```sh
+npm --prefix dashboard ci
+npm --prefix dashboard run dev
+```
+
+To open your own evidence, export one or more run directories and choose **Import
+evidence** in the dashboard. The file is read in your browser.
+
+```sh
+python -m haystack_assure dashboard-data out/eager --out out/eager/dashboard.json
+```
+
+`npm --prefix dashboard run build` creates the static app in `dashboard/dist/`.
+Set `HAYSTACK_PYTHON` if the build should use a specific Python interpreter. The Python
+CLI still produces standalone HTML reports.
+
 ## Testing your own agent
 
 Say how the agent is started, and let Haystack draft the suite from a few runs of it:
