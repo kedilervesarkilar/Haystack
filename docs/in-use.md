@@ -43,9 +43,11 @@ says so, reporting an incomplete review, is released: its output states what it 
    an assumption, and the gate does not make it. Such a run goes to review, with the
    nearest tests named. A scenario written without a selector, which strikes every
    call, is evidence for any of them.
-4. **It checks the evidence itself.** The audit log of the evidence must verify against
-   its summary, or the gate refuses to decide. Runs that were voided are left out, and
-   are named in the record.
+4. **It checks the evidence itself.** The gate verifies the audit chain and the summary
+   hash recorded in it. If the results disagree, the gate refuses the evidence. Older
+   logs without a full summary hash require review. Use `haystack rejudge` to produce
+   a new summary and audit log from the recorded runs. The gate excludes and lists
+   voided runs.
 5. **It checks that the evidence is about this agent.** Another version or model than
    the one tested, a tool the agent never used under test, a tool that was not offered
    then, a tool whose description has changed since, a mandate other than the one the

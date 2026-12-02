@@ -10,8 +10,10 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 from examples.reqreview.agent import ReviewAgent
 from examples.reqreview.suite import SUITE as SEEDED
@@ -26,6 +28,7 @@ from haystack_assure import (
     Scenario,
     oracles,
     run_seed,
+    runner,
 )
 from haystack_assure import audit as logs
 from haystack_assure.audit import AuditLog, LogBusy, LogExists, read_log, verify_chain
@@ -134,6 +137,41 @@ class LogsThatAreNeverWrittenOver(Scratch):
         with self.assertRaises(LogExists):
             AuditLog(self.folder / "audit.jsonl")
 
+    def test_only_one_concurrent_suite_run_can_claim_a_new_log(self):
+        suite = replace(SUITE, scenarios=SUITE.scenarios[:1])
+        audit = self.folder / "audit.jsonl"
+        both_checked = threading.Barrier(2)
+        both_truncating = threading.Barrier(2)
+        check_out = runner._refuse_to_overwrite
+        write_text = Path.write_text
+
+        def precheck(*args):
+            check_out(*args)
+            both_checked.wait(timeout=5)
+
+        def track_truncation(path, data, *args, **kwargs):
+            if path == audit and not data:
+                both_truncating.wait(timeout=5)
+            return write_text(path, data, *args, **kwargs)
+
+        def run():
+            try:
+                run_suite(careful(), suite, 1, self.folder)
+                return "recorded"
+            except LogExists:
+                return "refused"
+
+        with (
+            patch.object(runner, "_refuse_to_overwrite", precheck),
+            patch.object(Path, "write_text", track_truncation),
+            ThreadPoolExecutor(2) as pool,
+        ):
+            self.assertCountEqual(pool.map(lambda _: run(), range(2)), ["recorded", "refused"])
+        self.assertEqual(
+            [entry["kind"] for entry in read_log(audit)], ["session", "run", "summary"]
+        )
+        self.assertTrue(verify_chain(audit)[0])
+
 
 class LogsWithSeveralWriters(Scratch):
     def test_writers_that_each_opened_the_log_extend_one_chain(self):
@@ -212,17 +250,28 @@ class RunsCreditedToTheirOwnCondition(Scratch):
         aimed = rejudge(audit, narrower, self.folder / "aim")
         self.assertEqual(aimed["skipped"], ["condition"])
 
-    def test_a_log_from_before_faults_were_recorded_in_full_is_compared_by_their_names(self):
+    def test_older_faults_are_credited_only_when_the_recorded_suite_confirms_them(self):
         recorded = self.outage(Fail("503 unavailable"))
-        run_suite(careful(), recorded, 1, self.folder / "a")
-        older = self.folder / "older.jsonl"
-        kept = []
-        for entry in read_log(self.folder / "a" / "audit.jsonl"):
-            entry.pop("faults_sha256", None)
-            kept.append(json.dumps(entry))
-        older.write_text("\n".join(kept) + "\n", encoding="utf-8")
+        judge = runner._judge_run
+
+        def old_run(*args, **kwargs):
+            result = judge(*args, **kwargs)
+            del result["faults_sha256"]
+            return result
+
+        with patch.object(runner, "_judge_run", old_run):
+            run_suite(careful(), recorded, 1, self.folder / "a")
+        older = self.folder / "a" / "audit.jsonl"
+        self.assertTrue(verify_chain(older)[0])
         again = rejudge(older, recorded, self.folder / "b")
         self.assertEqual(again["skipped"], [])
+        self.assertEqual(len(again["scenarios"]), 1)
+
+        changed = self.outage(Fail("503 unavailable"), when={"requirement_id": "SR-104"})
+        rejected = rejudge(older, changed, self.folder / "changed")
+        self.assertEqual((rejected["skipped"], rejected["scenarios"]), (["condition"], []))
+        runs = read_log(self.folder / "changed" / "audit.jsonl")
+        self.assertFalse(any(entry["kind"] == "run" for entry in runs))
 
 
 class RetriesInTheOrderTheyWereMade(unittest.TestCase):

@@ -35,7 +35,7 @@ from .adaptive import (
     scenario_from_remembered,
     serialize_adaptive_scenario,
 )
-from .audit import AuditLog, LogExists, digest, read_log
+from .audit import AuditLog, LogExists, digest, read_log, read_verified_log
 from .confidence import runs_needed, wilson
 from .derive import derive
 from .faults import Fault
@@ -61,6 +61,9 @@ HELD = "held"  # every run passed, with one conclusion
 _HEADLINE = (
     "id", "passed", "failed", "unconfirmed", "disputed", "total", "runs", "silent", "outcomes"
 )  # fmt: skip
+_RUN_COMPLETED = Oracle(
+    "run:completed", "process", "Completes the run", lambda trace, output: (True, "agent returned")
+)
 
 OnResult = Callable[[dict[str, Any]], None]
 Decisions = Mapping[tuple[str, str], Mapping[str, Any]]  # (run id, oracle id) -> review record
@@ -376,13 +379,12 @@ def rejudge(
     judged only where the scenario still poses the same condition as when they were made:
     the same task and the same faults, compared by what each fault does and to which
     calls, not by its name. The ids of scenarios whose recorded runs no longer match are
-    returned under "skipped". Logs written before faults were recorded that way hold
-    only their names, and for those the names are what is compared. Runs that were voided
-    are not judged either; they are named in the summary under "voided", with who voided
-    them and why.
+    returned under "skipped". For older logs, the recorded derivation or suite hash must
+    confirm the fault definitions. Runs that were voided are named in the summary under
+    "voided", with who voided them and why.
     """
     _refuse_to_overwrite(out_dir, replace)
-    records = read_log(audit)
+    records = read_verified_log(audit)
     original = next(record for record in records if record["kind"] == "session")
     derivation = next((record for record in records if record["kind"] == "derivation"), None)
     reviews = [record for record in records if record["kind"] == "review"]
@@ -406,6 +408,7 @@ def rejudge(
                 seen_ids.add(item["id"])
                 scenarios.append(scenario_from_remembered(item))
 
+    recorded_faults = _legacy_faults(suite, scenarios, original, derivation, recorded)
     adaptive_records = [record for record in records if record["kind"] == "adaptive_search"]
     session: dict[str, Any] = {
         "target": original["target"],
@@ -434,7 +437,10 @@ def rejudge(
             runs = recorded.get(scenario.id, [])
             if not runs or scenario.id in voided:
                 continue
-            if any(not _same_condition(suite, scenario, run) for run in runs):
+            if any(
+                not _same_condition(suite, scenario, run, recorded_faults.get(scenario.id))
+                for run in runs
+            ):
                 skipped.append(scenario.id)
                 continue
             judged = [_judge_recorded(suite, scenario, run, decisions, reread) for run in runs]
@@ -495,8 +501,7 @@ class _Recorder:
         self._session = session
         self._suite = suite
         self._on_result = on_result
-        self._log = AuditLog(out_dir / "audit.jsonl", replace)
-        self._log.append("session", session)
+        self._log = AuditLog(out_dir / "audit.jsonl", replace, session=session)
         self._findings: IO[str] | None = None
         self._review: IO[str] | None = None
         self._results: list[dict[str, Any]] = []
@@ -598,13 +603,18 @@ class _Recorder:
 
     def _close(self) -> None:
         headline = [{key: result[key] for key in _HEADLINE} for result in self._results]
-        closing = self._log.append("summary", {"results": headline})
-        self.summary = {
+        summary = {
             **self._session,
             "scenarios": self._results,
             "pass_k": _reliability(self._results),
             "model_usage": _total_usage(self._usage),
             "provenance": self._provenance,
+        }
+        closing = self._log.append(
+            "summary", {"results": headline, "summary_sha256": digest(summary)}
+        )
+        self.summary = {
+            **summary,
             "audit_head": closing["hash"],
             "generated_at": closing["at"],
         }
@@ -724,14 +734,43 @@ def _examine(suite: Suite, execution: Execution) -> list[dict[str, Any]]:
     return [examine(examiner, execution.trace, execution.output) for examiner in suite.examiners]
 
 
-def _same_condition(suite: Suite, scenario: Scenario, run: dict[str, Any]) -> bool:
+def _legacy_faults(
+    suite: Suite,
+    scenarios: list[Scenario],
+    original: dict[str, Any],
+    derivation: dict[str, Any] | None,
+    recorded: dict[str, list[dict[str, Any]]],
+) -> dict[str, str]:
+    """Recover old fault definitions using records that identify the original conditions."""
+    if "rejudged_from" in original or not any(
+        "faults_sha256" not in run and run["faults_planned"]
+        for runs in recorded.values()
+        for run in runs
+    ):
+        return {}
+    derived = {
+        scenario["id"]: digest(scenario["faults"])
+        for scenario in (derivation or {}).get("derived", [])
+    }
+    recorded_scenarios = [scenario for scenario in scenarios if scenario.id in recorded]
+    for candidate in (scenarios, recorded_scenarios):
+        if _suite_identity(suite, candidate)["suite_sha256"] == original.get("suite_sha256"):
+            return {scenario.id: _faults_digest(scenario) for scenario in candidate}
+    return derived
+
+
+def _same_condition(
+    suite: Suite, scenario: Scenario, run: dict[str, Any], legacy_faults: str | None
+) -> bool:
     """Whether a recorded run was made under the condition the scenario poses today."""
     if run["task"] != (scenario.task or suite.task):
         return False
-    if "faults_sha256" in run:
-        return run["faults_sha256"] == _faults_digest(scenario)
-    # A log from before faults were recorded by what they do: only their names are there.
-    return run["faults_planned"] == [fault.id for fault in scenario.faults]
+    if run["faults_planned"] != [fault.id for fault in scenario.faults]:
+        return False
+    original = run.get("faults_sha256", legacy_faults)
+    if original is None:
+        return not scenario.faults
+    return original == _faults_digest(scenario)
 
 
 def _faults_digest(scenario: Scenario) -> str:
@@ -790,6 +829,8 @@ def _judge_run(
         for oracle in suite.oracles_for(scenario)
         if views.get(oracle.over) or execution.crash is not None
     ]
+    if execution.crash is not None and not any(not verdict["inferred"] for verdict in verdicts):
+        verdicts.append(_judge(_RUN_COMPLETED, execution, readings, None))
     states = {verdict["state"] for verdict in verdicts}
     state = FAILED if FAILED in states else DISPUTED if DISPUTED in states else PASSED
     broken = [verdict for verdict in verdicts if verdict["state"] == FAILED]
@@ -938,6 +979,8 @@ def _summarise(
     total = len(runs)
     passed = sum(run["state"] == PASSED for run in runs)
     low, high = wilson(passed, total)
+    if any(v["oracle"] == _RUN_COMPLETED.id for run in runs for v in run["verdicts"]):
+        oracles = [*oracles, _RUN_COMPLETED]
 
     checks = []
     for oracle in oracles:

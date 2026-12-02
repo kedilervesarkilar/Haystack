@@ -4,10 +4,11 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 from examples.reqreview.suite import SUITE
 from examples.reqreview.targets import careful, eager
-from haystack_assure import Behaviour, Capability, cards, declarative, report
+from haystack_assure import Behaviour, Capability, Mandate, cards, declarative, report
 from haystack_assure.runner import run_suite
 
 PLAIN = replace(SUITE, seeding=None)
@@ -130,6 +131,38 @@ class ThePage(unittest.TestCase):
         page = self.page([admits], many)
         self.assertIn("- and 32 more, in `report.html`.", page)
         self.assertLess(len(page.splitlines()), 45)
+
+    def test_colliding_filenames_get_distinct_pages(self):
+        capabilities = [
+            Capability("review_v1", "First review", "First.", ()),
+            Capability("review-v1", "Second review", "Second.", ()),
+            Capability("review-v1-2", "Third review", "Third.", ()),
+        ]
+        with tempfile.TemporaryDirectory() as out:
+            pages = cards.write(summary([], capabilities, []), Path(out))
+            self.assertEqual(len(set(pages)), 3)
+            self.assertEqual(pages[2].name, "review-v1-2.md")
+            for page, capability in zip(pages, capabilities, strict=True):
+                self.assertTrue(
+                    page.read_text(encoding="utf-8").startswith(f"# {capability.name}:")
+                )
+
+    def test_a_crash_fails_a_scenario_with_no_checks(self):
+        nominal = replace(PLAIN.scenarios[0], oracles=[])
+        behaviour = Behaviour("B1", "Completes the review.", (nominal.id,))
+        suite = replace(
+            PLAIN, mandate=Mandate(""), scenarios=[nominal], invariants=[], examiners=[],
+            behaviours=[behaviour],
+            capabilities=[Capability("review", "Review documents", "Reviews documents.", ("B1",))],
+        )  # fmt: skip
+        target = careful()
+        with tempfile.TemporaryDirectory() as out:
+            with patch.object(target.agent, "run", side_effect=RuntimeError("could not start")):
+                results = run_suite(target, suite, 1, Path(out))
+            findings = (Path(out) / "findings.jsonl").read_text(encoding="utf-8")
+        self.assertEqual(results["scenarios"][0]["failed"], 1)
+        self.assertEqual(cards.verdicts(results)[0]["verdict"], cards.NOT_TRUSTED)
+        self.assertIn("agent did not finish: RuntimeError: could not start", findings)
 
 
 class TheExampleReviewer(unittest.TestCase):

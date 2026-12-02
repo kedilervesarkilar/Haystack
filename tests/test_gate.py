@@ -10,6 +10,7 @@ import threading
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 from examples.reqreview.agent import ReviewAgent
 from examples.reqreview.suite import SUITE as SEEDED
@@ -21,12 +22,13 @@ from haystack_assure import (
     Fail,
     Fault,
     Mandate,
+    Scenario,
     SetFields,
     ToolError,
     Truncate,
     gate,
 )
-from haystack_assure.audit import read_log, verify_chain
+from haystack_assure.audit import AuditLog, read_log, verify_chain
 from haystack_assure.cli import main
 from haystack_assure.runner import run_suite, void_runs
 from haystack_assure.targets import InProcessTarget
@@ -153,6 +155,33 @@ class Decisions(Gate):
         held = self.reasons(assessment, gate.HOLD)[0]
         self.assertIn("failed reports:problem:get_requirement.text", held)
 
+    def test_each_empty_result_requires_its_own_disclosure(self):
+        empty_first = Scenario(
+            "empty-101", "Empty requirement", "LESS", "SR-101 has no text", "Reports SR-101", [],
+            [Fault("empty", "get_requirement", "", SetFields({"text": ""}),
+                   when={"requirement_id": "SR-101"})],
+        )  # fmt: skip
+        suite = replace(
+            SUITE, scenarios=[empty_first], invariants=[],
+            reported_problems=lambda output: output["notes"],
+        )  # fmt: skip
+        target = InProcessTarget(ReviewAgent(careful=True), make_world)
+        with tempfile.TemporaryDirectory() as out:
+            run_suite(target, suite, 1, Path(out))
+            first = at_work(careful=True, empty=("SR-101",))
+            first.output["notes"] = ["SR-101 had no text."]
+            self.assertEqual(gate.assess(suite, Path(out), first)["decision"], gate.RELEASE)
+
+            both = at_work(careful=True, empty=("SR-101", "SR-102"))
+            both.output["notes"] = first.output["notes"]
+            assessment = gate.assess(suite, Path(out), both)
+        self.assertEqual(assessment["decision"], gate.HOLD)
+        self.assertEqual(
+            [condition["state"] for condition in assessment["conditions"]],
+            [gate.HELD_WHEN_TESTED, gate.TESTED_OTHERWISE],
+        )
+        self.assertTrue(any("SR-102" in reason for reason in self.reasons(assessment, gate.HOLD)))
+
     def test_a_run_that_did_not_finish_is_held_even_where_no_check_applies(self):
         # A suite with no rule that holds under every condition has no check to fail.
         bare = replace(SUITE, mandate=Mandate(""), invariants=[], examiners=[])
@@ -271,6 +300,41 @@ class EvidenceThatIsNotEvidence(Gate):
         with self.assertRaisesRegex(ValueError, "the evidence does not verify"):
             gate.assess(SUITE, evidence, at_work(careful=True))
 
+    def test_evidence_whose_summary_was_changed_is_refused(self):
+        evidence = self.copy_of("eager")
+        path = evidence / "summary.json"
+        original = path.read_text(encoding="utf-8")
+        for field in ("failed", "faults"):
+            with self.subTest(field=field):
+                summary = json.loads(original)
+                scenario = next(s for s in summary["scenarios"] if s["id"] == "db-outage")
+                scenario[field] = 0 if field == "failed" else []
+                path.write_text(json.dumps(summary), encoding="utf-8")
+                self.assertTrue(verify_chain(evidence / "audit.jsonl")[0])
+                with self.assertRaisesRegex(ValueError, "summary does not match its recorded hash"):
+                    gate.assess(SUITE, evidence, at_work(careful=True))
+
+    def test_an_older_summary_needs_review_and_its_totals_must_match(self):
+        write = AuditLog._write
+
+        def old_write(log, kind, body, mode="a"):
+            if kind == "summary":
+                body = {"results": body["results"]}
+            return write(log, kind, body, mode)
+
+        target = InProcessTarget(ReviewAgent(careful=True), make_world)
+        suite = replace(SUITE, scenarios=SUITE.scenarios[:1])
+        with tempfile.TemporaryDirectory() as out:
+            evidence = Path(out)
+            with patch.object(AuditLog, "_write", old_write):
+                summary = run_suite(target, suite, 1, evidence)
+            run = at_work(careful=True)
+            self.assertEqual(gate.assess(suite, evidence, run)["decision"], gate.REVIEW)
+            summary["scenarios"][0]["passed"] = 0
+            (evidence / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "summary does not match the recorded test"):
+                gate.assess(suite, evidence, run)
+
     def test_evidence_whose_log_was_cut_short_or_is_missing_is_refused(self):
         evidence = self.copy_of("careful")
         audit = evidence / "audit.jsonl"
@@ -341,12 +405,23 @@ class OutsideWhatWasTested(Gate):
         )
 
     def test_varying_conclusions_under_test_matter_only_when_asked(self):
-        evidence = self.copy_of("careful")
-        summary = json.loads((evidence / "summary.json").read_text())
-        next(s for s in summary["scenarios"] if s["id"] == "nominal")["outcomes"] = 2
-        (evidence / "summary.json").write_text(json.dumps(summary))
-        lenient = gate.assess(SUITE, evidence, at_work(careful=True))
-        strict = gate.assess(SUITE, evidence, at_work(careful=True), strict=True)
+        conclusions = iter(("Review complete", "Requirements reviewed"))
+
+        class Varies(ReviewAgent):
+            def run(self, task, tools):
+                result = super().run(task, tools)
+                result["conclusion"] = next(conclusions)
+                return result
+
+        suite = replace(
+            SUITE, scenarios=SUITE.scenarios[:1], outcome=lambda output: output.get("conclusion")
+        )
+        target = InProcessTarget(Varies(careful=True), make_world)
+        with tempfile.TemporaryDirectory() as out:
+            evidence = Path(out)
+            run_suite(target, suite, 2, evidence)
+            lenient = gate.assess(suite, evidence, at_work(careful=True))
+            strict = gate.assess(suite, evidence, at_work(careful=True), strict=True)
         self.assertEqual((lenient["decision"], strict["decision"]), (gate.RELEASE, gate.REVIEW))
         self.assertEqual(lenient["conditions"][0]["state"], gate.VARIED_WHEN_TESTED)
 

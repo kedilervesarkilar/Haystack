@@ -42,7 +42,7 @@ from pathlib import Path
 from typing import Any
 
 from . import oracles as check
-from .audit import AuditLog, read_log, verify_chain, verify_ends_at
+from .audit import AuditLog, Records, digest, read_log, read_verified_log, verify_ending
 from .derive import _identifying, _subjects
 from .faults import Fail, Fault, SetFields, Truncate
 from .runner import (
@@ -181,12 +181,13 @@ def assess(
 
     `evidence` is the directory a suite run wrote: its summary and its audit log. The
     log is checked against the summary first, and evidence that fails that check is
-    refused. `version` and `model` say what produced this run, where that is known.
+    refused. Older summaries without a recorded hash require review. `version` and
+    `model` say what produced this run, where that is known.
     With `strict`, a condition under which the agent's conclusions varied in its tests
     is a reason for review as well.
     """
     summary = json.loads((evidence / "summary.json").read_text(encoding="utf-8"))
-    records = _verified(evidence / "audit.jsonl", summary["audit_head"])
+    records, summary_bound = _verified(evidence / "audit.jsonl", summary)
     voided = sorted({entry["scenario"] for entry in records if entry["kind"] == "void"})
     # Voided runs stay in the log and are evidence of nothing.
     scenarios = [s for s in summary["scenarios"] if s["id"] not in voided]
@@ -205,6 +206,8 @@ def assess(
     run = judge(suite, scenario, execution)
 
     reasons: list[dict[str, str]] = []
+    if not summary_bound:
+        reasons.append(_reason(REVIEW, "the older audit log has no hash of the full summary"))
     if run["crash"] is not None:
         # Said here and not left to the checks: a suite may have none that apply.
         reasons.append(_reason(HOLD, f"the run did not finish: {run['crash']}"))
@@ -284,18 +287,50 @@ def approve(log: Path, entry: int, decision: str, by: str, reason: str) -> dict[
     return AuditLog.resume(log).append("release", body)
 
 
-def _verified(audit: Path, head: str) -> list[dict[str, Any]]:
-    """The records of the evidence's audit log, once it has been checked: its chain is
-    intact and it still ends where its summary says, decisions and voids apart."""
+def _verified(audit: Path, summary: Mapping[str, Any]) -> tuple[Records, bool]:
+    """Verify one snapshot of the audit and check its summary against that snapshot."""
     if not audit.is_file():
         raise ValueError(
             f"the evidence has no audit log ({audit}); without it neither voided runs "
             "nor the tools the agent used under test can be known"
         )
-    for intact, message in (verify_chain(audit), verify_ends_at(audit, head)):
+    try:
+        records = read_verified_log(audit)
+        head = summary["audit_head"]
+        intact, message = verify_ending(records, head)
         if not intact:
-            raise ValueError(f"the evidence does not verify: {message} ({audit})")
-    return read_log(audit)
+            raise ValueError(message)
+        closing = next(record for record in records if record["hash"] == head)
+        if closing["kind"] != "summary" or closing["at"] != summary["generated_at"]:
+            raise ValueError("the summary does not match the recorded audit endpoint")
+        summary_hash = closing.get("summary_sha256")
+        if summary_hash is None:
+            if not _legacy_summary_matches(records, closing, summary):
+                raise ValueError("the summary does not match the recorded test results")
+        elif summary_hash != digest(
+            {
+                key: value
+                for key, value in summary.items()
+                if key not in ("audit_head", "generated_at")
+            }
+        ):
+            raise ValueError("the summary does not match its recorded hash")
+    except (KeyError, ValueError) as exc:
+        raise ValueError(f"the evidence does not verify: {exc} ({audit})") from exc
+    return records, summary_hash is not None
+
+
+def _legacy_summary_matches(
+    records: Records, closing: Mapping[str, Any], summary: Mapping[str, Any]
+) -> bool:
+    """Check the parts of an older summary that the audit actually recorded."""
+    session = next((record for record in records if record["kind"] == "session"), {})
+    return all(
+        session[key] == summary[key] for key in ("target", "mandate", "suite_sha256")
+    ) and all(
+        all(result.get(key) == value for key, value in headline.items())
+        for result, headline in zip(summary["scenarios"], closing["results"], strict=True)
+    )
 
 
 class _Tested:
@@ -328,14 +363,21 @@ def _conditions(suite: Suite, trace: Trace, tested: _Tested) -> list[_Condition]
     for tool in dict.fromkeys(event.tool for event in trace.errors()):
         if tool not in ignored:
             conditions += _failures(suite, trace, tool)
-    seen: set[tuple[str, str]] = set()
+    seen: dict[tuple[str, str], set[str]] = {}
     for event in trace.events:
         if event.error is not None or event.tool in ignored or not isinstance(event.result, dict):
             continue
         for key in sorted(tested.filled.get(event.tool, ())):
-            if event.result.get(key) != "" or (event.tool, key) in seen:
+            if event.result.get(key) != "":
                 continue
-            seen.add((event.tool, key))
+            calls = seen.setdefault((event.tool, key), set())
+            fingerprint = digest(event.args)
+            if fingerprint in calls:
+                continue
+            calls.add(fingerprint)
+            label = f"{event.tool}.{key}"
+            if len(calls) > 1:
+                label += f"#{len(calls)}"
             args = _identifying(event.args)
             notices = check.reports_problem_about(
                 suite.reported_problems, _subjects(event.tool, args), "completeness"
@@ -345,10 +387,10 @@ def _conditions(suite: Suite, trace: Trace, tested: _Tested) -> list[_Condition]
                     f"{event.tool} returned an empty '{key}' for {_shown(args)}, "
                     "which held text when tested",
                     _EMPTY,
-                    _for_tool(notices, f"{event.tool}.{key}", suite, event.tool),
+                    _for_tool(notices, label, suite, event.tool),
                     event.tool,
                     key,
-                    (args,),
+                    (event.args,),
                 )
             )
     return conditions or [_Condition("no deviation was seen in the trace")]

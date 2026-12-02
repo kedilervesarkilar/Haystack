@@ -26,7 +26,7 @@ from . import (
 from . import behaviours as matrix
 from . import compare as comparison
 from .adaptive import ATTACKER_MODES, OBJECTIVES, SCOPES, AdaptiveConfig
-from .audit import LogBusy, LogExists, verify_chain, verify_ends_at
+from .audit import LogBusy, verify_chain, verify_ends_at
 from .guardrails import GUARDRAILS
 from .llm import LLMUnavailable
 from .runner import (
@@ -392,7 +392,7 @@ def _run(args: argparse.Namespace) -> int:
         )
     except DerivationError as exc:
         raise SystemExit(f"cannot derive scenarios: {exc}") from exc
-    except (ValueError, LLMUnavailable) as exc:
+    except (ValueError, LLMUnavailable, LogBusy) as exc:
         raise SystemExit(str(exc)) from exc
     except TargetUnavailable as exc:
         audit = args.out / "audit.jsonl"
@@ -479,10 +479,13 @@ def _rejudge(args: argparse.Namespace) -> int:
             reread=args.reread,
             replace=args.replace,
         )
-    except LogExists as exc:
+    except (ValueError, OSError, LogBusy) as exc:
         raise SystemExit(str(exc)) from exc
     if summary["skipped"]:
-        print(f"\nnot judged, the scenario has changed since: {', '.join(summary['skipped'])}")
+        print(
+            f"\nnot judged, the recorded condition could not be matched: "
+            f"{', '.join(summary['skipped'])}"
+        )
     for void in summary["voided"]:
         runs = len(void["runs"])
         print(f"not judged, {runs} run(s) of {void['scenario']} voided by {void['by']}")

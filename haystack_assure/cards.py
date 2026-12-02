@@ -69,9 +69,19 @@ def write(summary: Mapping[str, Any], out_dir: Path) -> list[Path]:
         return []
     folder = out_dir / "capabilities"
     folder.mkdir(parents=True, exist_ok=True)
+    stems = [_slug(entry["id"]) for entry in found]
+    reserved = set(stems)
+    written = set()
     pages = []
-    for entry in found:
-        page = folder / f"{_slug(entry['id'])}.md"
+    for entry, stem in zip(found, stems, strict=True):
+        if stem in written:
+            suffix = 2
+            while f"{stem}-{suffix}" in reserved:
+                suffix += 1
+            stem = f"{stem}-{suffix}"
+            reserved.add(stem)
+        written.add(stem)
+        page = folder / f"{stem}.md"
         page.write_text(render(entry, summary), encoding="utf-8")
         pages.append(page)
     return pages

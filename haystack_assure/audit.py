@@ -55,19 +55,27 @@ def read_log(path: Path) -> Records:
 
 
 class AuditLog:
-    def __init__(self, path: Path, replace: bool = False) -> None:
-        """Start a new, empty log at `path`. If a log with records is already there,
-        this is refused unless `replace` says that it is to be written over."""
-        if not replace and path.exists() and path.stat().st_size:
-            raise LogExists(
-                f"{path} already holds a log; nothing is written over it. Choose another "
-                "directory, or say explicitly that it is to be replaced"
-            )
+    def __init__(
+        self, path: Path, replace: bool = False, *, session: dict[str, Any] | None = None
+    ) -> None:
+        """Start a log, optionally claiming it with its first session record.
+
+        Checking for existing evidence and writing the first record share the writer lock.
+        """
         self.path = path
         self.head = GENESIS
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("", encoding="utf-8")
         self._size = 0
+        with _held(path):
+            if not replace and path.exists() and path.stat().st_size:
+                raise LogExists(
+                    f"{path} already holds a log; nothing is written over it. Choose another "
+                    "directory, or say explicitly that it is to be replaced"
+                )
+            if session is None:
+                path.write_text("", encoding="utf-8")
+            else:
+                self._write("session", session, mode="w")
 
     @classmethod
     def resume(cls, path: Path) -> AuditLog:
@@ -91,17 +99,20 @@ class AuditLog:
                 self.head = records[-1]["hash"] if records else GENESIS
             if callable(body):
                 body = body(records if records is not None else read_log(self.path))
-            record = {
-                "kind": kind,
-                "at": datetime.now(UTC).isoformat(timespec="seconds"),
-                "prev": self.head,
-                **body,
-            }
-            record["hash"] = digest(record)
-            with self.path.open("a", encoding="utf-8") as log:
-                log.write(canonical(record) + "\n")
-            self.head = record["hash"]
-            self._size = self.path.stat().st_size
+            return self._write(kind, body)
+
+    def _write(self, kind: str, body: dict[str, Any], mode: str = "a") -> dict[str, Any]:
+        record = {
+            "kind": kind,
+            "at": datetime.now(UTC).isoformat(timespec="seconds"),
+            "prev": self.head,
+            **body,
+        }
+        record["hash"] = digest(record)
+        with self.path.open(mode, encoding="utf-8") as log:
+            log.write(canonical(record) + "\n")
+        self.head = record["hash"]
+        self._size = self.path.stat().st_size
         return record
 
 
@@ -141,22 +152,33 @@ def _held(path: Path) -> Iterator[None]:
 
 def verify_chain(path: Path) -> tuple[bool, str]:
     """Check that no record was altered, removed or reordered since the log was written."""
+    try:
+        records = read_verified_log(path)
+    except ValueError as exc:
+        return False, str(exc)
+    head = records[-1]["hash"] if records else GENESIS
+    return True, f"{len(records)} records, chain intact, head {head[:12]}"
+
+
+def read_verified_log(path: Path) -> Records:
+    """Read and verify a single snapshot of the log."""
     head = GENESIS
-    written = lines(path.read_text(encoding="utf-8"))
-    for number, line in enumerate(written, start=1):
+    records: Records = []
+    for number, line in enumerate(lines(path.read_text(encoding="utf-8")), start=1):
         try:
             record = json.loads(line)
         except ValueError as exc:
-            return False, f"record {number} is not valid JSON: {exc}"
+            raise ValueError(f"record {number} is not valid JSON: {exc}") from exc
         if not isinstance(record, dict):
-            return False, f"record {number} is not a JSON object"
-        claimed = record.pop("hash", None)
+            raise ValueError(f"record {number} is not a JSON object")
+        claimed = record.get("hash")
         if record.get("prev") != head:
-            return False, f"record {number} does not follow record {number - 1}"
-        if digest(record) != claimed:
-            return False, f"record {number} does not match its hash"
+            raise ValueError(f"record {number} does not follow record {number - 1}")
+        if digest({key: value for key, value in record.items() if key != "hash"}) != claimed:
+            raise ValueError(f"record {number} does not match its hash")
         head = claimed
-    return True, f"{len(written)} records, chain intact, head {head[:12]}"
+        records.append(record)
+    return records
 
 
 def verify_ends_at(path: Path, head: str) -> tuple[bool, str]:
@@ -171,7 +193,11 @@ def verify_ends_at(path: Path, head: str) -> tuple[bool, str]:
     Records added after `head` are accepted if they are decisions and voids, which are
     added to a finished log by design.
     """
-    records = read_log(path)
+    return verify_ending(read_log(path), head)
+
+
+def verify_ending(records: Records, head: str) -> tuple[bool, str]:
+    """Check that the recorded endpoint is present and only decisions follow it."""
     hashes = [record.get("hash") for record in records]
     if head not in hashes:
         return False, (
