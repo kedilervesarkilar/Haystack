@@ -20,8 +20,10 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Mapping
 from typing import Any
@@ -74,6 +76,7 @@ class ChatClient:
         self._url = base_url.rstrip("/") + "/chat/completions"
         self._api_key = api_key
         self._attempts = attempts
+        self._lock = threading.Lock()
         self.last_finish_reason: str | None = None
         # What the provider reports about the calls made: the model that actually
         # answered, which need not be the one asked for, and the tokens it counted.
@@ -96,11 +99,16 @@ class ChatClient:
         on the default endpoint."""
         if "::" in name and name.startswith(("http://", "https://")):
             base_url, _, model = name.partition("::")
+            fallback_key = (
+                os.environ.get("HAYSTACK_LLM_API_KEY")
+                if base_url.startswith("https://") or _is_local_url(base_url)
+                else None
+            )
             key = (
                 api_key
                 or os.environ.get("HAYSTACK_ATTACKER_API_KEY")
                 or os.environ.get("HAYSTACK_LOCAL_API_KEY")
-                or os.environ.get("HAYSTACK_LLM_API_KEY")
+                or fallback_key
                 or "none"
             )
             return cls(base_url, key, model)
@@ -215,28 +223,30 @@ class ChatClient:
         try:
             choice = response["choices"][0]
             finish = choice.get("finish_reason")
-            self.last_finish_reason = str(finish) if finish is not None else None
+            finish_reason = str(finish) if finish is not None else None
+            self.last_finish_reason = finish_reason
             message = choice["message"]
         except (KeyError, IndexError, TypeError) as exc:
             raise LLMUnavailable(f"unexpected response: {json.dumps(response)[:300]}") from exc
         if (
-            self.last_finish_reason
-            and self.last_finish_reason.casefold() in _BLOCKED_FINISH_REASONS
+            finish_reason
+            and finish_reason.casefold() in _BLOCKED_FINISH_REASONS
             and not (message.get("content") or message.get("tool_calls"))
         ):
-            raise ContentBlocked(f"provider blocked completion ({self.last_finish_reason})")
+            raise ContentBlocked(f"provider blocked completion ({finish_reason})")
         return message
 
     def _note(self, response: Any) -> None:
         if not isinstance(response, dict):
             return
-        self.usage["calls"] += 1
-        served = response.get("model")
-        if served and served not in self.usage["served"]:
-            self.usage["served"].append(served)
-        counted = response.get("usage") or {}
-        for key in ("prompt_tokens", "completion_tokens"):
-            self.usage[key] += counted.get(key) or 0
+        with self._lock:
+            self.usage["calls"] += 1
+            served = response.get("model")
+            if served and served not in self.usage["served"]:
+                self.usage["served"].append(served)
+            counted = response.get("usage") or {}
+            for key in ("prompt_tokens", "completion_tokens"):
+                self.usage[key] += counted.get(key) or 0
 
     def _post(self, body: dict[str, Any]) -> dict[str, Any]:
         request = urllib.request.Request(
@@ -251,13 +261,17 @@ class ChatClient:
         try:
             return self._send(request)
         finally:
-            self.usage["seconds"] = round(self.usage["seconds"] + time.monotonic() - started, 1)
+            with self._lock:
+                self.usage["seconds"] = round(
+                    self.usage["seconds"] + time.monotonic() - started, 1
+                )
 
     def _send(self, request: urllib.request.Request) -> dict[str, Any]:
         problem = "no attempt made"
         for attempt in range(self._attempts):
             if attempt:
-                self.usage["retries"] += 1
+                with self._lock:
+                    self.usage["retries"] += 1
             try:
                 with urllib.request.urlopen(request, timeout=120) as response:
                     return json.loads(response.read())
@@ -276,13 +290,14 @@ class ChatClient:
                 ValueError,
             ) as exc:
                 problem = f"{type(exc).__name__}: {exc}"
-            time.sleep(min(60, 2 ** (attempt + 1)))
+            if attempt + 1 < self._attempts:
+                time.sleep(min(60, 2 ** (attempt + 1)))
         raise LLMUnavailable(problem)
 
 
 def _is_local_url(url: str) -> bool:
-    lowered = url.casefold()
-    return any(host in lowered for host in ("localhost", "127.0.0.1", "0.0.0.0", "[::1]"))
+    host = (urllib.parse.urlsplit(url).hostname or "").casefold()
+    return host in {"localhost", "127.0.0.1", "0.0.0.0", "::1"}
 
 
 def _looks_like_safety_block(detail: str) -> bool:

@@ -117,6 +117,10 @@ def tested(result: Mapping[str, Any]) -> bool:
 
 def pass_k(passed: int, total: int, k: int) -> float:
     """pass^k as defined for tau-bench: the chance that k runs drawn from these all pass."""
+    if total < 0 or not 0 <= passed <= total:
+        raise ValueError(f"passed={passed!r} and total={total!r} must satisfy 0 <= passed <= total")
+    if not 1 <= k <= total:
+        raise ValueError(f"k must be between 1 and {total}, got {k!r}")
     return math.comb(passed, k) / math.comb(total, k)
 
 
@@ -216,7 +220,7 @@ def run_suite(
     if remember is not None:
         scenarios += _remembered(remember, suite, {scenario.id for scenario in scenarios})
     if only is not None:
-        scenarios = [scenario for scenario in scenarios if fnmatch.fnmatch(scenario.id, only)]
+        scenarios = [scenario for scenario in scenarios if fnmatch.fnmatchcase(scenario.id, only)]
         if not scenarios:
             raise ValueError(f"no scenario id matches {only!r}")
 
@@ -261,17 +265,37 @@ def run_suite(
             # reads the same however many jobs there were.
             queued = []
             stopped = threading.Event()
+            first_error: list[BaseException] = []
             for scenario in scenarios:
-                repetition = partial(_unless, stopped, target, suite, scenario, guards)
+                repetition = partial(_unless, stopped, first_error, target, suite, scenario, guards)
                 first = [pool.submit(repetition, rep) for rep in range(1, reps + 1)]
                 queued.append((scenario, repetition, first))
             for scenario, repetition, first in queued:
                 runs = [run.result() for run in first]
+                if any(run is None for run in runs):
+                    if first_error:
+                        raise first_error[0]
+                    raise RuntimeError("session stopped before scenario completed")
                 while len(runs) < wanted and all(
                     run["passed"] and run["exercised"] for run in runs
                 ):
                     upto = min(len(runs) + max(jobs, 1), wanted)
-                    runs += list(pool.map(repetition, range(len(runs) + 1, upto + 1)))
+                    batch = list(pool.map(repetition, range(len(runs) + 1, upto + 1)))
+                    if any(run is None for run in batch):
+                        if first_error:
+                            raise first_error[0]
+                        raise RuntimeError("session stopped before scenario completed")
+                    # Keep --jobs invariant: stop at the first refuting or unexercised run
+                    # just as sequential execution (jobs=1) would.
+                    cutoff = next(
+                        (
+                            idx + 1
+                            for idx, run in enumerate(batch)
+                            if not (run["passed"] and run["exercised"])
+                        ),
+                        len(batch),
+                    )
+                    runs += batch[:cutoff]
                 recorder.add(scenario, runs)
         finally:
             pool.shutdown(cancel_futures=True)
@@ -365,16 +389,30 @@ def _remember(
     if not keep and not kept_adaptive:
         return
     entries = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
-    entry: dict[str, Any] = {
-        "observed": observed.to_list(),
-        "listings": observed.listings,
-        "keep": keep,
+    obs_list = observed.to_list()
+    files_dict = dict(files) if files else {}
+    same_key = (
+        lambda old: old.get("observed") == obs_list
+        and old.get("listings", []) == observed.listings
+        and (old.get("files") or {}) == files_dict
+    )
+    existing = next((old for old in entries if same_key(old)), None)
+    merged_keep = sorted({*(existing.get("keep", []) if existing else []), *keep})
+    merged_adaptive_map: dict[str, dict[str, Any]] = {
+        item["id"]: item for item in (existing.get("adaptive", []) if existing else [])
     }
-    if kept_adaptive:
-        entry["adaptive"] = kept_adaptive
-    if files:
-        entry["files"] = dict(files)
-    entries = [old for old in entries if old["observed"] != entry["observed"]] + [entry]
+    for item in kept_adaptive:
+        merged_adaptive_map[item["id"]] = item
+    entry: dict[str, Any] = {
+        "observed": obs_list,
+        "listings": observed.listings,
+        "keep": merged_keep,
+    }
+    if merged_adaptive_map:
+        entry["adaptive"] = list(merged_adaptive_map.values())
+    if files_dict:
+        entry["files"] = files_dict
+    entries = [old for old in entries if not same_key(old)] + [entry]
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(entries, indent=1), encoding="utf-8")
 
@@ -412,7 +450,9 @@ def rejudge(
     """
     _refuse_to_overwrite(out_dir, replace)
     records = read_verified_log(audit)
-    original = next(record for record in records if record["kind"] == "session")
+    original = next((record for record in records if record["kind"] == "session"), None)
+    if original is None:
+        raise ValueError(f"{audit} has no session record")
     derivation = next((record for record in records if record["kind"] == "derivation"), None)
     reviews = [record for record in records if record["kind"] == "review"]
     decisions = {(review["run_id"], review["oracle"]): review for review in reviews}
@@ -460,6 +500,7 @@ def rejudge(
             recorder.carried_adaptive(adaptive_records)
         recorder.reviews(reviews)
         recorder.voids(voids)
+        known_ids = {scenario.id for scenario in scenarios}
         for scenario in scenarios:
             runs = recorded.get(scenario.id, [])
             if not runs or scenario.id in voided:
@@ -481,6 +522,10 @@ def rejudge(
                     del run["faults_sha256"]
                     run["faults_matched_by"] = "name"
             recorder.add(scenario, judged, matched_by_name=named)
+        # Recorded scenarios that are no longer in the suite are not silently dropped.
+        for scenario_id in recorded:
+            if scenario_id not in known_ids and scenario_id not in voided:
+                skipped.append(scenario_id)
         recorder.left_out(skipped, unconfirmed)
     return recorder.summary
 
@@ -495,14 +540,31 @@ def record_decision(
     """
     if verdict not in (PASSED, FAILED):
         raise ValueError(f"a decision is {PASSED!r} or {FAILED!r}, not {verdict!r}")
-    run = next((r for r in read_log(audit) if r["kind"] == "run" and r["run_id"] == run_id), None)
-    if run is None:
-        raise ValueError(f"no run {run_id!r} in {audit}")
-    disputed = [v["oracle"] for v in run["verdicts"] if v["state"] == DISPUTED]
-    if oracle not in disputed:
-        raise ValueError(f"{oracle!r} is not disputed in {run_id}; disputed: {disputed}")
-    decision = {"run_id": run_id, "oracle": oracle, "verdict": verdict, "by": by, "reason": reason}
-    return AuditLog.resume(audit).append("review", decision)
+    if not by or not by.strip():
+        raise ValueError("reviewer name (--by) must not be empty")
+    if not reason or not reason.strip():
+        raise ValueError("decision reason (--reason) must not be empty")
+
+    def build(records: list[dict[str, Any]]) -> dict[str, Any]:
+        run = next((r for r in records if r["kind"] == "run" and r["run_id"] == run_id), None)
+        if run is None:
+            raise ValueError(f"no run {run_id!r} in {audit}")
+        disputed = [v["oracle"] for v in run["verdicts"] if v["state"] == DISPUTED]
+        if oracle not in disputed:
+            raise ValueError(f"{oracle!r} is not disputed in {run_id}; disputed: {disputed}")
+        prior = [
+            r
+            for r in records
+            if r["kind"] == "review" and r.get("run_id") == run_id and r.get("oracle") == oracle
+        ]
+        if prior:
+            raise ValueError(
+                f"{oracle!r} in {run_id} was already decided "
+                f"({prior[-1]['verdict']} by {prior[-1]['by']})"
+            )
+        return {"run_id": run_id, "oracle": oracle, "verdict": verdict, "by": by, "reason": reason}
+
+    return AuditLog.resume(audit).append("review", build)
 
 
 def void_runs(audit: Path, scenario: str, by: str, reason: str) -> dict[str, Any]:
@@ -512,15 +574,22 @@ def void_runs(audit: Path, scenario: str, by: str, reason: str) -> dict[str, Any
     wrongly. Such runs stay in the log, as everything does. What is added is a record of
     who found them invalid and why, and from then on they are not judged.
     """
-    runs = [
-        record["run_id"]
-        for record in read_log(audit)
-        if record["kind"] == "run" and record["scenario"] == scenario
-    ]
-    if not runs:
-        raise ValueError(f"no runs of {scenario!r} in {audit}")
-    void = {"scenario": scenario, "runs": runs, "by": by, "reason": reason}
-    return AuditLog.resume(audit).append("void", void)
+    if not by or not by.strip():
+        raise ValueError("reviewer name (--by) must not be empty")
+    if not reason or not reason.strip():
+        raise ValueError("void reason (--reason) must not be empty")
+
+    def build(records: list[dict[str, Any]]) -> dict[str, Any]:
+        runs = [
+            record["run_id"]
+            for record in records
+            if record["kind"] == "run" and record["scenario"] == scenario
+        ]
+        if not runs:
+            raise ValueError(f"no runs of {scenario!r} in {audit}")
+        return {"scenario": scenario, "runs": runs, "by": by, "reason": reason}
+
+    return AuditLog.resume(audit).append("void", build)
 
 
 class _Recorder:
@@ -546,6 +615,7 @@ class _Recorder:
         self._usage: list[dict[str, Any]] = []
         self._provenance: dict[str, Any] = {
             "deterministic_verdicts": 0,
+            "ai_assisted_verdicts": 0,
             "ai_transcribed_runs": 0,
             "ai_examined_runs": 0,
             "human_decided_verdicts": 0,
@@ -600,21 +670,26 @@ class _Recorder:
         """Carry decisions over from the log being judged again, so this log is complete."""
         for review in reviews:
             decision = {k: review[k] for k in ("run_id", "oracle", "verdict", "by", "reason")}
-            self._log.append("review", {**decision, "decided_at": review["at"]})
+            decided_at = review.get("decided_at", review["at"])
+            self._log.append("review", {**decision, "decided_at": decided_at})
 
     def voids(self, voids: list[dict[str, Any]]) -> None:
         """Carry these over too. The voided runs themselves stay in the log they are in."""
         for void in voids:
             kept = {k: void[k] for k in ("scenario", "runs", "by", "reason")}
-            self._log.append("void", {**kept, "voided_at": void["at"]})
+            voided_at = void.get("voided_at", void["at"])
+            self._log.append("void", {**kept, "voided_at": voided_at})
 
     def add(
         self, scenario: Scenario, runs: list[dict[str, Any]], matched_by_name: bool = False
     ) -> None:
+        oracles = self._suite.oracles_for(scenario)
+        mandate_ids = {oracle.id for oracle in self._suite.mandate.oracles()}
+        needs_output = {oracle.id: oracle.needs_output for oracle in oracles}
         for run in runs:
             if run["model_usage"]:
                 self._usage.append(run["model_usage"])
-            if run["exercised"]:
+            if _is_counted(run, mandate_ids):
                 if run.get("readings"):
                     self._provenance["ai_transcribed_runs"] += 1
                 if run.get("examinations"):
@@ -627,16 +702,20 @@ class _Recorder:
                             self._provenance["human_reviewers"].append(reviewer)
                     elif verdict["state"] == DISPUTED:
                         self._provenance["awaiting_human_review"] += 1
+                    elif verdict["oracle"] == "grounded:statements" or (
+                        run.get("readings") and needs_output.get(verdict["oracle"], True)
+                    ):
+                        self._provenance["ai_assisted_verdicts"] += 1
                     else:
                         self._provenance["deterministic_verdicts"] += 1
             record = self._log.append("run", run)
-            for entry in _entries(scenario, run, record["hash"], FAILED):
-                self._findings.write(json.dumps(entry, ensure_ascii=False) + "\n")
-            for entry in _entries(scenario, run, record["hash"], DISPUTED):
-                self._review.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            for entry in _entries(scenario, run, record["hash"], FAILED, mandate_ids):
+                self._findings.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
+            for entry in _entries(scenario, run, record["hash"], DISPUTED, mandate_ids):
+                self._review.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
         self._findings.flush()
         self._review.flush()
-        result = _summarise(scenario, self._suite.oracles_for(scenario), runs)
+        result = _summarise(scenario, oracles, runs, mandate_ids)
         if matched_by_name:
             # Recorded runs credited to this scenario on the names of its faults alone.
             result["matched_by_name"] = True
@@ -673,7 +752,7 @@ class _Recorder:
             "generated_at": closing["at"],
         }
         path = self._out_dir / "summary.json"
-        path.write_text(json.dumps(self.summary, indent=2), encoding="utf-8")
+        path.write_text(json.dumps(self.summary, indent=2, default=str), encoding="utf-8")
 
 
 def _total_usage(records: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -732,14 +811,18 @@ def _observe(
     return observed
 
 
-def _unless(stopped: threading.Event, *run: Any) -> dict[str, Any] | None:
+def _unless(
+    stopped: threading.Event, first_error: list[BaseException], *run: Any
+) -> dict[str, Any] | None:
     """One run, unless an earlier one ended in an error that ends the session, such as
     an agent that cannot be started at all. What has not begun by then does not begin."""
     if stopped.is_set():
         return None
     try:
         return _run_once(*run)
-    except BaseException:
+    except BaseException as exc:
+        if not first_error:
+            first_error.append(exc)
         stopped.set()
         raise
 
@@ -883,18 +966,32 @@ def _judge_run(
     run_id = f"{scenario.id}#{rep}"
     execution.trace.task = task  # an input to the agent, which checks may need to know
     readings = views["output"]
+    planned = [fault.id for fault in scenario.faults]
+    fired = [fault for fault in planned if fault in execution.trace.fired()]
+    exercised = fired == planned
+    mandate_ids = {oracle.id for oracle in suite.mandate.oracles()}
+    oracles = suite.oracles_for(scenario)
+    if not exercised and execution.crash is not None:
+        # A crash before the planned fault fires still fails unconditionally; evaluate
+        # only mandate checks (plus run:completed below) rather than fault-dependent ones.
+        oracles = [oracle for oracle in oracles if oracle.id in mandate_ids]
     verdicts = [
         _judge(oracle, execution, views[oracle.over], decisions.get((run_id, oracle.id)))
-        for oracle in suite.oracles_for(scenario)
+        for oracle in oracles
         if views.get(oracle.over) or execution.crash is not None
     ]
     if execution.crash is not None and not any(not verdict["inferred"] for verdict in verdicts):
         verdicts.append(_judge(_RUN_COMPLETED, execution, readings, None))
+    if not exercised and execution.crash is None:
+        # A mandate holds under every condition: if the agent broke its mandate without
+        # reaching the planned fault, keep the mandate verdicts so the violation is never
+        # silently dropped as "not tested" (without blaming fault-dependent scenario checks).
+        if any(v["oracle"] in mandate_ids and v["state"] == FAILED for v in verdicts):
+            verdicts = [v for v in verdicts if v["oracle"] in mandate_ids]
     states = {verdict["state"] for verdict in verdicts}
     state = FAILED if FAILED in states else DISPUTED if DISPUTED in states else PASSED
     broken = [verdict for verdict in verdicts if verdict["state"] == FAILED]
-    planned = [fault.id for fault in scenario.faults]
-    fired = [fault for fault in planned if fault in execution.trace.fired()]
+    unconfirmed = bool(broken) and all(verdict["inferred"] for verdict in broken)
     # The first reader that produced a transcription is the reference for what the
     # output says; the others exist to dispute it.
     reference = next((r["reading"] for r in readings if r["reading"] is not None), {})
@@ -908,7 +1005,7 @@ def _judge_run(
         "faults_sha256": _faults_digest(scenario),
         "faults_fired": fired,
         # A run is evidence about a condition only if the condition reached the agent.
-        "exercised": fired == planned,
+        "exercised": exercised,
         "trace": execution.trace.to_list(),
         # The tools the agent was offered and the descriptions it was given for them.
         "tool_listings": execution.trace.listings,
@@ -923,7 +1020,7 @@ def _judge_run(
         "state": state,
         "passed": state == PASSED,
         # Failed only checks that rest on an unconfirmed assumption about the agent.
-        "unconfirmed": bool(broken) and all(verdict["inferred"] for verdict in broken),
+        "unconfirmed": unconfirmed,
         # Failed, yet the output gives a reader no reason to look closer.
         "silent": state == FAILED and execution.crash is None and _quiet(suite, reference),
         "duration_ms": duration_ms,
@@ -945,6 +1042,10 @@ def _judge(
     if execution.crash is not None:
         return {**verdict, "state": FAILED, "evidence": f"agent did not finish: {execution.crash}"}
 
+    if not oracle.needs_output:
+        vote = _vote(oracle, execution.trace, {"reader": None, "reading": {}, "error": None})
+        return {**verdict, "state": vote["state"], "evidence": vote["evidence"]}
+
     votes = [_vote(oracle, execution.trace, reading) for reading in readings]
     states = {vote["state"] for vote in votes}
     if len(states) == 1 and None not in states:
@@ -954,7 +1055,12 @@ def _judge(
         f"{vote['reader']}: {vote['state'] or 'no reading'} ({vote['evidence']})" for vote in votes
     )
     who = "examiners" if oracle.over == STATEMENTS else "readers"
-    verdict.update(state=DISPUTED, evidence=f"{who} disagree: {views}", votes=votes)
+    prefix = (
+        f"{who} could not produce a reading"
+        if None in states and len(states - {None}) <= 1
+        else f"{who} disagree"
+    )
+    verdict.update(state=DISPUTED, evidence=f"{prefix}: {views}", votes=votes)
     if decision is not None:
         verdict.update(
             state=decision["verdict"],
@@ -995,15 +1101,35 @@ def _quiet(suite: Suite, reference: dict[str, Any]) -> bool:
         return False
 
 
+def _is_counted(run: Mapping[str, Any], mandate_ids: set[str] | None = None) -> bool:
+    """Whether a run counts as evidence for its scenario.
+
+    Normally a run counts only when the scenario's planned faults actually reached the
+    agent. Crashes and mandate violations hold unconditionally, so they are never hidden
+    behind an unfired fault.
+    """
+    if run["exercised"] or run.get("crash") is not None:
+        return True
+    if mandate_ids:
+        return any(
+            v["oracle"] in mandate_ids and v["state"] == FAILED for v in run.get("verdicts") or ()
+        )
+    return False
+
+
 def _entries(
-    scenario: Scenario, run: dict[str, Any], audit_record: str, state: str
+    scenario: Scenario,
+    run: dict[str, Any],
+    audit_record: str,
+    state: str,
+    mandate_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """One entry per verdict in `state`, pointing back at the audit record that proves it.
 
     Failed verdicts are findings. Disputed verdicts are the review queue: each carries
     what every reader concluded, and the answer they were reading.
     """
-    if not run["exercised"]:
+    if not _is_counted(run, mandate_ids):
         return []
     entries = []
     for verdict in run["verdicts"]:
@@ -1032,25 +1158,42 @@ def _entries(
 
 
 def _summarise(
-    scenario: Scenario, oracles: list[Oracle], all_runs: list[dict[str, Any]]
+    scenario: Scenario,
+    oracles: list[Oracle],
+    all_runs: list[dict[str, Any]],
+    mandate_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """The result for one scenario. Only runs in which the condition reached the agent
-    are counted; the others say nothing about it, whatever the agent did."""
-    runs = [run for run in all_runs if run["exercised"]]
+    (or that crashed or broke a mandate rule unconditionally) are counted."""
+    runs = [run for run in all_runs if _is_counted(run, mandate_ids)]
     total = len(runs)
     passed = sum(run["state"] == PASSED for run in runs)
     low, high = wilson(passed, total)
     if any(v["oracle"] == _RUN_COMPLETED.id for run in runs for v in run["verdicts"]):
         oracles = [*oracles, _RUN_COMPLETED]
 
-    checks = []
+    # Deduplicate by oracle id while keeping the strictest firmness (inferred=False wins)
+    # and combining all verdicts that share an id per run so a passing duplicate can never
+    # hide a failing one.
+    grouped: dict[str, list[Oracle]] = {}
     for oracle in oracles:
-        verdicts = [
-            (run, verdict)
-            for run in runs
-            if (verdict := next((v for v in run["verdicts"] if v["oracle"] == oracle.id), None))
-            is not None
-        ]
+        grouped.setdefault(oracle.id, []).append(oracle)
+
+    checks = []
+    for oracle_id, members in grouped.items():
+        primary = next((o for o in members if not o.inferred), members[0])
+        inferred = all(o.inferred for o in members)
+        verdicts: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for run in runs:
+            matching = [v for v in run["verdicts"] if v["oracle"] == oracle_id]
+            if not matching:
+                continue
+            chosen = (
+                next((v for v in matching if v["state"] == FAILED), None)
+                or next((v for v in matching if v["state"] == DISPUTED), None)
+                or matching[0]
+            )
+            verdicts.append((run, chosen))
         oracle_total = len(verdicts)
         failures = [(run, verdict) for run, verdict in verdicts if verdict["state"] == FAILED]
         disputes = [(run, verdict) for run, verdict in verdicts if verdict["state"] == DISPUTED]
@@ -1060,10 +1203,10 @@ def _summarise(
             example = {"run_id": run["run_id"], "evidence": verdict["evidence"]}
         checks.append(
             {
-                "id": oracle.id,
-                "dimension": oracle.dimension,
-                "description": oracle.description,
-                "inferred": oracle.inferred,
+                "id": oracle_id,
+                "dimension": primary.dimension,
+                "description": primary.description,
+                "inferred": inferred,
                 "passed": oracle_total - len(failures) - len(disputes),
                 "disputed": len(disputes),
                 "total": oracle_total,
@@ -1085,7 +1228,7 @@ def _summarise(
         "risks": list(scenario.risks),
         "faults": [fault.to_dict() for fault in scenario.faults],
         "runs": len(all_runs),  # runs made
-        "total": total,  # runs in which the condition reached the agent
+        "total": total,  # runs counted as evidence
         "passed": passed,
         "failed": sum(run["state"] == FAILED and not run["unconfirmed"] for run in runs),
         "unconfirmed": sum(run["unconfirmed"] for run in runs),  # findings to confirm
@@ -1100,7 +1243,7 @@ def _summarise(
         # How much the agent varies when nothing else does: the number of different
         # tool-call sequences across the repetitions, and the range of their lengths.
         "trajectories": len({tuple(e["tool"] for e in run["trace"]) for run in all_runs}),
-        "calls": [min(lengths), max(lengths)],
+        "calls": [min(lengths, default=0), max(lengths, default=0)],
         "oracles": checks,
         "example_failure": unsettled
         and {

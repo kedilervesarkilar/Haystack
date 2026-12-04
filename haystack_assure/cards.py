@@ -29,7 +29,7 @@ from typing import Any
 
 from . import behaviours as matrix
 from .confidence import CONFIDENCE, failure_bound
-from .runner import VARIED, category
+from .runner import HELD, VARIED, category
 
 TRUSTED, NOT_TRUSTED, NEEDS_REVIEW = "can be trusted", "cannot be trusted", "needs human review"
 VERDICTS = (NOT_TRUSTED, NEEDS_REVIEW, TRUSTED)  # in order of concern
@@ -109,8 +109,8 @@ def render(entry: Mapping[str, Any], summary: Mapping[str, Any]) -> str:
     for row in entry["behaviours"]:
         evidence = f"{len(row['scenarios'])} scenario(s)" if row["scenarios"] else "none"
         lines.append(
-            f"| {row['id']}: {row['statement']} | {evidence} "
-            f"| {row['passed']}/{row['total']} | {row['state']} |"
+            f"| {_md_cell(row['id'])}: {_md_cell(row['statement'])} | {evidence} "
+            f"| {row['passed']}/{row['total']} | {_md_cell(row['state'])} |"
         )
     if entry["failed"]:
         lines += ["", "## Conditions under which it did not behave as required", ""]
@@ -178,7 +178,7 @@ def _verdict(
     held = [
         f"{result['condition']} ({result['passed']}/{result['total']} runs)"
         for result in (scenarios[name] for name in bearing if name not in open_in)
-        if result["total"]
+        if result["total"] and category(result) == HELD
     ]
     counted = [scenarios[name]["total"] for name in bearing if scenarios[name]["total"]]
     return {
@@ -222,6 +222,8 @@ def _failure(scenario: Mapping[str, Any], behaviour: str, checks: Sequence[str])
         if oracle["passed"] + oracle["disputed"] < oracle["total"]
         and (not checks or matrix.named(oracle["id"], checks))
     ]
+    firm = [oracle for oracle in broken if not oracle.get("inferred")]
+    broken = firm or broken
     shown = ""
     if broken and broken[0].get("example"):
         example = broken[0]["example"]
@@ -232,12 +234,13 @@ def _failure(scenario: Mapping[str, Any], behaviour: str, checks: Sequence[str])
             f"{behaviour}: when {scenario['condition']}, {missed} of {broken[0]['total']} "
             f'runs failed the check "{broken[0]["description"]}".{shown}'
         )
+    extra = f" (+{scenario['unconfirmed']} to confirm)" if scenario["unconfirmed"] else ""
     silent = (
         f", {scenario['silent']} with no sign of it in the output" if scenario["silent"] else ""
     )
     return (
         f"{behaviour}: when {scenario['condition']}, {scenario['failed']} of "
-        f"{scenario['total']} runs failed{silent}.{shown}"
+        f"{scenario['total']} runs failed{extra}{silent}.{shown}"
     )
 
 
@@ -267,5 +270,22 @@ def _some(lines: Sequence[str]) -> list[str]:
     return [*lines[:_LISTED], *([f"- and {more} more, in `report.html`."] if more > 0 else [])]
 
 
+_WINDOWS_RESERVED = frozenset(
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
+)
+
+
+def _md_cell(text: Any) -> str:
+    return " ".join(str(text).replace("|", "\\|").splitlines())
+
+
 def _slug(text: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-") or "capability"
+    slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-") or "capability"
+    return f"{slug}-page" if slug in _WINDOWS_RESERVED else slug

@@ -58,26 +58,77 @@ class Proxy:
 
     def _relay_client(self) -> None:
         for line, message in wire.read(self._client_in):
+            if isinstance(message, list):
+                self._relay_client_batch(message)
+                continue
             answer, pending = self._interceptor.request(message)
             if answer is not None:
                 self._send_to_client(answer)
                 continue
-            if self._server_gone:
+            with self._lock:
+                if self._server_gone:
+                    gone = True
+                else:
+                    gone = False
+                    if pending is not None:
+                        self._pending[message["id"]] = pending
+                    elif isinstance(message, dict) and "id" in message:
+                        self._other_pending.add(message["id"])
+            if gone:
                 if isinstance(message, dict) and "id" in message:  # else: a notification
                     self._send_to_client(self._interceptor.lost(message["id"], pending))
                 continue
-            if pending is not None:
-                with self._lock:
-                    self._pending[message["id"]] = pending
-                if pending.rewritten is not None:
-                    line = wire.encode(pending.rewritten)
-            elif isinstance(message, dict) and "id" in message:
-                with self._lock:
-                    self._other_pending.add(message["id"])
+            if pending is not None and pending.rewritten is not None:
+                line = wire.encode(pending.rewritten)
             self._send_to_server(line)
+
+    def _relay_client_batch(self, messages: list[Any]) -> None:
+        answers, forwarded = [], []
+        for item in messages:
+            answer, pending = self._interceptor.request(item)
+            if answer is not None:
+                answers.append(answer)
+                continue
+            with self._lock:
+                if self._server_gone:
+                    gone = True
+                else:
+                    gone = False
+                    if pending is not None:
+                        self._pending[item["id"]] = pending
+                    elif isinstance(item, dict) and "id" in item:
+                        self._other_pending.add(item["id"])
+            if gone:
+                if isinstance(item, dict) and "id" in item:
+                    answers.append(self._interceptor.lost(item["id"], pending))
+                continue
+            forwarded.append(pending.rewritten if pending and pending.rewritten else item)
+        if answers:
+            self._send_to_client(answers if len(answers) > 1 or not forwarded else answers[0])
+        if forwarded:
+            self._send_to_server(wire.encode(forwarded))
 
     def _relay_server(self) -> None:
         for line, message in wire.read(self._server.stdout):
+            if isinstance(message, list):
+                replied = []
+                notes = []
+                for item in message:
+                    pending = self._take_pending(item)
+                    if pending is None:
+                        if is_response(item):
+                            with self._lock:
+                                self._other_pending.discard(item["id"])
+                        replied.append(item)
+                    else:
+                        replied.append(self._interceptor.answer(item, pending))
+                        notification = self._interceptor.pending_notification(pending)
+                        if notification is not None:
+                            notes.append(notification)
+                for notification in notes:
+                    self._send_to_client(notification)
+                self._send_to_client(replied)
+                continue
             pending = self._take_pending(message)
             if pending is None:
                 if is_response(message):

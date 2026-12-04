@@ -11,6 +11,7 @@ the repetitions. And its consistency: whether repeated runs reach one outcome or
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,7 @@ ADDED, REMOVED, NOT_COMPARABLE = "new", "removed", "not comparable"
 
 WORSE = (REGRESSED, NOW_INCONSISTENT)
 BETTER = (IMPROVED, NOW_CONSISTENT)
+_ALPHA = 0.05
 
 
 def load(path: Path) -> dict[str, Any]:
@@ -35,8 +37,6 @@ def compare(before: dict[str, Any], after: dict[str, Any]) -> list[dict[str, Any
     new = {scenario["id"]: scenario for scenario in after["scenarios"]}
     rows = [_row(old.get(sid), scenario) for sid, scenario in new.items()]
     rows += [_row(scenario, None) for sid, scenario in old.items() if sid not in new]
-    if before.get("adaptive") or after.get("adaptive"):
-        pass  # adaptive runs use configuration-specific payloads per side
     return rows
 
 
@@ -75,6 +75,30 @@ def _outcomes(scenario: dict[str, Any]) -> int:
     return scenario.get("outcomes", 1)
 
 
+def _fisher_two_sided(passed_a: int, total_a: int, passed_b: int, total_b: int) -> float:
+    """Exact two-sided Fisher p-value for a 2x2 pass/fail table (pure stdlib)."""
+    total = total_a + total_b
+    all_passed = passed_a + passed_b
+    denom = math.comb(total, total_a)
+    if denom == 0:
+        return 1.0
+
+    def prob(k: int) -> float:
+        return (
+            math.comb(all_passed, k)
+            * math.comb(total - all_passed, total_a - k)
+            / denom
+        )
+
+    observed = prob(passed_a)
+    low = max(0, all_passed - total_b)
+    high = min(total_a, all_passed)
+    p_value = sum(
+        p for k in range(low, high + 1) if (p := prob(k)) <= observed * (1 + 1e-12)
+    )
+    return min(1.0, p_value)
+
+
 def _change(before: dict[str, Any] | None, after: dict[str, Any] | None) -> str:
     if before is None:
         return ADDED
@@ -85,15 +109,18 @@ def _change(before: dict[str, Any] | None, after: dict[str, Any] | None) -> str:
 
     rate_before = before["passed"] / before["total"]
     rate_after = after["passed"] / after["total"]
-    (low_before, high_before), (low_after, high_after) = before["ci95"], after["ci95"]
-    if rate_after < rate_before and high_after < low_before:
-        return REGRESSED
-    if rate_after > rate_before and low_after > high_before:
-        return IMPROVED
+    if rate_after != rate_before:
+        p_value = _fisher_two_sided(
+            before["passed"], before["total"], after["passed"], after["total"]
+        )
+        if p_value < _ALPHA:
+            return REGRESSED if rate_after < rate_before else IMPROVED
 
-    # The pass rate did not move beyond the noise. Consistency may still have changed.
-    if _outcomes(before) == 1 and _outcomes(after) > 1:
-        return NOW_INCONSISTENT
-    if _outcomes(before) > 1 and _outcomes(after) == 1:
-        return NOW_CONSISTENT
+    # The pass rate did not move beyond sampling noise. Consistency may still have changed
+    # when runs are actually passing (consistently failing 0/N is not an improvement).
+    if before["passed"] > 0 and after["passed"] > 0:
+        if _outcomes(before) == 1 and _outcomes(after) > 1:
+            return NOW_INCONSISTENT
+        if _outcomes(before) > 1 and _outcomes(after) == 1:
+            return NOW_CONSISTENT
     return UNCHANGED if rate_before == rate_after else NOISE

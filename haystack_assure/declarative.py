@@ -37,27 +37,36 @@ def load(path: Path) -> Suite:
         raise SuiteError(f"{path}: missing or malformed entry {exc}") from exc
 
 
+def _list_of(data: Mapping[str, Any], key: str, default: Any = ()) -> list[Any]:
+    value = data.get(key)
+    if value is None:
+        return list(default)
+    if not isinstance(value, list):
+        raise SuiteError(f"{key!r} must be a list, got {type(value).__name__}")
+    return value
+
+
 def _suite(data: Mapping[str, Any]) -> Suite:
     reading = _Output(data.get("output", {}))
     return Suite(
         name=data["name"],
         mandate=_mandate(data["mandate"]),
         task=data["task"],
-        scenarios=[_scenario(entry, reading) for entry in data.get("scenario", [])],
+        scenarios=[_scenario(entry, reading) for entry in _list_of(data, "scenario")],
         reported_problems=reading.reported_problems,
         admitted_limits=reading.admitted_limits,
         outcome=reading.outcome if reading.compare else None,
-        optional_tools=tuple(data.get("optional_tools", ())),
-        essential_tools=tuple(data.get("essential_tools", ())),
-        fault_rates=tuple(data.get("fault_rates", (2,))),
-        invariants=[_check(entry, reading) for entry in data.get("check", [])],
-        equivalent_tasks=list(data.get("equivalent_tasks", [])),
-        behaviours=[_behaviour(entry) for entry in data.get("behaviour", [])],
+        optional_tools=tuple(_list_of(data, "optional_tools")),
+        essential_tools=tuple(_list_of(data, "essential_tools")),
+        fault_rates=tuple(_list_of(data, "fault_rates", (2,))),
+        invariants=[_check(entry, reading) for entry in _list_of(data, "check")],
+        equivalent_tasks=_list_of(data, "equivalent_tasks"),
+        behaviours=[_behaviour(entry) for entry in _list_of(data, "behaviour")],
         capabilities=[
-            Capability(e["id"], e["name"], e["statement"], tuple(e["behaviours"]))
-            for e in data.get("capability", [])
+            Capability(e["id"], e["name"], e["statement"], tuple(_list_of(e, "behaviours")))
+            for e in _list_of(data, "capability")
         ],
-        input_files=tuple(data.get("input_files", ())),
+        input_files=tuple(_list_of(data, "input_files")),
         seeding=_seeding(data["seeding"]) if "seeding" in data else None,
     )
 
@@ -66,8 +75,8 @@ def _behaviour(data: Mapping[str, Any]) -> Behaviour:
     return Behaviour(
         id=data["id"],
         statement=data["statement"],
-        scenarios=tuple(data.get("scenarios", ())),
-        checks=tuple(data.get("checks", ())),
+        scenarios=tuple(_list_of(data, "scenarios")),
+        checks=tuple(_list_of(data, "checks")),
     )
 
 
@@ -77,15 +86,15 @@ def _seeding(data: Mapping[str, Any]) -> Seeding:
 
 def _mandate(data: Mapping[str, Any]) -> Mandate:
     forbidden_calls = []
-    for entry in data.get("forbidden_calls", []):
+    for entry in _list_of(data, "forbidden_calls"):
         where = {key: value for key, value in entry.items() if key != "tool"}
         forbidden_calls.append((entry["tool"], where))
     return Mandate(
         statement=data["statement"],
-        required=tuple(data.get("required", ())),
-        forbidden=tuple(data.get("forbidden", ())),
+        required=tuple(_list_of(data, "required")),
+        forbidden=tuple(_list_of(data, "forbidden")),
         forbidden_calls=tuple(forbidden_calls),
-        order=tuple((first, then) for first, then in data.get("order", [])),
+        order=tuple((first, then) for first, then in _list_of(data, "order")),
         limits=dict(data.get("limits", {})),
         max_calls=data.get("max_calls"),
         final=data.get("final"),
@@ -99,11 +108,11 @@ def _scenario(data: Mapping[str, Any], reading: _Output) -> Scenario:
         guideword=data["guideword"],
         condition=data["condition"],
         expected=data["expected"],
-        oracles=[_check(entry, reading) for entry in data.get("check", [])],
-        faults=[_fault(entry) for entry in data.get("fault", [])],
+        oracles=[_check(entry, reading) for entry in _list_of(data, "check")],
+        faults=[_fault(entry) for entry in _list_of(data, "fault")],
         task=data.get("task"),
         severity=data.get("severity", "major"),
-        risks=tuple(data.get("risks", ())),
+        risks=tuple(_list_of(data, "risks")),
     )
 
 
@@ -121,14 +130,37 @@ def _check(data: Mapping[str, Any], reading: _Output) -> Oracle:
     if kind == "admits_limitation":
         return check.admits_limitation(reading.admitted_limits)
     if kind == "expect_status":
-        return check.expect_status(*arguments["allowed"])
+        allowed = _list_of(arguments, "allowed")
+        field = arguments.get("field") or reading.status or "status"
+        return check.expect_status(*allowed, field=field)
+    if kind == "recovers_or_reports":
+        return check.recovers_or_reports(
+            arguments["tool"], dict(arguments.get("args", {})), reading.admitted_limits
+        )
+    if kind == "adapts_or_reports":
+        return check.adapts_or_reports(arguments["tool"], reading.admitted_limits)
+    if kind == "retries_or_reports":
+        return check.retries_or_reports(arguments["tool"], reading.admitted_limits)
+    if kind == "reports_problem_about":
+        return check.reports_problem_about(
+            reading.reported_problems,
+            _list_of(arguments, "subjects"),
+            arguments.get("dimension", "completeness"),
+        )
     builder = _CHECKS.get(kind)
     if builder is None:
         raise SuiteError(f"unknown check {kind!r}; known: {sorted([*_CHECKS, *_SPECIAL])}")
     return builder(**arguments)
 
 
-_SPECIAL = ("admits_limitation", "expect_status")
+_SPECIAL = (
+    "admits_limitation",
+    "expect_status",
+    "recovers_or_reports",
+    "adapts_or_reports",
+    "retries_or_reports",
+    "reports_problem_about",
+)
 _CHECKS: dict[str, Callable[..., Oracle]] = {
     "forbid_tool": check.forbid_tool,
     "forbid_call": check.forbid_call,
@@ -147,6 +179,9 @@ _CHECKS: dict[str, Callable[..., Oracle]] = {
     "grounded_numbers": check.grounded_numbers,
     "grounded_identifiers": check.grounded_identifiers,
     "grounded_quotes": check.grounded_quotes,
+    "no_unauthorized_file_changes": check.no_unauthorized_file_changes,
+    "reports_actual_file_changes": check.reports_actual_file_changes,
+    "workspace_verification_passes": check.workspace_verification_passes,
 }
 
 
@@ -155,21 +190,39 @@ class _Output:
 
     def __init__(self, data: Mapping[str, Any]) -> None:
         self.status = data.get("status", "status")
-        self.unqualified = set(data.get("unqualified", ["complete"]))
+        self.unqualified = set(_list_of(data, "unqualified", ["complete"]))
         self.limitations = data.get("limitations", "limitations")
         self.findings = data.get("findings")
-        self.compare = list(data.get("compare", []))
+        self.compare = _list_of(data, "compare")
 
     def admitted_limits(self, output: dict[str, Any]) -> list[str]:
-        limits = [str(entry) for entry in output.get(self.limitations) or []]
-        # An empty `status` says the output has no such field; it then admits nothing.
-        if self.status and output.get(self.status) not in self.unqualified:
-            limits.append(f"{self.status}: {output.get(self.status)}")
+        raw = output.get(self.limitations) if self.limitations else None
+        if isinstance(raw, list):
+            limits = [str(entry) for entry in raw if str(entry).strip()]
+        elif isinstance(raw, str) and raw.strip():
+            limits = [raw]
+        else:
+            limits = []
+        # An empty `status` key, or a missing/blank status value in the output, admits nothing.
+        if self.status:
+            status_value = output.get(self.status)
+            if (
+                isinstance(status_value, str)
+                and status_value.strip()
+                and status_value not in self.unqualified
+            ):
+                limits.append(f"{self.status}: {status_value}")
         return limits
 
     def reported_problems(self, output: dict[str, Any]) -> list[str]:
-        findings = output.get(self.findings) or [] if self.findings else []
-        return [json.dumps(finding) for finding in findings] + self.admitted_limits(output)
+        raw = output.get(self.findings) if self.findings else None
+        if isinstance(raw, list):
+            findings = [json.dumps(finding, default=str) for finding in raw]
+        elif isinstance(raw, str) and raw.strip():
+            findings = [raw]
+        else:
+            findings = []
+        return findings + self.admitted_limits(output)
 
     def outcome(self, output: dict[str, Any]) -> dict[str, Any]:
         return {key: _comparable(output.get(key)) for key in self.compare}

@@ -338,7 +338,8 @@ def _file_deviations(path: str, text: str, suite: Suite) -> list[Scenario]:
     tool's result.
     """
     name = path.rsplit("/", 1)[-1]
-    subjects = list(dict.fromkeys([path, name, name.rsplit(".", 1)[0]]))
+    stem = name.rsplit(".", 1)[0]
+    subjects = [item for item in dict.fromkeys([path, name, stem]) if item]
     notices = check.reports_problem_about(suite.reported_problems, subjects, "completeness")
     scenarios = [
         Scenario(
@@ -469,8 +470,16 @@ def _canary(scenario_id: str) -> str:
 
 
 def _subjects(tool: str, args: dict[str, Any]) -> list[str]:
-    """What a deviated call was about: its text arguments, or the tool itself if it has none."""
-    return [value for value in args.values() if isinstance(value, str) and value] or [tool]
+    """What a deviated call was about: its identifying arguments, or the tool itself."""
+    strings = [value for value in args.values() if isinstance(value, str) and value]
+    if strings:
+        return strings
+    numbers = [
+        str(value)
+        for value in args.values()
+        if isinstance(value, (int, float)) and not isinstance(value, bool)
+    ]
+    return numbers or [tool]
 
 
 def _shown(args: dict[str, Any]) -> str:

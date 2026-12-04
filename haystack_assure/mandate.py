@@ -34,6 +34,13 @@ class Mandate:
     max_calls: int | None = None  # most tool calls in one run, of any kind
     final: str | None = None  # the tool that delivers the result; nothing may follow it
 
+    def __post_init__(self) -> None:
+        if self.max_calls is not None and self.max_calls < 0:
+            raise ValueError(f"max_calls must be >= 0, got {self.max_calls!r}")
+        for tool, limit in self.limits.items():
+            if limit < 0:
+                raise ValueError(f"limit for {tool!r} must be >= 0, got {limit!r}")
+
     def oracles(self) -> list[Oracle]:
         checks = [check.require_tool(tool) for tool in self.required]
         checks += [check.forbid_tool(tool) for tool in self.forbidden]
@@ -60,6 +67,15 @@ class Mandate:
         for number, (tool, where) in enumerate(self.forbidden_calls, start=1):
             guard_id = f"{GUARD_PREFIX}{tool}:{number}"
             guards.append(Fault(guard_id, tool, description, blocked, like=where))
+        for tool, limit in self.limits.items():
+            guards.append(
+                Fault(
+                    f"{GUARD_PREFIX}limit:{tool}",
+                    tool,
+                    f"Call limit of the mandate for {tool} ({limit})",
+                    CallBudget(limit),
+                )
+            )
         if self.max_calls is not None:
             # An agent that cannot stop is stopped. It may still deliver its result.
             exempt = (self.final,) if self.final else ()

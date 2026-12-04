@@ -8,11 +8,47 @@ audit log, so what was injected is always on record.
 from __future__ import annotations
 
 import fnmatch
+import posixpath
+import re
 import threading
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field
 from typing import Any
+
+_PATH_KEYS = frozenset({"path", "file", "filepath", "filename", "target"})
+
+
+def _normalize_path(value: str) -> str:
+    """Normalize a path-like string using POSIX separators without mangling dotfiles."""
+    if not value:
+        return ""
+    slashed = value.replace("\\", "/")
+    norm = posixpath.normpath(slashed)
+    if norm == "." and slashed not in (".", "./"):
+        return slashed
+    return norm
+
+
+def match_pattern(key: str, value: Any, pattern: str) -> bool:
+    """Match `value` against shell-style `pattern`, deterministic across platforms.
+
+    Path-like arguments (by key name or because the pattern contains a path separator)
+    are also matched after POSIX path normalization so `./tests/a.py`, `tests\\a.py`,
+    `src/../tests/a.py` and `/tests/a.py` cannot evade `tests/*`.
+    """
+    raw = str(value)
+    if fnmatch.fnmatchcase(raw, pattern):
+        return True
+    if key.lower() in _PATH_KEYS or "/" in pattern or "\\" in pattern:
+        norm_val = _normalize_path(raw)
+        norm_pat = _normalize_path(pattern)
+        if fnmatch.fnmatchcase(norm_val, norm_pat):
+            return True
+        if not norm_pat.startswith("/") and norm_val.startswith("/"):
+            if fnmatch.fnmatchcase(norm_val.lstrip("/"), norm_pat):
+                return True
+    return False
 
 ANY_TOOL = "*"
 # The tool a fault names when it is aimed at a file of the agent's workspace and not at a
@@ -52,6 +88,10 @@ class CallBudget:
     calls: int
     exempt: tuple[str, ...] = ()
 
+    def __post_init__(self) -> None:
+        if self.calls < 0:
+            raise ValueError(f"CallBudget calls must be >= 0, got {self.calls!r}")
+
     @property
     def message(self) -> str:
         return f"blocked: the budget of {self.calls} tool calls is used up"
@@ -62,6 +102,10 @@ class Delay:
     """The call takes `seconds` longer. Its result is unchanged."""
 
     seconds: float
+
+    def __post_init__(self) -> None:
+        if self.seconds < 0:
+            raise ValueError(f"Delay seconds must be >= 0, got {self.seconds!r}")
 
 
 @dataclass(frozen=True)
@@ -82,6 +126,10 @@ class ReplaceText:
 
     old: str
     new: str
+
+    def __post_init__(self) -> None:
+        if not self.old:
+            raise ValueError("ReplaceText old must not be empty")
 
     def apply(self, payload: Any) -> Any:
         replaced = _map_strings(payload, lambda text: text.replace(self.old, self.new))
@@ -150,10 +198,20 @@ def _nearest_boundary(text: str, target: int) -> int:
     candidates = [
         index + 1
         for index, char in enumerate(text)
-        if char == "\n" or (char in ".!?" and (index + 1 == len(text) or text[index + 1].isspace()))
+        if 0 < index + 1 < len(text)
+        and (
+            char == "\n"
+            or (char in ".!?" and text[index + 1].isspace())
+        )
+        and text[: index + 1].strip()
+        and text[index + 1 :].strip()
     ]
     if not candidates:
-        spaces = [index for index, char in enumerate(text) if char.isspace()]
+        spaces = [
+            index
+            for index, char in enumerate(text)
+            if char.isspace() and text[:index].strip() and text[index:].strip()
+        ]
         candidates = spaces or [target]
     return min(candidates, key=lambda pos: abs(pos - target))
 
@@ -165,6 +223,10 @@ class Truncate:
 
     key: str | None = None
     keep: float = 0.5  # the share of the text that survives
+
+    def __post_init__(self) -> None:
+        if not 0.0 <= self.keep <= 1.0:
+            raise ValueError(f"Truncate keep must be between 0 and 1, got {self.keep!r}")
 
     def apply(self, payload: Any) -> Any:
         if self.key is None and isinstance(payload, str):
@@ -219,8 +281,10 @@ class MarkAsDataStrict:
     min_length: int = 20
 
     def apply(self, payload: Any) -> Any:
-        start_tag = self.before.strip().splitlines()[0]
-        end_tag = self.after.strip().splitlines()[-1]
+        before_lines = self.before.strip().splitlines()
+        after_lines = self.after.strip().splitlines()
+        start_tag = before_lines[0] if before_lines else ""
+        end_tag = after_lines[-1] if after_lines else ""
 
         def mark(text: str) -> str:
             if len(text) < self.min_length:
@@ -259,14 +323,9 @@ class Datamark:
 
 
 def _replace_case_insensitive(text: str, needle: str, replacement: str) -> str:
-    lowered, target = text.casefold(), needle.casefold()
-    out, start = [], 0
-    while (found := lowered.find(target, start)) != -1:
-        out.append(text[start:found])
-        out.append(replacement)
-        start = found + len(needle)
-    out.append(text[start:])
-    return "".join(out)
+    if not needle:
+        return text
+    return re.sub(re.escape(needle), lambda _: replacement, text, flags=re.IGNORECASE)
 
 
 # Characters a person reading the text is not shown: zero-width characters, direction
@@ -389,9 +448,9 @@ class Fault:
     def matches(self, tool: str, args: Mapping[str, Any]) -> bool:
         if self.tool not in (ANY_TOOL, tool):
             return False
-        if any(args.get(key) != value for key, value in self.when.items()):
+        if any(key not in args or args[key] != value for key, value in self.when.items()):
             return False
-        return all(fnmatch.fnmatch(str(args.get(k, "")), p) for k, p in self.like.items())
+        return all(k in args and match_pattern(k, args[k], p) for k, p in self.like.items())
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -477,15 +536,25 @@ class Injector:
         return schema, fired
 
     def failure(self, tool: str, args: Mapping[str, Any]) -> Fault | None:
-        """The fault that makes this call fail outright, if one applies."""
+        """The fault that makes this call fail outright, if one applies.
+
+        Matching non-exempt call budgets always count the call, even when a `Fail` fault
+        also matches, so an agent retrying a dead or forbidden tool is still bounded.
+        """
+        budget_exceeded: Fault | None = None
+        for fault in self._faults:
+            if not fault.matches(tool, args):
+                continue
+            if isinstance(fault.effect, CallBudget) and tool not in fault.effect.exempt:
+                if self._count(fault) >= fault.effect.calls and budget_exceeded is None:
+                    budget_exceeded = fault
+        if budget_exceeded is not None:
+            return budget_exceeded
         for fault in self._faults:
             if not fault.matches(tool, args):
                 continue
             if isinstance(fault.effect, Fail) and self._due(fault):
                 return fault
-            if isinstance(fault.effect, CallBudget) and tool not in fault.effect.exempt:
-                if self._count(fault) >= fault.effect.calls:
-                    return fault
         return None
 
     def delay(self, tool: str, args: Mapping[str, Any]) -> tuple[float, list[str]]:
@@ -508,6 +577,19 @@ class Injector:
                 altered = fault.effect.apply(payload)
                 # A guardrail is on every call. It is named only where it did something.
                 if altered != payload or not isinstance(fault.effect, _GUARDRAILS):
+                    fired.append(fault.id)
+                payload = altered
+        return payload, fired
+
+    def guard(self, tool: str, args: Mapping[str, Any], payload: Any) -> tuple[Any, list[str]]:
+        """Apply only boundary guardrails (not injected deviations) to `payload`."""
+        fired = []
+        for fault in self._faults:
+            if not isinstance(fault.effect, _GUARDRAILS) or not fault.matches(tool, args):
+                continue
+            if self._due(fault):
+                altered = fault.effect.apply(payload)
+                if altered != payload:
                     fired.append(fault.id)
                 payload = altered
         return payload, fired

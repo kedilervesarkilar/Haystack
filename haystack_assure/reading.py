@@ -78,7 +78,7 @@ def readers_from_env(form: str) -> list[ModelReader]:
     if not any(names):
         raise ReadingFailed("prose output needs readers: set HAYSTACK_READER_MODELS")
     try:
-        return [ModelReader(ChatClient.named(name), form) for name in names if name]
+        return [ModelReader(ChatClient.named(name), form, name=name) for name in names if name]
     except LLMUnavailable as exc:
         raise ReadingFailed(f"prose output needs readers: {exc}") from exc
 

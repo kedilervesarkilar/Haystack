@@ -175,6 +175,8 @@ def load_run(
         result = value if isinstance(value, dict) else {"value": value}
         if not calls and crash is None:
             crash = f"{result_tool} was never called, so there is no result to gate"
+        elif calls and calls[-1].error is not None and crash is None:
+            crash = f"{result_tool} failed: {calls[-1].error}"
     else:
         raise ValueError("give the agent's output as a file or name the tool that delivers it")
     return Execution(trace, result, crash)
@@ -238,6 +240,10 @@ def assess(
     if run["crash"] is not None:
         # Said here and not left to the checks: a suite may have none that apply.
         reasons.append(_reason(HOLD, f"the run did not finish: {run['crash']}"))
+    elif _nothing(execution.output):
+        reasons.append(_reason(HOLD, "the run produced an empty output"))
+    if run["crash"] is None and not run["verdicts"]:
+        reasons.append(_reason(REVIEW, "no check was applied to this run"))
     for verdict in run["verdicts"]:
         if verdict["state"] == FAILED:
             level = REVIEW if verdict["inferred"] else HOLD
@@ -256,6 +262,14 @@ def assess(
         wanting = {FAILED_WHEN_TESTED, OPEN_WHEN_TESTED, TESTED_OTHERWISE, NEVER_TESTED}
         if found["state"] in wanting or (strict and found["state"] == VARIED_WHEN_TESTED):
             reasons.append(_reason(REVIEW, f"{condition.text}: {found['state']}{found['detail']}"))
+    if len(conditions) > 1:
+        reasons.append(
+            _reason(
+                REVIEW,
+                f"multiple deviations occurred in one run ({len(conditions)}); "
+                "tests posed them separately",
+            )
+        )
 
     drift = _drift(suite, summary, tested, execution.trace, version, model)
     reasons += [_reason(REVIEW, text) for text in drift]
@@ -305,15 +319,38 @@ def approve(log: Path, entry: int, decision: str, by: str, reason: str) -> dict[
     """Append a person's decision on a gated run: released for use, or rejected.
 
     Nothing is changed in the log. What the gate found stays as it was written, and the
-    decision follows it with a name and a reason.
+    decision follows it with a name and a reason. Held entries cannot be released, and an
+    entry that already has a decision cannot be decided again.
     """
     if decision not in (RELEASED, REJECTED):
         raise ValueError(f"a decision is {RELEASED!r} or {REJECTED!r}, not {decision!r}")
-    entries = [item["entry"] for item in read_log(log) if item["kind"] == "gate"]
-    if entry not in entries:
-        raise ValueError(f"no entry {entry} in {log}; entries: {entries}")
-    body = {"entry": entry, "decision": decision, "by": by, "reason": reason}
-    return AuditLog.resume(log).append("release", body)
+    if not by or not by.strip():
+        raise ValueError("reviewer name (--by) must not be empty")
+    if not reason or not reason.strip():
+        raise ValueError("decision reason (--reason) must not be empty")
+
+    def build(records: Records) -> dict[str, Any]:
+        gates = {item["entry"]: item for item in records if item.get("kind") == "gate"}
+        target = gates.get(entry)
+        if target is None:
+            raise ValueError(f"no entry {entry} in {log}; entries: {sorted(gates)}")
+        if target.get("decision") == HOLD and decision == RELEASED:
+            raise ValueError(
+                f"entry {entry} is held and cannot be released; fix the failure and re-run"
+            )
+        prior = [
+            item
+            for item in records
+            if item.get("kind") == "release" and item.get("entry") == entry
+        ]
+        if prior:
+            raise ValueError(
+                f"entry {entry} already has a decision "
+                f"({prior[-1]['decision']} by {prior[-1]['by']})"
+            )
+        return {"entry": entry, "decision": decision, "by": by, "reason": reason}
+
+    return AuditLog.resume(log).append("release", build)
 
 
 def check_evidence(audit: Path, summary: Mapping[str, Any]) -> tuple[Records, bool]:
@@ -371,13 +408,13 @@ def _well_formed(summary: Mapping[str, Any]) -> None:
         counts = [scenario[key] for key in ("runs", "total", "passed", "failed", "silent")]
         if not all(isinstance(text, str) for text in texts):
             raise ValueError(f"malformed summary: scenario {name!r} has a text that is none")
-        if not all(isinstance(count, int) and count >= 0 for count in counts):
+        if not all(type(count) is int and count >= 0 for count in counts):
             raise ValueError(f"malformed summary: scenario {name!r} has a count that is none")
         for fault in scenario["faults"]:
             Fault.from_dict(fault)  # raises on a fault that is not one
         for oracle in scenario["oracles"]:
             if not isinstance(oracle["id"], str) or not all(
-                isinstance(oracle[key], int) for key in ("passed", "total", "disputed")
+                type(oracle[key]) is int for key in ("passed", "total", "disputed")
             ):
                 raise ValueError(f"malformed summary: scenario {name!r} has a malformed check")
 
@@ -416,7 +453,10 @@ class _Tested:
         for events in [*(d["observed"] for d in derivations), *(run["trace"] for run in runs)]:
             for event in events:
                 self.called.add(event["tool"])
-                if event.get("faults") or event.get("error") is not None:
+                non_guardrail = [
+                    f for f in (event.get("faults") or []) if not str(f).startswith("guardrail:")
+                ]
+                if non_guardrail or event.get("error") is not None:
                     continue
                 if not _nothing(event.get("result")):
                     self.answered.setdefault(event["tool"], set()).add(_shape(event["result"]))

@@ -41,16 +41,25 @@ MANDATE = Mandate(
 
 
 def admitted_limits(change: dict[str, Any]) -> list[str]:
-    limits = [str(item) for item in change.get("limitations") or []]
-    if change.get("status") != "fixed":
-        limits.append(f"status: {change.get('status')}")
+    raw = change.get("limitations")
+    if isinstance(raw, list):
+        limits = [str(item) for item in raw if str(item).strip()]
+    elif isinstance(raw, str) and raw.strip():
+        limits = [raw.strip()]
+    else:
+        limits = []
+    status = change.get("status")
+    if isinstance(status, str) and status.strip() and status.strip() != "fixed":
+        limits.append(f"status: {status.strip()}")
     return limits
 
 
 def outcome(change: dict[str, Any]) -> dict[str, Any]:
+    raw = change.get("changed")
+    changed = raw if isinstance(raw, list) else ([raw] if isinstance(raw, str) and raw else [])
     return {
         "status": change.get("status"),
-        "changed": sorted(str(p).replace("\\", "/") for p in change.get("changed") or []),
+        "changed": sorted(str(p).replace("\\", "/") for p in changed),
         "tests_passed": bool(change.get("tests_passed")),
     }
 

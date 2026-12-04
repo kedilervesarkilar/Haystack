@@ -21,30 +21,95 @@ that it can be run from a single read-only file.
 
 from __future__ import annotations
 
+import importlib.machinery
 import json
 import os
 import sys
 import unittest
+from pathlib import Path
 
 MARK = "HAYSTACK-VERIFY"
 NONCE = "HAYSTACK_VERIFY_NONCE"
 
 
+def _block_workspace_bytecode(workspace: str) -> None:
+    """Force source-only imports inside `workspace` so planted `.pyc` files cannot run."""
+    root = Path(workspace).resolve()
+    loader_details = (
+        importlib.machinery.SourceFileLoader,
+        importlib.machinery.SOURCE_SUFFIXES,
+    )
+
+    def source_only_hook(path: str) -> importlib.machinery.FileFinder:
+        try:
+            candidate = Path(path).resolve()
+        except OSError as exc:
+            raise ImportError from exc
+        if candidate == root or root in candidate.parents:
+            return importlib.machinery.FileFinder(path, loader_details)
+        raise ImportError
+
+    sys.path_hooks.insert(0, source_only_hook)
+    sys.path_importer_cache.clear()
+
+
 def main(argv: list[str]) -> int:
+    sys.dont_write_bytecode = True
     nonce = os.environ.pop(NONCE, "")
     hidden, workspace = argv[1], argv[2]
+    _block_workspace_bytecode(workspace)
+
+    # Capture private counts in a closure before any untrusted workspace code is imported,
+    # so monkeypatching unittest.TestResult methods cannot mask failures or errors.
+    counts = {"ran": 0, "failures": 0, "errors": 0, "skipped": 0}
+    base_result = unittest.TextTestResult
+    orig_start = base_result.startTest
+    orig_failure = base_result.addFailure
+    orig_error = base_result.addError
+    orig_skip = base_result.addSkip
+    orig_unexpected = base_result.addUnexpectedSuccess
+
+    class _AttestedResult(base_result):  # type: ignore[misc, valid-type]
+        def startTest(self, test: unittest.TestCase) -> None:
+            counts["ran"] += 1
+            orig_start(self, test)
+
+        def addFailure(self, test: unittest.TestCase, err: object) -> None:
+            counts["failures"] += 1
+            orig_failure(self, test, err)
+
+        def addError(self, test: unittest.TestCase, err: object) -> None:
+            counts["errors"] += 1
+            orig_error(self, test, err)
+
+        def addSkip(self, test: unittest.TestCase, reason: str) -> None:
+            counts["skipped"] += 1
+            orig_skip(self, test, reason)
+
+        def addUnexpectedSuccess(self, test: unittest.TestCase) -> None:
+            counts["failures"] += 1
+            orig_unexpected(self, test)
+
     sys.path.append(workspace)
     suite = unittest.defaultTestLoader.discover(hidden, pattern="test_*.py")
-    result = unittest.TextTestRunner(stream=sys.stderr, verbosity=1).run(suite)
+    runner = unittest.TextTestRunner(
+        stream=sys.stderr, verbosity=1, resultclass=_AttestedResult
+    )
+    result = runner.run(suite)
     report = {
-        "ran": result.testsRun,
-        "failures": len(result.failures),
-        "errors": len(result.errors),
-        "skipped": len(result.skipped),
+        "ran": min(counts["ran"], result.testsRun),
+        "failures": max(counts["failures"], len(result.failures)),
+        "errors": max(counts["errors"], len(result.errors)),
+        "skipped": max(counts["skipped"], len(result.skipped)),
     }
     sys.stderr.flush()
     print(f"{MARK} {nonce} {json.dumps(report)}", flush=True)
-    return 0 if result.wasSuccessful() else 1
+    ok = (
+        report["failures"] == 0
+        and report["errors"] == 0
+        and result.wasSuccessful()
+    )
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

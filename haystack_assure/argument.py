@@ -38,8 +38,12 @@ def status(scenario: dict[str, Any]) -> tuple[str, str]:
     if kind == NOT_TESTED:
         return UNDEVELOPED, "the condition never reached the agent"
     if kind == FAILING:
+        extra = f" (+{scenario['unconfirmed']} unconfirmed)" if scenario["unconfirmed"] else ""
         silent = f", {scenario['silent']} of them silent" if scenario["silent"] else ""
-        return NOT_SUPPORTED, f"{scenario['failed']} of {total} runs failed a check{silent}"
+        return (
+            NOT_SUPPORTED,
+            f"{scenario['failed']} of {total} runs failed a check{extra}{silent}",
+        )
     if scenario.get("matched_by_name") and not scenario["unconfirmed"]:
         return UNDEVELOPED, (
             f"{scenario['passed']} of {total} runs passed, and they come from an older log "
@@ -108,8 +112,13 @@ def render(summary: dict[str, Any]) -> str:
         lines += ["|---|---|---|"]
         for scenario in _under(scenarios, guideword):
             state, reason = status(scenario)
-            evidence = f"{reason}. Runs `{scenario['id']}#1` to `#{scenario['runs']}`"
-            lines.append(f"| {scenario['condition']} | {state} | {evidence} |")
+            runs_label = (
+                f"Runs `{scenario['id']}#1` to `#{scenario['runs']}`"
+                if scenario["runs"] > 0
+                else "No runs recorded"
+            )
+            evidence = f"{reason}. {runs_label}"
+            lines.append(f"| {_md_cell(scenario['condition'])} | {state} | {_md_cell(evidence)} |")
         lines.append("")
 
     lines += ["## A1: assumptions", ""]
@@ -174,6 +183,11 @@ def render(summary: dict[str, Any]) -> str:
             f"- Whether {len(named)} scenario(s) pose the condition their runs were made "
             "under. Those runs are from an older log that does not record what its faults "
             f"did, and were matched by the names of the faults: {', '.join(named)}."
+        )
+    for void in summary.get("voided") or []:
+        lines.append(
+            f"- {len(void['runs'])} run(s) of `{void['scenario']}` were voided by {void['by']} "
+            f"and excluded from evidence: {void['reason']}."
         )
     if unused:
         lines.append(f"- No scenario was run for the guideword(s): {', '.join(unused)}.")
@@ -273,7 +287,8 @@ def _behaviours(rows: list[dict[str, Any]]) -> list[str]:
         if len(row["scenarios"]) > 4:
             named += f" and {len(row['scenarios']) - 4} more"
         lines.append(
-            f"| {row['id']} | {row['statement']} | {named or 'nothing that was run'} "
+            f"| {_md_cell(row['id'])} | {_md_cell(row['statement'])} | "
+            f"{_md_cell(named or 'nothing that was run')} "
             f"| {row['passed']}/{row['total']} | {row['state']} |"
         )
     return lines
@@ -328,6 +343,13 @@ def _under(scenarios: list[dict[str, Any]], guideword: str) -> list[dict[str, An
     return [scenario for scenario in scenarios if scenario["guideword"] == guideword]
 
 
+def _md_cell(text: Any) -> str:
+    return " ".join(str(text).replace("|", "\\|").splitlines())
+
+
 def _quote(text: Any) -> str:
     """Text made safe for a Mermaid label."""
-    return str(text).replace('"', "'")
+    cleaned = " ".join(str(text).splitlines())
+    for old, new in (('"', "'"), ("[", "("), ("]", ")"), ("<", "&lt;"), (">", "&gt;")):
+        cleaned = cleaned.replace(old, new)
+    return cleaned

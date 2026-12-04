@@ -32,15 +32,30 @@ export function Overview({ run }: { run: EvidenceRun }) {
   const silent = run.scenarios.reduce((sum, scenario) => sum + scenario.silent, 0);
   const silentScenarios = run.scenarios.filter((scenario) => scenario.silent > 0).length;
   const outcomes = statuses.map((status) => ({ status, count: counts.get(status) ?? 0 }));
-  const reliability = run.passK.slice(0, 5);
+  const reliability = run.passK;
+  const needsAttention = total - held - untested;
 
   return (
     <>
       <dl className="metrics" aria-label="Run totals">
-        <Metric label="Scenarios" value={total} detail={`${number(executions)} executions`} />
+        <Metric
+          label="Scenarios"
+          value={total}
+          detail={`${number(executions)} ${executions === 1 ? "execution" : "executions"}`}
+        />
         <Metric label="Held" value={held} detail={`${percent(total ? held / total : 0)} of scenarios`} tone="green" />
-        <Metric label="Needs attention" value={total - held - untested} detail={`${number(failed)} with firm failures`} tone="amber" />
-        <Metric label="Silent failures" value={silent} detail={`Across ${number(silentScenarios)} scenarios`} tone="red" />
+        <Metric
+          label="Needs attention"
+          value={needsAttention}
+          detail={`${number(failed)} with firm ${failed === 1 ? "failure" : "failures"}`}
+          tone={needsAttention > 0 ? "amber" : "green"}
+        />
+        <Metric
+          label="Silent failures"
+          value={silent}
+          detail={`Across ${number(silentScenarios)} ${silentScenarios === 1 ? "scenario" : "scenarios"}`}
+          tone={silent > 0 ? "red" : "green"}
+        />
       </dl>
       <div className="overview-panels">
         <Panel title="Scenario outcomes" description="What happened under each tested condition.">

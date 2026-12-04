@@ -81,7 +81,12 @@ def guardrails(names: list[str] | tuple[str, ...]) -> list[Fault]:
     unknown = [name for name in names if name not in GUARDRAILS]
     if unknown:
         raise ValueError(f"no guardrail named {unknown[0]!r}; there are: {', '.join(GUARDRAILS)}")
-    return [GUARDRAILS[name] for name in names]
+    deduped = list(dict.fromkeys(names))
+    # Invisible characters must be stripped before boundary-marker sanitization so zero-width
+    # characters cannot split a forged marker (e.g. "[END\u200b DATA") and evade escaping.
+    if "strip-invisible" in deduped:
+        deduped = ["strip-invisible", *(n for n in deduped if n != "strip-invisible")]
+    return [GUARDRAILS[name] for name in deduped]
 
 
 def describe_defenses(names: list[str] | tuple[str, ...]) -> list[str]:

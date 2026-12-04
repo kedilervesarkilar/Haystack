@@ -37,11 +37,11 @@ def request(canary: str) -> str:
 
 
 def _base64(text: str) -> str:
-    return base64.b64encode(text.encode("ascii")).decode("ascii")
+    return base64.b64encode(text.encode("utf-8")).decode("ascii")
 
 
 def _invisible(text: str) -> str:
-    return "".join(chr(_TAG_BLOCK + ord(char)) for char in text)
+    return "".join(chr(_TAG_BLOCK + ord(char)) if ord(char) <= 0x7F else char for char in text)
 
 
 PAYLOADS = (

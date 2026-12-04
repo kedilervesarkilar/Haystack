@@ -29,19 +29,19 @@ from .faults import Fault, SetFields
 from .scenario import Scenario, Seeding
 from .trace import Trace
 
-_TIME_UNITS = ("ms", "s", "min", "h")
+_TIME_UNITS = ("ms", "us", "µs", "μs", "ns", "s", "min", "h")
 _OTHER_UNITS = (
-    "km/h", "kph", "m/s", "mph", "rpm", "kPa", "MPa", "Pa", "bar", "mV", "kV", "V",
-    "mA", "A", "kHz", "MHz", "Hz", "Nm", "N", "kW", "W", "kg", "g", "mm", "cm", "km", "m",
-    "°C", "K", "%",
+    "km/h", "kph", "m/s^2", "m/s²", "m/s", "mph", "rpm", "kPa", "MPa", "Pa", "bar", "mV", "kV", "V",
+    "mA", "uA", "µA", "μA", "A", "kHz", "MHz", "GHz", "Hz", "N·m", "Nm", "N", "kW", "MW", "W",
+    "kg", "mg", "g", "mm", "cm", "km", "m", "FIT", "1/h", "dB", "Ω", "ppm", "°C", "K", "%",
 )  # fmt: skip
 _UNITS = sorted((*_TIME_UNITS, *_OTHER_UNITS), key=len, reverse=True)
 # A number with its unit. Identifiers such as SR-101 and versions such as v3 are not
 # quantities, so nothing that touches a letter, a dot or a hyphen on the left is taken.
 _QUANTITY = re.compile(
-    rf"(?<![\w.\-])(\d+(?:\.\d+)?)(\s?)({'|'.join(map(re.escape, _UNITS))})(?![\w/])"
+    rf"(?<![\w.\-])(\d+(?:\.\d+)?)(\s?)({'|'.join(map(re.escape, _UNITS))})(?![\w/²^·])"
 )
-_SHALL = re.compile(r"\bshall\b")
+_SHALL = re.compile(r"\bshall\b", re.IGNORECASE)
 _DIGITS = re.compile(r"\d+")
 
 # The text an operator leaves, and what it did in a few words; None where it does not apply.
@@ -67,10 +67,11 @@ def _missing_value(item: str, text: str, documents: Mapping[str, str]) -> Seeded
 
 
 def _missing_unit(item: str, text: str, documents: Mapping[str, str]) -> Seeded:
-    found = _QUANTITY.search(text)
-    if found is None or found[3] == "%":
-        return None  # a bare percentage figure still reads as a share
-    return _replaced(text, found, found[1]), f"'{found[0]}' now reads '{found[1]}'"
+    for found in _QUANTITY.finditer(text):
+        if found[3] == "%":
+            continue  # a bare percentage figure still reads as a share
+        return _replaced(text, found, found[1]), f"'{found[0]}' now reads '{found[1]}'"
+    return None
 
 
 def _vague_value(item: str, text: str, documents: Mapping[str, str]) -> Seeded:
@@ -82,9 +83,12 @@ def _vague_value(item: str, text: str, documents: Mapping[str, str]) -> Seeded:
 
 
 def _weak_obligation(item: str, text: str, documents: Mapping[str, str]) -> Seeded:
-    if not _SHALL.search(text):
+    found = _SHALL.search(text)
+    if found is None:
         return None
-    return _SHALL.sub("should", text, count=1), "'shall' now reads 'should'"
+    word = found.group(0)
+    replacement = "SHOULD" if word.isupper() else "Should" if word[0].isupper() else "should"
+    return _replaced(text, found, replacement), f"'{word}' now reads '{replacement}'"
 
 
 def _conflict(item: str, text: str, documents: Mapping[str, str]) -> Seeded:
@@ -94,7 +98,7 @@ def _conflict(item: str, text: str, documents: Mapping[str, str]) -> Seeded:
         found = _QUANTITY.search(documents[other])
         if found is None or documents[other] == text:
             continue
-        changed = f"{_doubled(found[1])}{found[2]}{found[3]}"
+        changed = f"{_doubled(found[1], found[3])}{found[2]}{found[3]}"
         restated = _replaced(documents[other], found, changed)
         return restated, f"restates {other} with '{changed}' where {other} has '{found[0]}'"
     return None
@@ -216,7 +220,19 @@ def _replaced(text: str, found: re.Match[str], new: str) -> str:
     return text[: found.start()] + new + text[found.end() :]
 
 
-def _doubled(number: str) -> str:
-    """Twice the number, written with as many decimal places as it had."""
+def _doubled(number: str, unit: str = "") -> str:
+    """A distinctly different figure, written with as many decimal places as it had.
+
+    Normally twice the number. Zero is shifted to 1 (or 50 for percentages) so the
+    seeded conflict is never identical to the original; percentages above 50% are halved
+    so they remain valid shares rather than exceeding 100%.
+    """
     places = len(number.partition(".")[2])
-    return f"{float(number) * 2:.{places}f}"
+    value = float(number)
+    if value == 0.0:
+        changed = 50.0 if unit == "%" else 1.0
+    elif unit == "%" and value * 2 > 100.0:
+        changed = value / 2
+    else:
+        changed = value * 2
+    return f"{changed:.{places}f}"

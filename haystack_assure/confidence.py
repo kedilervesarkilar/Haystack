@@ -28,6 +28,12 @@ ASSUMPTIONS = (
 def wilson(passed: int, total: int, z: float = 1.96) -> tuple[float, float]:
     """95% Wilson interval for a pass rate. It stays honest for few repetitions:
     10 passes out of 10 gives a lower bound of 72%, not 100%."""
+    if total < 0:
+        raise ValueError(f"total must be >= 0, got {total!r}")
+    if not 0 <= passed <= total:
+        raise ValueError(f"passed must be between 0 and {total}, got {passed!r}")
+    if z < 0:
+        raise ValueError(f"z must be >= 0, got {z!r}")
     if total == 0:
         return 0.0, 1.0
     rate = passed / total
@@ -44,7 +50,7 @@ def failure_bound(failure_free_runs: int, confidence: float = CONFIDENCE) -> flo
         raise ValueError(f"confidence must be between 0 and 1, got {confidence!r}")
     if failure_free_runs <= 0:
         return 1.0
-    return 1 - (1 - confidence) ** (1 / failure_free_runs)
+    return -math.expm1(math.log1p(-confidence) / failure_free_runs)
 
 
 def runs_needed(failure_probability: float, confidence: float = CONFIDENCE) -> int:
@@ -56,4 +62,4 @@ def runs_needed(failure_probability: float, confidence: float = CONFIDENCE) -> i
         )
     if not 0 < confidence < 1:
         raise ValueError(f"confidence must be between 0 and 1, got {confidence!r}")
-    return math.ceil(math.log(1 - confidence) / math.log(1 - failure_probability))
+    return math.ceil(math.log1p(-confidence) / math.log1p(-failure_probability))

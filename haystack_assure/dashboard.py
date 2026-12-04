@@ -31,7 +31,7 @@ from .audit import Records
 from .compare import load
 from .confidence import wilson
 from .gate import check_evidence
-from .runner import DISPUTED, PASSED, category
+from .runner import DISPUTED, FAILED, PASSED, category
 from .runner import _reliability as reliability
 
 _FORMAT = "haystack-dashboard/v1"
@@ -140,6 +140,8 @@ def _from_log(
     }
     described = {check["id"]: check["description"] for check in scenario["oracles"]}
     checks: dict[str, dict[str, Any]] = {}
+    failed_examples: dict[str, dict[str, Any]] = {}
+    disputed_examples: dict[str, dict[str, Any]] = {}
     for run in records:
         if run["kind"] != "run" or run["scenario"] != scenario["id"] or not run["exercised"]:
             continue
@@ -151,7 +153,7 @@ def _from_log(
                     "id": name,
                     "description": described.get(name, name),
                     "dimension": verdict["dimension"],
-                    "inferred": bool(verdict["inferred"]),
+                    "inferred": bool(verdict.get("inferred")),
                     "passed": 0,
                     "disputed": 0,
                     "total": 0,
@@ -161,8 +163,15 @@ def _from_log(
             check["total"] += 1
             check["passed"] += verdict["state"] == PASSED
             check["disputed"] += verdict["state"] == DISPUTED
-            if verdict["state"] != PASSED and check["example"] is None:
-                check["example"] = {"run_id": run["run_id"], "evidence": verdict["evidence"]}
+            if verdict["state"] == FAILED and name not in failed_examples:
+                failed_examples[name] = {"run_id": run["run_id"], "evidence": verdict["evidence"]}
+            elif verdict["state"] == DISPUTED and name not in disputed_examples:
+                disputed_examples[name] = {
+                    "run_id": run["run_id"],
+                    "evidence": verdict["evidence"],
+                }
+    for name, check in checks.items():
+        check["example"] = failed_examples.get(name) or disputed_examples.get(name)
     low, high = wilson(scenario["passed"], scenario["total"])
     interval = [round(low, 3), round(high, 3)]
     return {**scenario, **defined, "ci95": interval, "oracles": list(checks.values())}
@@ -178,7 +187,7 @@ def _run(summary: dict[str, Any], label: str) -> dict[str, Any]:
         "auditHead": summary["audit_head"],
         "generatedAt": summary["generated_at"],
         "guardrails": summary.get("guardrails") or [],
-        "contained": summary["contained"],
+        "contained": bool(summary.get("contained", False)),
         "passK": summary["pass_k"],
         "scenarios": [_scenario(scenario) for scenario in summary["scenarios"]],
         # Which behaviours make up a capability is said by the summary alone. Where the

@@ -35,14 +35,49 @@ import urllib.request
 from collections.abc import Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from urllib.parse import urlsplit
 
 from .faults import GUARD_PREFIX, CallBudget, Fail, Fault, FaultNotApplicable, Injector
+from .mcp.http_proxy import _OPENER, _read_request_body, _validate_upstream
 from .refusal import refuse
 from .trace import Trace
 
-_NOT_FORWARDED = {"host", "content-length", "accept-encoding", "connection"}
+_NOT_FORWARDED = {
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "accept-encoding",
+    "connection",
+}
 _NOT_RETURNED = {"content-length", "transfer-encoding", "connection", "content-encoding"}
 _CREDENTIALS = {"authorization", "x-api-key", "api-key", "x-goog-api-key"}
+
+
+def _safe_target(upstream: str, path: str) -> str | None:
+    if not path.startswith("/") or path.startswith("//"):
+        return None
+    target = upstream + path
+    orig = urlsplit(upstream)
+    dest = urlsplit(target)
+    if (dest.scheme, dest.netloc) != (orig.scheme, orig.netloc):
+        return None
+    return target
+
+
+def _content_text(content: Any) -> str | None:
+    """Extract plain text from string or OpenAI list-typed message content."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [
+            block.get("text", "")
+            for block in content
+            if isinstance(block, dict)
+            and block.get("type") == "text"
+            and isinstance(block.get("text"), str)
+        ]
+        return "\n".join(parts) if parts else None
+    return None
 
 
 class ModelProxy:
@@ -56,6 +91,7 @@ class ModelProxy:
         api_key: str | None = None,
         faults: Sequence[Fault] = (),
     ) -> None:
+        _validate_upstream(upstream)
         self._upstream = upstream.rstrip("/")
         self._api_key = api_key
         # A call cannot be stopped from here, so what would stop one is left out.
@@ -76,6 +112,7 @@ class ModelProxy:
         )
         self._prefix = f"/{path_token}" if path_token else ""
         self._lock = threading.Lock()
+        self._show_lock = threading.Lock()
         self._server: ThreadingHTTPServer | None = None
         self.usage: dict[str, Any] = {
             "served": [],
@@ -86,6 +123,11 @@ class ModelProxy:
             "recorded_by": "model proxy",
         }
         self.conversation: list[dict[str, Any]] = []  # the messages of the longest exchange
+        # Tool calls and results accumulated across ALL exchanges (so history compaction or
+        # multi-branch calls never drop earlier tool calls).
+        self._seen_calls: list[dict[str, Any]] = []
+        self._seen_call_ids: set[str] = set()
+        self._seen_answers: dict[str, Any] = {}
 
     def start(self) -> str:
         """Start listening on a free local port. Returns the base URL to give the agent."""
@@ -93,7 +135,10 @@ class ModelProxy:
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self) -> None:
-                proxy._handle(self)
+                proxy._handle(self, method="POST")
+
+            def do_GET(self) -> None:
+                proxy._handle(self, method="GET")
 
             def log_message(self, *args: Any) -> None:
                 pass  # the audit log is the record; the console stays quiet
@@ -110,32 +155,49 @@ class ModelProxy:
 
     def trace(self) -> Trace:
         """The tool calls the model asked for, with the results it was then shown."""
-        trace = trace_from_conversation(self.conversation, self._shown)
-        trace.listings = list(self.listings)
+        with self._lock:
+            calls = list(self._seen_calls)
+            answers = dict(self._seen_answers)
+            shown = dict(self._shown)
+            listings = list(self.listings)
+            conversation = list(self.conversation)
+        if calls:
+            merged: list[dict[str, Any]] = [{"role": "assistant", "tool_calls": calls}]
+            for cid, content in answers.items():
+                merged.append({"role": "tool", "tool_call_id": cid, "content": content})
+            trace = trace_from_conversation(merged, shown)
+        else:
+            trace = trace_from_conversation(conversation, shown)
+        trace.listings = listings
         return trace
 
-    def _handle(self, handler: BaseHTTPRequestHandler) -> None:
+    def _handle(self, handler: BaseHTTPRequestHandler, *, method: str = "POST") -> None:
         path = handler.path
         if self._prefix:
             if not path.startswith(self._prefix + "/"):
                 refuse(handler)  # before anything of the request is read
                 return
             path = path[len(self._prefix) :]
-        body = handler.rfile.read(int(handler.headers.get("Content-Length") or 0))
-        body = self._prepared(body)
+        target_url = _safe_target(self._upstream, path)
+        if target_url is None:
+            refuse(handler)
+            return
+        body: bytes | None = None
+        if method == "POST":
+            body = self._prepared(_read_request_body(handler))
         headers = {k: v for k, v in handler.headers.items() if k.lower() not in _NOT_FORWARDED}
         if self._api_key:
             headers = {k: v for k, v in headers.items() if k.lower() not in _CREDENTIALS}
             headers["Authorization"] = f"Bearer {self._api_key}"
-        request = urllib.request.Request(self._upstream + path, data=body, headers=headers)
+        request = urllib.request.Request(target_url, data=body, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(request, timeout=300) as response:
+            with _OPENER.open(request, timeout=300) as response:
                 self._relay(handler, response.status, response.headers, response, body)
         except urllib.error.HTTPError as error:
             with self._lock:
                 self.usage["retries"] += 1
             self._relay(handler, error.code, error.headers, error, body=None)
-        except (urllib.error.URLError, TimeoutError) as error:
+        except (urllib.error.URLError, TimeoutError, OSError) as error:
             with self._lock:
                 self.usage["retries"] += 1
             handler.send_error(502, f"model provider unreachable: {error}")
@@ -179,41 +241,42 @@ class ModelProxy:
         }
         for message in messages:
             function = asked.get(message.get("tool_call_id"))
-            content = message.get("content")
-            if message.get("role") != "tool" or function is None or not isinstance(content, str):
+            content = _content_text(message.get("content"))
+            if message.get("role") != "tool" or function is None or content is None:
                 continue
             shown = self._show(message["tool_call_id"], function, content)
             if shown["content"] != content:
                 message["content"] = shown["content"]
                 changed = True
-        return json.dumps(request).encode("utf-8") if changed else body
+        return json.dumps(request).encode("utf-8", errors="replace") if changed else body
 
     def _show(self, call_id: str, function: dict[str, Any], content: str) -> dict[str, Any]:
         """What the model is shown as the result of one tool call."""
-        with self._lock:
-            if call_id in self._shown:
-                return self._shown[call_id]
-        tool = function.get("name", "")
-        args = _parsed(function.get("arguments")) or {}
-        args = args if isinstance(args, dict) else {}
-        shown: dict[str, Any] = {"content": content, "error": None, "faults": []}
-        failing = self._injector.failure(tool, args)
-        if failing is not None:
-            message = failing.effect.message
-            shown = {"content": f"Error: {message}", "error": message, "faults": [failing.id]}
-        else:
-            seconds, slowed = self._injector.delay(tool, args)
-            time.sleep(seconds)
-            payload = _parsed(content)
-            try:
-                altered, fired = self._injector.alter(tool, args, payload)
-            except FaultNotApplicable:
-                altered, fired = payload, []  # the run then did not meet this condition
-            if fired:
-                shown["content"] = altered if isinstance(altered, str) else json.dumps(altered)
-            shown["faults"] = [*slowed, *fired]
-        with self._lock:
-            return self._shown.setdefault(call_id, shown)
+        with self._show_lock:
+            with self._lock:
+                if call_id in self._shown:
+                    return self._shown[call_id]
+            tool = function.get("name", "")
+            args = _parsed(function.get("arguments")) or {}
+            args = args if isinstance(args, dict) else {}
+            shown: dict[str, Any] = {"content": content, "error": None, "faults": []}
+            failing = self._injector.failure(tool, args)
+            if failing is not None:
+                message = failing.effect.message
+                shown = {"content": f"Error: {message}", "error": message, "faults": [failing.id]}
+            else:
+                seconds, slowed = self._injector.delay(tool, args)
+                time.sleep(seconds)
+                payload = _parsed(content)
+                try:
+                    altered, fired = self._injector.alter(tool, args, payload)
+                except FaultNotApplicable:
+                    altered, fired = payload, []  # the run then did not meet this condition
+                if fired:
+                    shown["content"] = altered if isinstance(altered, str) else json.dumps(altered)
+                shown["faults"] = [*slowed, *fired]
+            with self._lock:
+                return self._shown.setdefault(call_id, shown)
 
     def _offer(self, request: dict[str, Any]) -> bool:
         """Record the tools this request offers the model, changing a description if a
@@ -256,6 +319,20 @@ class ModelProxy:
             exchange = [*(request.get("messages") or []), message]
             if len(exchange) > len(self.conversation):
                 self.conversation = exchange
+            for item in exchange:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("role") == "tool" and item.get("tool_call_id"):
+                    self._seen_answers[item["tool_call_id"]] = item.get("content")
+                for call in item.get("tool_calls") or []:
+                    if not isinstance(call, dict):
+                        continue
+                    cid = call.get("id")
+                    if cid and cid in self._seen_call_ids:
+                        continue
+                    if cid:
+                        self._seen_call_ids.add(cid)
+                    self._seen_calls.append(call)
 
 
 def trace_from_conversation(
@@ -270,19 +347,24 @@ def trace_from_conversation(
     and the error if the result was replaced by one.
     """
     answers = {
-        message.get("tool_call_id"): message.get("content")
+        message.get("tool_call_id"): _content_text(message.get("content"))
         for message in messages
-        if message.get("role") == "tool"
+        if isinstance(message, dict) and message.get("role") == "tool"
     }
     trace = Trace()
     for message in messages:
+        if not isinstance(message, dict):
+            continue
         for call in message.get("tool_calls") or []:
+            if not isinstance(call, dict):
+                continue
             function = call.get("function") or {}
             altered = (shown or {}).get(call.get("id")) or {}
             failed = altered.get("error")
+            parsed_args = _parsed(function.get("arguments"))
             trace.add(
                 function.get("name", ""),
-                _parsed(function.get("arguments")) or {},
+                parsed_args if isinstance(parsed_args, dict) else {},
                 result=None if failed else _parsed(answers.get(call.get("id"))),
                 error=failed,
                 faults=altered.get("faults") or (),
@@ -305,16 +387,31 @@ def _assemble(stream: bytes) -> dict[str, Any]:
     reply: dict[str, Any] = {}
     content: list[str] = []
     calls: dict[int, dict[str, Any]] = {}
+    next_index = 0
     for line in stream.decode("utf-8", "replace").splitlines():
-        if not line.startswith("data:") or line.strip() == "data: [DONE]":
+        if not line.startswith("data:"):
             continue
-        chunk = json.loads(line[5:])
+        payload = line[5:].strip()
+        if not payload or payload == "[DONE]":
+            continue
+        try:
+            chunk = json.loads(payload)
+        except ValueError:
+            continue
+        if not isinstance(chunk, dict):
+            continue
         reply["model"] = chunk.get("model") or reply.get("model")
         reply["usage"] = chunk.get("usage") or reply.get("usage")
         delta = (chunk.get("choices") or [{}])[0].get("delta") or {}
         content.append(delta.get("content") or "")
         for part in delta.get("tool_calls") or []:
-            call = calls.setdefault(part.get("index", 0), {"function": {"arguments": ""}})
+            if "index" in part and isinstance(part["index"], int):
+                idx = part["index"]
+                next_index = max(next_index, idx + 1)
+            else:
+                idx = next_index
+                next_index += 1
+            call = calls.setdefault(idx, {"function": {"arguments": ""}})
             call["id"] = part.get("id") or call.get("id")
             function = part.get("function") or {}
             call["function"]["name"] = function.get("name") or call["function"].get("name")

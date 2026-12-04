@@ -81,7 +81,10 @@ class ModelExaminer:
         if not isinstance(listed, list):
             raise ReadingFailed("reply lists no statements")
         return [
-            {"statement": str(item.get("statement", "")), "passage": str(item.get("passage", ""))}
+            {
+                "statement": "" if item.get("statement") is None else str(item.get("statement")),
+                "passage": "" if item.get("passage") is None else str(item.get("passage")),
+            }
             for item in listed
             if isinstance(item, dict)
         ]
@@ -94,17 +97,17 @@ def examiners_from_env() -> list[ModelExaminer]:
     if not any(names):
         raise ReadingFailed("examining statements needs models: set HAYSTACK_EXAMINER_MODELS")
     try:
-        return [ModelExaminer(ChatClient.named(name)) for name in names if name]
+        return [ModelExaminer(ChatClient.named(name), name=name) for name in names if name]
     except LLMUnavailable as exc:
         raise ReadingFailed(f"examining statements needs models: {exc}") from exc
 
 
-def sources(trace: Trace) -> str:
+def sources(trace: Trace, ignore_tools: tuple[str, ...] = ()) -> str:
     """What the agent was given, as plain text: its task, and every result a tool
     returned to it, as it received them."""
     parts = [f"The task:\n{trace.task}"]
     for event in trace.events:
-        if event.error is None:
+        if event.error is None and event.tool not in ignore_tools:
             parts.append(f"Returned by {event.tool}:\n{_plain(event.result)}")
     return "\n\n".join(parts)
 
@@ -164,6 +167,8 @@ def supported_statements() -> Oracle:
 def _plain(value: Any, indent: str = "") -> str:
     """A tool result as text a passage can be copied from: strings as they are, without
     the quoting and escaping of a data format."""
+    if value is None:
+        return ""
     deeper = indent + "  "
     if isinstance(value, dict):
         return "\n".join(f"{indent}{key}: {_plain(item, deeper)}" for key, item in value.items())

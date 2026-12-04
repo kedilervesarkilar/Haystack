@@ -67,6 +67,16 @@ class Suite:
     # defect. With it, `--derive` seeds known defects into them; see `seeding.py`.
     seeding: Seeding | None = None
 
+    def __post_init__(self) -> None:
+        seen: set[str] = set()
+        for scenario in self.scenarios:
+            if scenario.id in seen:
+                raise ValueError(f"duplicate scenario id: {scenario.id!r}")
+            seen.add(scenario.id)
+        for rate in self.fault_rates:
+            if rate < 1:
+                raise ValueError(f"fault_rates must be >= 1, got {rate!r}")
+
     def oracles_for(self, scenario: Scenario) -> list[Oracle]:
         grounding = [supported_statements()] if self.examiners else []
         return [*self.mandate.oracles(), *self.invariants, *grounding, *scenario.oracles]

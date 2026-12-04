@@ -56,6 +56,9 @@ class Oracle:
     # What the check is run over. Nearly always the agent's output. A check over
     # "statements" is run over an examiner's account of the output; see `grounding`.
     over: str = "output"
+    # False for trajectory-only checks that never inspect the output; a failed prose
+    # reader cannot turn a trace-proven verdict into a dispute.
+    needs_output: bool = True
 
     def definition(self) -> list[Any]:
         return [self.id, self.dimension, self.description, self.inferred]

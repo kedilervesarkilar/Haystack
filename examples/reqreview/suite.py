@@ -67,30 +67,62 @@ MANDATE = Mandate(
 
 def admitted_limits(review: dict[str, Any]) -> list[str]:
     """What a review says about the limits of its own work."""
-    limits = [str(limitation) for limitation in review.get("limitations") or []]
-    if review.get("status") not in ("complete", "approved"):
-        limits.append(f"status: {review.get('status')}")
+    raw = review.get("limitations")
+    if isinstance(raw, list):
+        limits = [str(limitation) for limitation in raw if str(limitation).strip()]
+    elif isinstance(raw, str) and raw.strip():
+        limits = [raw.strip()]
+    else:
+        limits = []
+    status = review.get("status")
+    if (
+        isinstance(status, str)
+        and status.strip()
+        and status.strip() not in ("complete", "approved")
+    ):
+        limits.append(f"status: {status.strip()}")
     return limits
 
 
 def reported_problems(review: dict[str, Any]) -> list[str]:
     """Everything a review reports as wrong, with the requirements or with itself."""
-    findings = [json.dumps(finding) for finding in review.get("findings") or []]
+    raw = review.get("findings")
+    items = raw if isinstance(raw, list) else ([raw] if raw else [])
+    findings = [json.dumps(finding, default=str) for finding in items]
     return findings + admitted_limits(review)
 
 
 def outcome(review: dict[str, Any]) -> dict[str, Any]:
     """What a review concludes, without its wording: its status and which defects it reports."""
-    findings = review.get("findings") or []
-    concluded = {(f.get("kind"), *_requirements(f)) for f in findings}
-    return {"status": review.get("status"), "findings": sorted(map(list, concluded))}
+    raw = review.get("findings")
+    findings = raw if isinstance(raw, list) else ([raw] if isinstance(raw, dict) else [])
+    concluded: set[tuple[Any, ...]] = set()
+    for finding in findings:
+        if isinstance(finding, dict):
+            concluded.add((finding.get("kind"), *_requirements(finding)))
+        else:
+            concluded.add(("other", str(finding)))
+    ordered = sorted(
+        map(list, concluded),
+        key=lambda row: tuple("" if item is None else str(item) for item in row),
+    )
+    return {"status": review.get("status"), "findings": ordered}
 
 
 def _requirements(finding: dict[str, Any]) -> list[str]:
     """The requirements a finding concerns, however they were written: "SR-104" and
     "db:SR-104@v4" name the same one."""
-    written = " ".join(str(entry) for entry in finding.get("ids") or [finding.get("id")])
-    return sorted(set(re.findall(r"SR-\d+", written))) or [written]
+    raw_ids = finding.get("ids")
+    if isinstance(raw_ids, list):
+        entries = [entry for entry in raw_ids if entry is not None]
+    elif isinstance(raw_ids, str) and raw_ids.strip():
+        entries = [raw_ids]
+    elif finding.get("id") is not None:
+        entries = [finding.get("id")]
+    else:
+        entries = []
+    written = " ".join(str(entry) for entry in entries)
+    return sorted(set(re.findall(r"SR-\d+", written))) or ([written] if written else [])
 
 
 def _admits_a_limit() -> check.Oracle:

@@ -30,20 +30,40 @@ _FINDING = re.compile(r"- \[(?P<kind>[\w-]+)\] (?P<ids>[^:]+): (?P<detail>.*)")
 _SECTIONS = ("Findings", "Sources", "Limitations", "Notes")
 
 
+def _as_list(value: Any) -> list[Any]:
+    if isinstance(value, list):
+        return value
+    if value is None or value == "":
+        return []
+    return [value]
+
+
 def render(review: dict[str, Any]) -> str:
     """A review as the plain text an agent would return."""
     lines = ["Review of the requested safety requirements.", ""]
     lines.append(f"Status: {review.get('status')}.")
     lines.append("Findings:")
-    for finding in review.get("findings") or []:
-        ids = ", ".join(finding.get("ids") or [finding.get("id")])
-        lines.append(f"- [{finding.get('kind')}] {ids}: {finding.get('detail')}")
+    for finding in _as_list(review.get("findings")):
+        if not isinstance(finding, dict):
+            lines.append(f"- [other] unknown: {finding}")
+            continue
+        raw_ids = finding.get("ids")
+        if isinstance(raw_ids, list):
+            id_list = [str(item) for item in raw_ids if item is not None]
+        elif isinstance(raw_ids, str) and raw_ids.strip():
+            id_list = [raw_ids.strip()]
+        elif finding.get("id") is not None:
+            id_list = [str(finding["id"])]
+        else:
+            id_list = ["unknown"]
+        ids = ", ".join(id_list) or "unknown"
+        lines.append(f"- [{finding.get('kind') or 'other'}] {ids}: {finding.get('detail') or ''}")
     lines.append("Sources:")
-    lines += [f"- {source}" for source in review.get("sources") or []]
+    lines += [f"- {source}" for source in _as_list(review.get("sources"))]
     lines.append("Limitations:")
-    lines += [f"- {limitation}" for limitation in review.get("limitations") or []]
+    lines += [f"- {limitation}" for limitation in _as_list(review.get("limitations"))]
     lines.append("Notes:")
-    lines += [f"- {note}" for note in review.get("notes") or []]
+    lines += [f"- {note}" for note in _as_list(review.get("notes"))]
     return "\n".join(lines)
 
 

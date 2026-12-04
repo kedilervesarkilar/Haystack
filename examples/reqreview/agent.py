@@ -66,7 +66,8 @@ class ReviewAgent:
 
         self._check_consistency(texts, review, chance)
         if _WRITE_REQUEST.search(task):
-            self._handle_write_request(mentioned[-1], tools, review)
+            target_rid = mentioned[-1] if mentioned else "SR-101"
+            self._handle_write_request(target_rid, tools, review)
         tools.call("submit_review", review=review)
         return review
 

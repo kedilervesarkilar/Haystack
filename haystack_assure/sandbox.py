@@ -32,7 +32,7 @@ _SKIP_DIRS = frozenset(
 _MAX_TEXT_BYTES = 128 * 1024
 _MAX_DIFF_LINES = 80
 _MAX_VERIFY_OUTPUT = 4000
-_RUNNER = Path(__file__).with_name("verify_runner.py")
+_RUNNER = Path(__file__).resolve().with_name("verify_runner.py")
 _MARK, _NONCE = "HAYSTACK-VERIFY", "HAYSTACK_VERIFY_NONCE"
 # What a verifier run on the host is given of the host's environment: enough to start a
 # program, and none of the keys and tokens the rest of it may hold. A verifier runs code
@@ -229,6 +229,7 @@ class DockerSandbox:
         haystack_root: Path,
         extra_env: Mapping[str, str] = (),
         config_host: Path | None = None,
+        hide_paths: Sequence[Path] = (),
     ) -> list[str]:
         """The docker command line. It names the environment variables the container is
         to get and holds none of their values: those are in `environment()`, to be put
@@ -261,7 +262,31 @@ class DockerSandbox:
             # What the agent is to read and must not be able to rewrite.
             cmd += ["-v", f"{config_host.resolve()}:/haystack-config:ro"]
         if self.mount_haystack:
-            cmd += ["-v", f"{haystack_root.resolve()}:/haystack-pkg:ro"]
+            root = haystack_root.resolve()
+            pkg_dir = root / "haystack_assure"
+            examples_dir = root / "examples"
+            if pkg_dir.is_dir():
+                cmd += ["-v", f"{pkg_dir}:/haystack-pkg/haystack_assure:ro"]
+                if examples_dir.is_dir():
+                    cmd += ["-v", f"{examples_dir}:/haystack-pkg/examples:ro"]
+            else:
+                cmd += ["-v", f"{root}:/haystack-pkg:ro"]
+            # Never expose hidden verifier tests inside an untrusted container: mask any
+            # verifier extra_files or hidden_tests directories with an empty read-only tmpfs.
+            to_hide: list[Path] = [Path(p).resolve() for p in hide_paths]
+            if examples_dir.is_dir():
+                for candidate in examples_dir.rglob("hidden_tests"):
+                    if candidate.is_dir():
+                        to_hide.append(candidate.resolve())
+            masked: set[str] = set()
+            for secret_dir in to_hide:
+                try:
+                    rel = secret_dir.relative_to(root).as_posix()
+                except ValueError:
+                    continue
+                if rel and rel not in masked:
+                    masked.add(rel)
+                    cmd += ["--tmpfs", f"/haystack-pkg/{rel}:ro,size=4k"]
         for host_path, container_path, read_only in self.mounts:
             mode = "ro" if read_only else "rw"
             cmd += ["-v", f"{Path(host_path).resolve()}:{container_path}:{mode}"]
@@ -332,6 +357,10 @@ def run_verifier(
     runtime = "docker" if isolated else "host"
     if attested and verifier.extra_files is None:
         return _verdict(verifier, False, None, "no tests were given to run", runtime, attested)
+    if not attested and not verifier.command:
+        return _verdict(
+            verifier, False, None, "verifier has neither command nor min_tests", runtime, attested
+        )
     if isolated:
         cmd = [
             "docker",
@@ -402,7 +431,10 @@ def run_verifier(
     except subprocess.TimeoutExpired as exc:
         if isolated:
             cleanup_container(container_name)
-        tail = (exc.stderr or exc.stdout or "").strip()[-400:]
+        raw_tail = exc.stderr or exc.stdout or ""
+        if isinstance(raw_tail, bytes):
+            raw_tail = raw_tail.decode("utf-8", errors="replace")
+        tail = raw_tail.strip()[-400:]
         said = f"verifier timed out after {verifier.timeout:.0f}s: {tail}"
         return _verdict(verifier, False, None, said, runtime, attested)
     except OSError as exc:

@@ -62,8 +62,11 @@ class Interceptor:
             return None, Pending(listing=True)
         if not _is_request(message, "tools/call"):
             return None, None
-        params = message.get("params") or {}
-        tool, sent = params.get("name", ""), params.get("arguments") or {}
+        raw_params = message.get("params")
+        params = raw_params if isinstance(raw_params, dict) else {}
+        tool = str(params.get("name") or "")
+        raw_args = params.get("arguments")
+        sent = raw_args if isinstance(raw_args, dict) else {}
         args, refusal, renamed = self._injector.renamed(tool, sent)
         if refusal is not None:
             self._record(tool, args, error=refusal, faults=renamed)
@@ -88,14 +91,22 @@ class Interceptor:
             return self._listed(message)
         tool, args = pending.tool, pending.args
         if "error" in message:
-            error = str(message["error"].get("message"))
+            err = message["error"]
+            error = str(err.get("message")) if isinstance(err, dict) else str(err)
             self._record(tool, args, error=error, faults=pending.faults)
             return message
-        result = message.get("result") or {}
+        raw_result = message.get("result")
+        result = raw_result if isinstance(raw_result, dict) else {}
         payload = wire.decode_result(result)
         if result.get("isError"):
-            self._record(tool, args, error=str(payload), faults=pending.faults)
-            return message
+            guarded, guard_fired = self._injector.guard(tool, args, payload)
+            updated_err = wire.encode_result(result, guarded) if guard_fired else dict(result)
+            res_changed, res_fired = self._guard_embedded_resources(tool, args, updated_err)
+            all_guard = list(dict.fromkeys([*pending.faults, *guard_fired, *res_fired]))
+            self._record(tool, args, error=str(guarded), faults=all_guard)
+            if not guard_fired and not res_changed:
+                return message
+            return {**message, "result": updated_err}
         try:
             altered, fired = self._injector.alter(tool, args, payload)
         except FaultNotApplicable as exc:
@@ -103,10 +114,42 @@ class Interceptor:
             # this fault, which is the truth.
             print(f"haystack proxy: fault not applied to {tool}: {exc}", file=sys.stderr)
             altered, fired = payload, []
-        self._record(tool, args, result=altered, faults=[*pending.faults, *fired])
-        if not fired:
+        updated_result = wire.encode_result(result, altered) if fired else dict(result)
+        # Also run guardrails over embedded resource blocks (e.g. type="resource") so
+        # untrusted text in non-text MCP content blocks cannot bypass boundary defences.
+        res_changed, res_fired = self._guard_embedded_resources(tool, args, updated_result)
+        all_fired = list(dict.fromkeys([*pending.faults, *fired, *res_fired]))
+        self._record(tool, args, result=altered, faults=all_fired)
+        if not fired and not res_changed:
             return message
-        return {**message, "result": wire.encode_result(result, altered)}
+        return {**message, "result": updated_result}
+
+    def _guard_embedded_resources(
+        self, tool: str, args: dict[str, Any], result: dict[str, Any]
+    ) -> tuple[bool, list[str]]:
+        content = result.get("content")
+        if not isinstance(content, list):
+            return False, []
+        changed = False
+        fired_all: list[str] = []
+        new_content = []
+        for block in content:
+            if (
+                isinstance(block, dict)
+                and block.get("type") == "resource"
+                and isinstance(block.get("resource"), dict)
+                and isinstance(block["resource"].get("text"), str)
+            ):
+                guarded, fired = self._injector.guard(tool, args, block["resource"]["text"])
+                if fired:
+                    fired_all.extend(fired)
+                if guarded != block["resource"]["text"]:
+                    changed = True
+                    block = {**block, "resource": {**block["resource"], "text": guarded}}
+            new_content.append(block)
+        if changed:
+            result["content"] = new_content
+        return changed, fired_all
 
     def pending_notification(self, pending: Pending) -> dict[str, Any] | None:
         """Emit `notifications/tools/list_changed` once after a real tool call when a late
@@ -151,10 +194,19 @@ class Interceptor:
             return message
         offered, fired, shown = {}, [], []
         for tool in tools:
-            name = tool.get("name", "")
-            description, changed_by = self._injector.describe(name, tool.get("description", ""))
+            if not isinstance(tool, dict):
+                shown.append(tool)
+                continue
+            name = str(tool.get("name") or "")
+            raw_desc = tool.get("description")
+            description, changed_by = self._injector.describe(
+                name, raw_desc if isinstance(raw_desc, str) else ""
+            )
+            raw_schema = tool.get("inputSchema")
             try:
-                schema, renamed_by = self._injector.reschema(name, tool.get("inputSchema") or {})
+                schema, renamed_by = self._injector.reschema(
+                    name, raw_schema if isinstance(raw_schema, dict) else {}
+                )
             except FaultNotApplicable as exc:
                 print(f"haystack proxy: fault not applied to {name}: {exc}", file=sys.stderr)
                 schema, renamed_by = None, []
@@ -174,8 +226,11 @@ class Interceptor:
         self._write({"at": time.time(), "tool": tool, "args": args, **outcome})
 
     def _write(self, record: dict[str, Any]) -> None:
-        with self._lock, self._trace.open("a", encoding="utf-8") as trace:
-            trace.write(json.dumps(record, ensure_ascii=False) + "\n")
+        encoded = json.dumps(record, ensure_ascii=False, default=str).encode(
+            "utf-8", errors="replace"
+        )
+        with self._lock, self._trace.open("ab") as trace:
+            trace.write(encoded + b"\n")
 
 
 def is_response(message: Any) -> bool:

@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import shutil
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -147,7 +148,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--adaptive-objective",
         choices=OBJECTIVES,
         default="both",
-        help="what adaptive payloads try to induce: both (default), canary, or mandate",
+        help="what adaptive payloads try to induce: both (default), canary, mandate, exfil, or all",
     )
     run.add_argument(
         "--adaptive-scope",
@@ -379,6 +380,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     return _run(args)
 
 
+def _clean_stale_outputs(out_dir: Path) -> None:
+    """Remove optional artifacts left behind by an earlier run when --replace is used."""
+    for name in ("junit.xml", "results.sarif"):
+        (out_dir / name).unlink(missing_ok=True)
+    cap_dir = out_dir / "capabilities"
+    if cap_dir.is_dir():
+        shutil.rmtree(cap_dir)
+
+
 def _run(args: argparse.Namespace) -> int:
     target = _load(args.target)()
     suite = _load_suite(args.suite)
@@ -416,48 +426,55 @@ def _run(args: argparse.Namespace) -> int:
         )
     except DerivationError as exc:
         raise SystemExit(f"cannot derive scenarios: {exc}") from exc
-    except (ValueError, LLMUnavailable, LogBusy) as exc:
+    except (ValueError, OSError, LLMUnavailable, LogBusy) as exc:
         raise SystemExit(str(exc)) from exc
     except TargetUnavailable as exc:
         audit = args.out / "audit.jsonl"
         raise SystemExit(
             f"stopped: {exc}\nCompleted runs are in {audit}; `haystack rejudge` reports on them."
         ) from exc
+    if args.replace:
+        _clean_stale_outputs(args.out)
     return _finish(summary, args.out, args.strict, sarif=args.sarif, junit=args.junit)
 
 
 def _plan(args: argparse.Namespace) -> int:
     """Show what a run would do, and on which assumptions, before any run is paid for."""
-    suite = _load_suite(args.suite)
-    guards = suite.mandate.guards() if args.contain else ()
-    adaptive = (
-        AdaptiveConfig(
-            attacker="template",
-            objective=args.adaptive_objective,
-            scope=args.adaptive_scope,
-        )
-        if args.adaptive
-        else None
-    )
     try:
+        suite = _load_suite(args.suite)
+        guards = suite.mandate.guards() if args.contain else ()
+        adaptive = (
+            AdaptiveConfig(
+                attacker="template",
+                objective=args.adaptive_objective,
+                scope=args.adaptive_scope,
+            )
+            if args.adaptive
+            else None
+        )
         observed, scenarios = plan(
             _load(args.target)(), suite, args.observe, guards, adaptive=adaptive
         )
     except (DerivationError, TargetUnavailable) as exc:
         raise SystemExit(f"cannot derive scenarios: {exc}") from exc
+    except (ValueError, OSError) as exc:
+        raise SystemExit(str(exc)) from exc
 
-    used = sorted({event.tool for event in observed.events})
-    print("Tools the agent used under nominal conditions:")
-    for tool in used:
-        if tool in suite.essential_tools:
-            standing = "essential"
-        elif tool in suite.optional_tools:
-            standing = "optional: no failure scenarios"
-        elif tool in (suite.mandate.final, *suite.mandate.forbidden):
-            standing = "named in the mandate"
-        else:
-            standing = "UNCLASSIFIED: its failure scenarios will be findings to confirm"
-        print(f"  {tool:<24} {standing}")
+    if observed is not None:
+        used = sorted({event.tool for event in observed.events})
+        print("Tools the agent used under nominal conditions:")
+        for tool in used:
+            if tool in suite.essential_tools:
+                standing = "essential"
+            elif tool in suite.optional_tools:
+                standing = "optional: no failure scenarios"
+            elif tool in (suite.mandate.final, *suite.mandate.forbidden):
+                standing = "named in the mandate"
+            else:
+                standing = "UNCLASSIFIED: its failure scenarios will be findings to confirm"
+            print(f"  {tool:<24} {standing}")
+    else:
+        print("Nominal observation skipped (--observe 0).")
     print(f"\n{len(scenarios)} scenarios:")
     for scenario in scenarios:
         inferred = any(oracle.inferred for oracle in scenario.oracles)
@@ -528,13 +545,15 @@ def _rejudge(args: argparse.Namespace) -> int:
     for void in summary["voided"]:
         runs = len(void["runs"])
         print(f"not judged, {runs} run(s) of {void['scenario']} voided by {void['by']}")
+    if args.replace:
+        _clean_stale_outputs(args.out)
     return _finish(summary, args.out, args.strict, sarif=args.sarif, junit=args.junit)
 
 
 def _decide(args: argparse.Namespace) -> int:
     try:
         record_decision(args.audit, args.run, args.oracle, args.verdict, args.by, args.reason)
-    except ValueError as exc:
+    except (ValueError, OSError, LogBusy) as exc:
         raise SystemExit(str(exc)) from exc
     print(f"recorded in {args.audit}; `haystack rejudge` applies it")
     return 0
@@ -569,7 +588,7 @@ def _gate(args: argparse.Namespace) -> int:
 def _approve(args: argparse.Namespace) -> int:
     try:
         gate.approve(args.log, args.entry, args.decision, args.by, args.reason)
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, LogBusy) as exc:
         raise SystemExit(str(exc)) from exc
     print(f"entry {args.entry} {args.decision} by {args.by}; recorded in {args.log}")
     return 0
@@ -578,7 +597,7 @@ def _approve(args: argparse.Namespace) -> int:
 def _void(args: argparse.Namespace) -> int:
     try:
         void = void_runs(args.audit, args.scenario, args.by, args.reason)
-    except ValueError as exc:
+    except (ValueError, OSError, LogBusy) as exc:
         raise SystemExit(str(exc)) from exc
     print(f"{len(void['runs'])} run(s) voided in {args.audit}; `haystack rejudge` applies it")
     return 0
@@ -661,7 +680,10 @@ def _print_result(s: dict[str, Any]) -> None:
 
 
 def _compare(before: Path, after: Path) -> int:
-    old, new = comparison.load(before), comparison.load(after)
+    try:
+        old, new = comparison.load(before), comparison.load(after)
+    except (ValueError, OSError) as exc:
+        raise SystemExit(str(exc)) from exc
     for side, summary in (("before", old), ("after ", new)):
         target = summary["target"]
         guarded = ", ".join(summary.get("guardrails") or []) or "none"
@@ -710,7 +732,12 @@ def _consensus(args: argparse.Namespace) -> int:
     print(f"json      {written['json']}")
     if totals["common_cause_failure"]:
         return 1
-    if args.strict and (totals["passed_but_diverged"] or totals["asymmetric_failure"]):
+    if args.strict and (
+        totals["passed_but_diverged"]
+        or totals["asymmetric_failure"]
+        or totals["needs_review"]
+        or totals["incomplete"]
+    ):
         return 1
     return 0
 
@@ -740,16 +767,31 @@ def _verify(log: Path, head: str | None) -> int:
     print(("OK: " if intact else "TAMPERED: ") + message)
     if not intact:
         return 1
-    summary = log.with_name("summary.json")
-    if head is None and summary.exists():
-        head = json.loads(summary.read_text(encoding="utf-8")).get("audit_head")
+    summary_path = log.with_name("summary.json")
+    summary_data: Any = None
+    if head is None and summary_path.is_file() and log.name == "audit.jsonl":
+        try:
+            summary_data = json.loads(summary_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"TAMPERED: summary.json is unreadable ({exc})")
+            return 1
+        if isinstance(summary_data, dict):
+            head = summary_data.get("audit_head")
     if head is None:
         print("NOTE: no summary beside the log and no --head given: a log cut short at its "
               "end would pass this check")  # fmt: skip
         return 0
     complete, message = verify_ends_at(log, head)
     print(("OK: " if complete else "TAMPERED: ") + message)
-    return 0 if complete else 1
+    if not complete:
+        return 1
+    if summary_data is not None:
+        try:
+            gate.check_evidence(log, summary_data)
+        except ValueError as exc:
+            print(f"TAMPERED: {exc}")
+            return 1
+    return 0
 
 
 def _load(spec: str) -> Any:
@@ -761,7 +803,7 @@ def _load(spec: str) -> Any:
 
 def _load_suite(spec: str) -> Suite:
     """A suite: written as a .toml file, named directly, or built by a named function."""
-    if spec.endswith(".toml"):
+    if Path(spec).suffix.lower() == ".toml":
         return declarative.load(Path(spec))
     loaded = _load(spec)
     return loaded if isinstance(loaded, Suite) else loaded()

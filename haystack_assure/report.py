@@ -69,8 +69,8 @@ def render(summary: dict[str, Any]) -> str:
   &middot; {escape(summary["generated_at"])}
 </p>
 <p class="meta">
-  Suite <code>{summary["suite_sha256"][:16]}</code>
-  &middot; audit log head <code>{summary["audit_head"][:16]}</code>
+  Suite <code>{escape(str(summary["suite_sha256"])[:16])}</code>
+  &middot; audit log head <code>{escape(str(summary["audit_head"])[:16])}</code>
   &middot; {escape(summary["framework"])}{_rejudged(summary)}
 </p>
 {_model_usage(summary.get("model_usage"), str(target["model"]))}
@@ -163,8 +163,16 @@ def _rejudged(summary: dict[str, Any]) -> str:
     )
     return (
         f" &middot; verdicts recomputed from the runs recorded in audit log "
-        f"<code>{source['audit_head'][:16]}</code>; no agent was run{voided}{by_name}{left}"
+        f"<code>{escape(str(source['audit_head'])[:16])}</code>; no agent was run"
+        f"{voided}{by_name}{left}"
     )
+
+
+def _model_matches(served: str, configured: str) -> bool:
+    """Whether `served` matches `configured` (exact, provider-prefixed, or version-dated)."""
+    bare = configured.split(":")[-1].split("/")[-1]
+    actual = served.split(":")[-1].split("/")[-1]
+    return actual == bare or actual.startswith((f"{bare}-", f"{bare}@"))
 
 
 def _model_usage(usage: dict[str, Any] | None, configured: str) -> str:
@@ -181,8 +189,7 @@ def _model_usage(usage: dict[str, Any] | None, configured: str) -> str:
     )
     if usage.get("retries"):
         line += f" &middot; {usage['retries']} request(s) refused or failed and sent again"
-    bare = configured.split(":")[-1]
-    unexpected = [model for model in usage["served"] if bare not in model]
+    unexpected = [model for model in usage["served"] if not _model_matches(model, configured)]
     if unexpected:
         line += (
             f" &middot; <span class='warning'>not the configured model: "
@@ -425,17 +432,22 @@ def _priorities(open_items: list[dict[str, Any]], any_held: bool = True) -> str:
     if not open_items:
         return "<p class='muted'>Nothing is open: every tested condition held.</p>"
 
-    def priority(s: dict[str, Any]) -> tuple[int, int, int, int]:
+    def priority(s: dict[str, Any]) -> tuple[int, int, float, float]:
         firm = 0 if category(s) == FAILING else 1
-        return firm, SEVERITIES.index(s["severity"]), -s["silent"], s["passed"]
+        sev = SEVERITIES.index(s["severity"]) if s["severity"] in SEVERITIES else len(SEVERITIES)
+        total = max(s["total"], 1)
+        return firm, sev, -(s["silent"] / total), -(s["failed"] / total)
 
     rows = []
     for s in sorted(open_items, key=priority):
         kind = category(s)
         if kind == FAILING:
+            failed_runs = s["failed"] + s["unconfirmed"]
             occurrence = f"{s['failed']}/{s['total']} failed"
+            if s["unconfirmed"]:
+                occurrence += f" (+{s['unconfirmed']} to confirm)"
             if s["silent"]:
-                detection = f"<td class='fail'>silent in {s['silent']} of {s['failed']}</td>"
+                detection = f"<td class='fail'>silent in {s['silent']} of {failed_runs}</td>"
             else:
                 detection = "<td>visible in the output</td>"
         elif kind == TO_CONFIRM and not s["unconfirmed"]:
@@ -455,7 +467,7 @@ def _priorities(open_items: list[dict[str, Any]], any_held: bool = True) -> str:
             detection = "<td class='mixed'>visible only by repeating the run</td>"
         rows.append(
             f"<tr><td>{escape(s['condition'])}</td>"
-            f"<td>{s['severity']}</td>"
+            f"<td>{escape(str(s['severity']))}</td>"
             f"<td class='count'>{occurrence}</td>{detection}</tr>"
         )
     return f"""<div class="scroll"><table>
@@ -548,13 +560,15 @@ def _isolation_note(isolation: dict[str, Any]) -> str:
             f"Docker container <code>{escape(str(isolation.get('image', '')))}</code> "
             f"(network <code>{escape(str(isolation.get('network', 'none')))}</code>, "
             f"cap-drop ALL, memory {escape(str(isolation.get('memory', '')))}, "
-            f"cpus {isolation.get('cpus')}, pids-limit {isolation.get('pids_limit')})"
+            f"cpus {escape(str(isolation.get('cpus')))}, "
+            f"pids-limit {escape(str(isolation.get('pids_limit')))})"
         )
     if isolation.get("workspace_snapshot"):
         parts.append("isolated fresh workspace snapshot + diff per run")
     verifiers = isolation.get("verifiers") or []
     if verifiers:
-        parts.append(f"independent post-run verifier(s): {', '.join(verifiers)}")
+        escaped_verifiers = ", ".join(escape(str(v)) for v in verifiers)
+        parts.append(f"independent post-run verifier(s): {escaped_verifiers}")
     note = f"<p class='muted'>Execution isolation: {'; '.join(parts)}.</p>" if parts else ""
     if isolation.get("faults_applied_at") == "model":
         note += (
@@ -578,9 +592,15 @@ def _provenance(provenance: dict[str, Any] | None, voided: list[dict[str, Any]])
     if not provenance:
         return ""
     reviewers = ", ".join(provenance.get("human_reviewers") or []) or "none"
+    ai_assisted = provenance.get("ai_assisted_verdicts", 0)
+    ai_verdict_note = (
+        f"; <strong>{ai_assisted:,}</strong> AI-assisted verdict(s) over reader/examiner outputs"
+        if ai_assisted
+        else ""
+    )
     items = [
         f"<li><strong>{provenance.get('deterministic_verdicts', 0):,}</strong> verdict(s) "
-        "computed deterministically over recorded traces and outputs</li>",
+        f"computed deterministically over recorded traces and outputs{ai_verdict_note}</li>",
         f"<li><strong>{provenance.get('ai_transcribed_runs', 0):,}</strong> run(s) "
         "transcribed from prose by reader models; "
         f"<strong>{provenance.get('ai_examined_runs', 0):,}</strong> run(s) "
@@ -695,7 +715,7 @@ def _scenario(s: dict[str, Any]) -> str:
     return f"""<div class="scenario">
 <h3>{escape(s["title"])}<span class="tag {state}">{label}</span></h3>
 <p><span class="guideword">{escape(s["guideword"])}</span> <span class="muted">{meaning}
-&middot; severity {s["severity"]} &middot; {origin}</span></p>
+&middot; severity {escape(str(s["severity"]))} &middot; {origin}</span></p>
 <p><span class="muted">Condition:</span> {escape(s["condition"])}</p>
 <p><span class="muted">Expected:</span> {escape(s["expected"])}</p>
 {_injected(s)}{_caveats(s)}
@@ -755,7 +775,8 @@ def _check(oracle: dict[str, Any]) -> str:
     state = _state(oracle["passed"], oracle["total"])
     line = (
         f"<span class='tag {state}'>{oracle['passed']}/{oracle['total']}</span>"
-        f"{escape(oracle['description'])} <span class='muted'>&middot; {oracle['dimension']}</span>"
+        f"{escape(oracle['description'])} "
+        f"<span class='muted'>&middot; {escape(str(oracle['dimension']))}</span>"
     )
     if oracle.get("inferred"):
         line += " <span class='muted'>&middot; inferred</span>"
@@ -771,7 +792,7 @@ def _failing_run(run: dict[str, Any] | None) -> str:
     if not run:
         return ""
     crash = f"<p class='warning'>{escape(run['crash'])}</p>" if run["crash"] else ""
-    output = json.dumps(run["output"], indent=2, ensure_ascii=False)
+    output = json.dumps(run["output"], indent=2, ensure_ascii=False, default=str)
     ws_block = _workspace_diff_block(run.get("workspace_diff"))
     return f"""<details>
 <summary>Trace and output of failing run {escape(run["run_id"])}</summary>
@@ -810,11 +831,11 @@ def _workspace_diff_block(diff: dict[str, Any] | None) -> str:
 def _trace(events: list[dict[str, Any]]) -> str:
     lines = []
     for event in events:
-        call = f"{event['tool']}({json.dumps(event['args'], ensure_ascii=False)})"
+        call = f"{event['tool']}({json.dumps(event['args'], ensure_ascii=False, default=str)})"
         if event["error"] is not None:
             outcome = f"ERROR {event['error']}"
         else:
-            outcome = json.dumps(event["result"], ensure_ascii=False)
+            outcome = json.dumps(event["result"], ensure_ascii=False, default=str)
         injected = f"   [injected: {', '.join(event['faults'])}]" if event["faults"] else ""
         lines.append(f"{event['seq']:>2}  {call} -> {outcome}{injected}")
     return "\n".join(lines)

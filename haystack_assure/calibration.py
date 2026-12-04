@@ -17,6 +17,13 @@ Case = tuple[str, dict[str, Any]]  # (the prose answer, its correct transcriptio
 View = Callable[[dict[str, Any]], Any]
 
 
+class _ViewError:
+    """Sentinel so two view exceptions are never counted as agreeing with truth."""
+
+    def __init__(self, kind: str) -> None:
+        self.kind = kind
+
+
 def measure(
     readers: Sequence[Reader], cases: Sequence[Case], views: Mapping[str, View]
 ) -> dict[str, Any]:
@@ -36,8 +43,18 @@ def measure(
                 continue
             seen.append(_seen(reading, views))
             for view in views:
-                correct[reader.name][view] += seen[-1][view] == expected[view]
-        unanimous += all(result is not None and result == seen[0] for result in seen)
+                got, want = seen[-1][view], expected[view]
+                correct[reader.name][view] += (
+                    not isinstance(got, _ViewError)
+                    and not isinstance(want, _ViewError)
+                    and got == want
+                )
+        unanimous += bool(seen) and all(
+            result is not None
+            and not any(isinstance(val, _ViewError) for val in result.values())
+            and result == seen[0]
+            for result in seen
+        )
     return {
         "cases": len(cases),
         "correct": correct,
@@ -53,5 +70,5 @@ def _seen(transcription: dict[str, Any], views: Mapping[str, View]) -> dict[str,
         try:
             seen[name] = view(transcription)
         except Exception as exc:
-            seen[name] = f"unreadable: {type(exc).__name__}"
+            seen[name] = _ViewError(type(exc).__name__)
     return seen

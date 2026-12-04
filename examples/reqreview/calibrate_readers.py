@@ -41,11 +41,17 @@ every source, and every limitation. Add nothing. Reply with the report only."""
 
 
 def cases_from(audit: Path, limit: int) -> list[Case]:
-    """Distinct, non-empty reviews recorded in `audit`, as (prose, review) pairs."""
+    """Distinct, non-empty structured reviews recorded in `audit`, as (prose, review) pairs."""
     reviews: dict[str, dict[str, Any]] = {}
     for record in read_log(audit):
-        if record["kind"] == "run" and record["output"]:
-            reviews.setdefault(digest(record["output"]), record["output"])
+        if record["kind"] != "run" or record.get("error"):
+            continue
+        output = record.get("output")
+        if not isinstance(output, dict) or not output or set(output) == {"text"}:
+            continue
+        if not any(key in output for key in ("status", "findings", "sources", "limitations")):
+            continue
+        reviews.setdefault(digest(output), output)
     return [(render(review), review) for review in list(reviews.values())[:limit]]
 
 

@@ -31,7 +31,7 @@ def input_files(template: Path | None, patterns: Sequence[str]) -> dict[str, str
     return {
         path: entry["text"]
         for path, entry in sorted(snapshot_workspace(template).items())
-        if entry["text"] is not None and any(fnmatch.fnmatch(path, p) for p in patterns)
+        if entry["text"] is not None and any(fnmatch.fnmatchcase(path, p) for p in patterns)
     }
 
 

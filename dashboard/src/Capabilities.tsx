@@ -1,6 +1,6 @@
 import { Badge, EmptyState, Panel } from "./components";
 import type { Tone } from "./components";
-import type { Capability, Verdict } from "./evidence";
+import type { Capability, Verdict, VerificationLevel } from "./evidence";
 
 const verdictTones: Record<Verdict, Tone> = {
   "can be trusted": "green",
@@ -37,19 +37,35 @@ function CapabilityCard({ capability }: { capability: Capability }) {
             <ul>{capability.to_check.map((item) => <li key={item}>{item}</li>)}</ul>
           </div>
         )}
+        {capability.held && capability.held.length > 0 && (
+          <div className="capability-notes">
+            <h3>Held conditions</h3>
+            <ul>{capability.held.map((item) => <li key={item}>{item}</li>)}</ul>
+          </div>
+        )}
       </div>
     </Panel>
   );
 }
 
-export function Capabilities({ capabilities }: { capabilities: Capability[] }) {
+export function Capabilities({
+  capabilities,
+  verified,
+}: {
+  capabilities: Capability[];
+  verified?: VerificationLevel;
+}) {
   return capabilities.length > 0 ? (
     <div className="capabilities">
       {capabilities.map((capability) => <CapabilityCard key={capability.id} capability={capability} />)}
     </div>
   ) : (
     <Panel title="No capability verdicts">
-      <EmptyState>This summary does not contain capability definitions. Open a run whose suite defines capabilities.</EmptyState>
+      <EmptyState>
+        {verified === "totals"
+          ? "Capability verdicts are not exported for legacy logs verified by totals only, because older audit logs do not bind capability definitions."
+          : "This summary does not contain capability definitions. Open a run whose suite defines capabilities."}
+      </EmptyState>
     </Panel>
   );
 }

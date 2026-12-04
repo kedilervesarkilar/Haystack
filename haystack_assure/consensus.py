@@ -21,7 +21,7 @@ from importlib import resources
 from pathlib import Path
 from typing import Any
 
-from .audit import digest, read_log
+from .audit import digest, read_verified_log
 from .compare import load as load_summary
 from .runner import FAILING, HELD, IN_DISPUTE, NOT_TESTED, TO_CONFIRM, VARIED, category
 
@@ -64,6 +64,13 @@ def analyze(run_dirs: Sequence[Path]) -> dict[str, Any]:
         for row in rows
         if row["state"] in (PASSED_DIVERGED, ASYMMETRIC_FAILURE, COMMON_CAUSE, NEEDS_REVIEW)
     ]
+    warnings: list[str] = []
+    suite_hashes = {m["summary"].get("suite_sha256") for m in members}
+    if len(suite_hashes) > 1:
+        warnings.append(
+            "members were run against different suite versions (suite_sha256 differs); "
+            "verify that shared scenario conditions are truly comparable"
+        )
     return {
         "members": [
             {
@@ -77,6 +84,7 @@ def analyze(run_dirs: Sequence[Path]) -> dict[str, Any]:
             }
             for m in members
         ],
+        "warnings": warnings,
         "totals": {
             "scenarios": len(rows),
             "unanimous_agreed": counts[UNANIMOUS_AGREED],
@@ -133,12 +141,16 @@ def _load_member(path: Path) -> dict[str, Any]:
 
 def _modal_outcomes(audit: Path) -> dict[str, tuple[str, Any]]:
     """For each scenario in `audit`, return `(digest, outcome_value)` of its modal outcome."""
+    records = read_verified_log(audit)
+    voided = {r["scenario"] for r in records if r.get("kind") == "void"}
     buckets: dict[str, Counter[str]] = {}
     samples: dict[tuple[str, str], Any] = {}
-    for record in read_log(audit):
+    for record in records:
         if record.get("kind") != "run" or not record.get("exercised"):
             continue
         sid = record["scenario"]
+        if sid in voided:
+            continue
         out = record.get("outcome")
         if out is None:
             continue
@@ -210,8 +222,14 @@ def _compare_scenario(sid: str, members: list[dict[str, Any]]) -> dict[str, Any]
         reason = "at least one model has disputed or unconfirmed verdicts"
     else:
         hashes = {e["modal_hash"] for e in entries if e["modal_hash"] is not None}
+        all_have_outcomes = all(e["modal_hash"] is not None for e in entries)
         all_consistent = all(cat == HELD for cat in cats)
-        if len(hashes) <= 1 and all_consistent:
+        if not all_have_outcomes:
+            state = NEEDS_REVIEW
+            reason = (
+                "every model held, but comparable outcomes were not recorded for every member"
+            )
+        elif len(hashes) == 1 and all_consistent:
             state = UNANIMOUS_AGREED
             reason = "every model held with the same conclusion"
         elif len(hashes) > 1:
@@ -221,10 +239,20 @@ def _compare_scenario(sid: str, members: list[dict[str, Any]]) -> dict[str, Any]
             state = PASSED_DIVERGED
             reason = "every model passed, but at least one varied across repetitions"
 
+    silent_hashes = {
+        e["modal_hash"] for e in entries if e["silent"] > 0 and e["modal_hash"] is not None
+    }
+    passing_hashes = {
+        e["modal_hash"]
+        for e in entries
+        if e["category"] in (HELD, VARIED) and e["modal_hash"] is not None
+    }
+    outcomes_differ = not (len(silent_hashes) == 1 and silent_hashes == passing_hashes)
     silent_caught = (
         state == ASYMMETRIC_FAILURE
         and any(e["silent"] > 0 for e in entries)
         and any(e["category"] in (HELD, VARIED) for e in entries)
+        and outcomes_differ
     )
     return {
         "id": sid,
@@ -239,6 +267,10 @@ def _compare_scenario(sid: str, members: list[dict[str, Any]]) -> dict[str, Any]
     }
 
 
+def _md_cell(text: Any) -> str:
+    return " ".join(str(text).replace("|", "\\|").splitlines())
+
+
 def render_markdown(result: dict[str, Any]) -> str:
     totals = result["totals"]
     lines = [
@@ -251,6 +283,8 @@ def render_markdown(result: dict[str, Any]) -> str:
             f"- **{member['label']}** (`{member['target']['name']}`, "
             f"audit `{member['audit_head'][:12]}`)"
         )
+    for warning in result.get("warnings") or []:
+        lines.append(f"\n> Warning: {warning}")
     lines += [
         "",
         "## Summary",
@@ -265,7 +299,9 @@ def render_markdown(result: dict[str, Any]) -> str:
         "",
         "## Scenario matrix",
         "",
-        "| Scenario | Consensus | " + " | ".join(m["label"] for m in result["members"]) + " |",
+        "| Scenario | Consensus | "
+        + " | ".join(_md_cell(m["label"]) for m in result["members"])
+        + " |",
         "|---|---|" + "|".join("---" for _ in result["members"]) + "|",
     ]
     for row in result["scenarios"]:
@@ -277,9 +313,10 @@ def render_markdown(result: dict[str, Any]) -> str:
                 tally = f"{entry['passed']}/{entry['total']} ({entry['category']})"
                 if entry["silent"]:
                     tally += f", {entry['silent']} silent"
-                cells.append(tally)
+                cells.append(_md_cell(tally))
         lines.append(
-            f"| `[{row['guideword']}]` {row['title']} | {row['state']} | "
+            f"| `[{_md_cell(row['guideword'])}]` {_md_cell(row['title'])}"
+            f" | {_md_cell(row['state'])} | "
             + " | ".join(cells)
             + " |"
         )
@@ -298,6 +335,9 @@ def render_html(result: dict[str, Any]) -> str:
     css = resources.files(__package__).joinpath("report.css").read_text(encoding="utf-8")
     totals = result["totals"]
     member_headers = "".join(f"<th>{escape(m['label'])}</th>" for m in result["members"])
+    warnings_html = "".join(
+        f"<p class='warning'>{escape(w)}</p>" for w in result.get("warnings") or []
+    )
     rows = []
     for row in result["scenarios"]:
         cls, label = _STATE_TAG[row["state"]]
@@ -320,6 +360,18 @@ def render_html(result: dict[str, Any]) -> str:
             )
         rows.append(f"<tr>{''.join(cells)}</tr>")
 
+    review_items = "".join(
+        f"<li><strong><code>{escape(item['id'])}</code></strong> "
+        f"({escape(item['state'])}, severity {escape(item['severity'])}): "
+        f"{escape(item['reason'])}</li>"
+        for item in result.get("review_queue") or []
+    )
+    review_section = (
+        f"<h2>Targeted human review queue</h2><div class='card'><ul>{review_items}</ul></div>"
+        if review_items
+        else ""
+    )
+
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -334,6 +386,7 @@ def render_html(result: dict[str, Any]) -> str:
 <h1>Cross-model N-version consensus</h1>
 <p class="meta">Diverse redundancy across {len(result["members"])} runs &middot;
 {totals["scenarios"]} scenarios</p>
+{warnings_html}
 <div class="card">
 <ul>
   <li>Unanimous agreed: <strong>{totals["unanimous_agreed"]}</strong></li>
@@ -342,6 +395,8 @@ def render_html(result: dict[str, Any]) -> str:
       ({totals["silent_failures_caught_by_diversity"]} silent failure(s) caught by diversity)</li>
   <li>Common-cause failures (all models failed):
       <strong>{totals["common_cause_failure"]}</strong></li>
+  <li>Needs human review: <strong>{totals["needs_review"]}</strong></li>
+  <li>Incomplete / not tested in all: <strong>{totals["incomplete"]}</strong></li>
 </ul>
 </div>
 <h2>Scenario matrix</h2>
@@ -349,6 +404,7 @@ def render_html(result: dict[str, Any]) -> str:
 <tr><th>Scenario</th><th>Consensus</th>{member_headers}</tr>
 {"".join(rows)}
 </table></div>
+{review_section}
 </main>
 </body>
 </html>

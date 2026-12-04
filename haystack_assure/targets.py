@@ -11,6 +11,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -247,7 +248,9 @@ class CommandTarget:
         """
         if any(not isinstance(server, str) for server in self.servers.values()):
             return "agent"
-        return "harness"
+        if self.servers or self.model_upstream:
+            return "harness"
+        return "none"
 
     def execute(self, task: str, faults: Sequence[Fault]) -> Execution:
         reason = ""
@@ -374,14 +377,26 @@ class CommandTarget:
                 crash = f"the record of its tool calls holds {unreadable} unreadable line(s)"
             usage = _usage(usage_file)
             if recorder and recorder.usage["calls"]:
-                # What the provider said outranks nothing, not the agent's own account.
-                usage = usage or recorder.usage
+                # Harness-recorded provider usage always outranks an agent-writable usage file.
+                usage = recorder.usage
+                rebuilt = recorder.trace()
                 if not trace.events:
                     # Nothing passed through MCP: the agent's tools are its own. Their
                     # use is read from the conversation it had with its model.
-                    rebuilt = recorder.trace()
                     rebuilt.listings = trace.listings or rebuilt.listings
                     trace = rebuilt
+                elif rebuilt.events:
+                    # Hybrid agent: preserve built-in tool calls that never passed through MCP.
+                    mcp_tools = set(trace.offered()) | {event.tool for event in trace.events}
+                    for event in rebuilt.events:
+                        if event.tool not in mcp_tools:
+                            trace.add(
+                                event.tool,
+                                event.args,
+                                result=event.result,
+                                error=event.error,
+                                faults=event.faults,
+                            )
             workspace_diff: dict[str, Any] | None = None
             if workspace_host is not None and pre_snapshot is not None:
                 post_snapshot = snapshot_workspace(workspace_host)
@@ -465,6 +480,7 @@ class CommandTarget:
             haystack_root=_PACKAGE_ROOT,
             extra_env=variables,
             config_host=config_host,
+            hide_paths=[v.extra_files for v in self.verifiers if v.extra_files is not None],
         )
         try:
             done = subprocess.run(
@@ -478,7 +494,8 @@ class CommandTarget:
             )
         except subprocess.TimeoutExpired as exc:
             cleanup_container(container_name)
-            said = (exc.stderr or "").strip().splitlines()[-1:]
+            stderr_text = _decode_stream(exc.stderr)
+            said = stderr_text.strip().splitlines()[-1:]
             detail = f"; its last error output: {said[0]}" if said else ""
             return "", f"no result after {self.timeout:.0f} s{detail}", None
         except OSError as exc:
@@ -493,26 +510,37 @@ class CommandTarget:
     ) -> tuple[str, str | None, int | None]:
         """Run the agent with `variables` added to its environment. Returns its stdout,
         why it did not exit cleanly if so, and its exit code if it ran to an exit."""
+        resolved_argv = _resolve_command(argv)
+        popen_kwargs: dict[str, Any] = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "cwd": cwd if cwd is not None else self.cwd,
+            "env": {**os.environ, "PYTHONPATH": _python_path(), **variables},
+        }
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         try:
-            done = subprocess.run(
-                argv,
-                capture_output=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=self.timeout,
-                cwd=cwd if cwd is not None else self.cwd,
-                env={**os.environ, "PYTHONPATH": _python_path(), **variables},
-            )
-        except subprocess.TimeoutExpired as exc:
-            said = (exc.stderr or "").strip().splitlines()[-1:]
-            detail = f"; its last error output: {said[0]}" if said else ""
-            return "", f"no result after {self.timeout:.0f} s{detail}", None
+            proc = subprocess.Popen(resolved_argv, **popen_kwargs)
         except OSError as exc:
             return "", f"could not start {argv[0]!r}: {exc}", None
-        if done.returncode != 0:
-            detail = done.stderr.strip().splitlines()[-1:] or ["no error output"]
-            return done.stdout, f"exit code {done.returncode}: {detail[0]}", done.returncode
-        return done.stdout, None, 0
+        try:
+            stdout, stderr = proc.communicate(timeout=self.timeout)
+        except subprocess.TimeoutExpired as exc:
+            _kill_tree(proc)
+            try:
+                _, tail_err = proc.communicate(timeout=2)
+            except (subprocess.TimeoutExpired, OSError):
+                tail_err = ""
+            stderr_text = _decode_stream(exc.stderr) or _decode_stream(tail_err)
+            said = stderr_text.strip().splitlines()[-1:]
+            detail = f"; its last error output: {said[0]}" if said else ""
+            return "", f"no result after {self.timeout:.0f} s{detail}", None
+        if proc.returncode != 0:
+            detail = stderr.strip().splitlines()[-1:] or ["no error output"]
+            return stdout, f"exit code {proc.returncode}: {detail[0]}", proc.returncode
+        return stdout, None, 0
 
     def _output(self, trace: Trace, stdout: str) -> dict[str, Any]:
         if self.result_tool is not None:
@@ -530,6 +558,71 @@ class CommandTarget:
 
 
 _PLACEHOLDER = re.compile(r"\{task\}|\{mcp_config\}|\{workspace\}")
+_NPM_SHIM_JS = re.compile(r'"%(?:~?dp0)%[\\/]([^"\r\n]+\.(?:c?m?js))"', re.IGNORECASE)
+
+
+def _decode_stream(data: bytes | str | None) -> str:
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data or ""
+
+
+def _unwrap_node_cmd(shim: Path) -> list[str] | None:
+    """If `shim` is a Windows npm/npx `.cmd` launcher for a Node.js script, resolve it to
+    `[node.exe, script.js]` so `cmd.exe` never re-parses `&` or `%VAR%` in arguments."""
+    try:
+        text = shim.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    matches = _NPM_SHIM_JS.findall(text)
+    if not matches:
+        return None
+    # Prefer the main CLI entrypoint (e.g. npx-cli.js over helper scripts like npm-prefix.js).
+    candidates = [shim.parent / Path(rel.replace("\\", "/")) for rel in matches]
+    js_path = next(
+        (c for c in reversed(candidates) if c.is_file() and "prefix" not in c.name.lower()),
+        next((c for c in reversed(candidates) if c.is_file()), None),
+    )
+    if js_path is None:
+        return None
+    sibling_node = shim.parent / "node.exe"
+    node_exe = str(sibling_node) if sibling_node.is_file() else shutil.which("node")
+    if not node_exe:
+        return None
+    return [node_exe, str(js_path)]
+
+
+def _resolve_command(argv: Sequence[str]) -> list[str]:
+    """Resolve Windows `.cmd`/`.bat` shims safely before spawning."""
+    if not argv or sys.platform != "win32":
+        return list(argv)
+    resolved = shutil.which(argv[0]) or argv[0]
+    path = Path(resolved)
+    if path.suffix.lower() in (".cmd", ".bat") and path.is_file():
+        unwrapped = _unwrap_node_cmd(path)
+        if unwrapped is not None:
+            return [*unwrapped, *argv[1:]]
+        # Non-Node batch files still pass through cmd.exe; prevent newline injection.
+        safe_args = [arg.replace("\r", " ").replace("\n", " ") for arg in argv[1:]]
+        return [str(path), *safe_args]
+    return [resolved, *argv[1:]]
+
+
+def _kill_tree(proc: subprocess.Popen[Any]) -> None:
+    """Terminate a timed-out process and all of its descendants."""
+    if sys.platform == "win32":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
 
 
 def _substitute(template: str, values: Mapping[str, str]) -> str:
@@ -565,13 +658,30 @@ def read_traces(trace_files: Iterable[Path]) -> tuple[Trace, int]:
                 record = json.loads(line)
             except ValueError:
                 record = None
-            if isinstance(record, dict) and isinstance(record.get("at"), (int, float)):
-                records.append(record)
+            if not (isinstance(record, dict) and isinstance(record.get("at"), (int, float))):
+                unreadable += 1
+                continue
+            if "listing" in record:
+                if isinstance(record.get("listing"), dict) and isinstance(
+                    record.get("faults", []), list
+                ):
+                    records.append(record)
+                else:
+                    unreadable += 1
+            elif "tool" in record:
+                if (
+                    isinstance(record.get("tool"), str)
+                    and isinstance(record.get("args"), dict)
+                    and isinstance(record.get("faults", []), list)
+                ):
+                    records.append(record)
+                else:
+                    unreadable += 1
             else:
                 unreadable += 1
     records.sort(key=lambda record: record["at"])
     listings = [
-        {"tools": record["listing"], "faults": record["faults"]}
+        {"tools": record["listing"], "faults": record.get("faults", [])}
         for record in records
         if "listing" in record
     ]

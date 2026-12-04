@@ -34,9 +34,76 @@ from .intercept import Interceptor, Pending, is_response, load_plan
 
 UNREACHABLE = "the tool server could not be reached"
 _NEVER_ANSWERED = "the tool server gave no answer before the run ended"
-_NOT_FORWARDED = {"host", "content-length", "accept-encoding", "connection"}
+_NOT_FORWARDED = {
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "accept-encoding",
+    "connection",
+}
 _NOT_RETURNED = {"content-length", "transfer-encoding", "connection", "content-encoding"}
 _SESSION = "Mcp-Session-Id"
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow 3xx redirects automatically (prevents SSRF via upstream redirects)."""
+
+    def redirect_request(
+        self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str
+    ) -> Any:
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect())
+
+
+def _read_request_body(handler: BaseHTTPRequestHandler) -> bytes:
+    """Read an HTTP request body whether framed by Content-Length or chunked encoding."""
+    if "chunked" in (handler.headers.get("Transfer-Encoding") or "").lower():
+        chunks = bytearray()
+        while True:
+            header = handler.rfile.readline()
+            if not header:
+                break
+            size_hex = header.split(b";", 1)[0].strip()
+            try:
+                size = int(size_hex, 16)
+            except ValueError:
+                break
+            if size == 0:
+                while handler.rfile.readline() not in (b"", b"\r\n", b"\n"):
+                    pass
+                break
+            chunks += handler.rfile.read(size)
+            handler.rfile.readline()  # trailing CRLF
+        return bytes(chunks)
+    return handler.rfile.read(int(handler.headers.get("Content-Length") or 0))
+
+
+_METADATA_HOSTS = frozenset({"169.254.169.254", "metadata.google.internal", "fd00:ec2::254"})
+
+
+def _validate_upstream(url: str) -> Any:
+    """Validate that an upstream proxy URL uses http/https and is not a cloud metadata endpoint."""
+    address = urlsplit(url)
+    host = (address.hostname or "").lower()
+    if address.scheme not in ("http", "https") or not host:
+        raise ValueError(f"upstream URL must use http:// or https:// with a host, got {url!r}")
+    if host in _METADATA_HOSTS:
+        raise ValueError(f"refusing cloud metadata endpoint as upstream: {url!r}")
+    return address
+
+
+def _safe_upstream_url(origin: str, path: str) -> str | None:
+    """Join `origin` and `path` only if the resulting URL stays strictly on `origin`."""
+    if not path.startswith("/") or path.startswith("//"):
+        return None
+    target = origin + path
+    orig_parts = urlsplit(origin)
+    tgt_parts = urlsplit(target)
+    if (tgt_parts.scheme, tgt_parts.netloc) != (orig_parts.scheme, orig_parts.netloc):
+        return None
+    return target
 
 
 class HttpProxy:
@@ -50,7 +117,7 @@ class HttpProxy:
         advertise_host: str | None = None,
         path_token: str | None = None,
     ) -> None:
-        address = urlsplit(upstream)
+        address = _validate_upstream(upstream)
         self._origin = f"{address.scheme}://{address.netloc}"
         self._path = address.path + (f"?{address.query}" if address.query else "")
         self._bind_host = bind_host
@@ -114,9 +181,13 @@ class HttpProxy:
         return None
 
     def _post(self, handler: BaseHTTPRequestHandler) -> None:
-        if self._strip_prefix(handler) is None:
+        upstream_path = self._strip_prefix(handler)
+        if upstream_path is None:
             return
-        body = handler.rfile.read(int(handler.headers.get("Content-Length") or 0))
+        if _safe_upstream_url(self._origin, upstream_path) is None:
+            refuse(handler)
+            return
+        body = _read_request_body(handler)
         session = handler.headers.get(_SESSION) or ""
         try:
             sent = json.loads(body)
@@ -136,10 +207,11 @@ class HttpProxy:
                     message, rewritten = pending.rewritten, True
             forwarded.append(message)
         if not forwarded:
-            _send_json(handler, answers if batch else answers[0])
+            _send_json(handler, answers if batch else (answers[0] if answers else {}))
             return
         if answers or rewritten:  # the server gets what is left, as it is to see it
-            body = json.dumps(forwarded if batch else forwarded[0]).encode("utf-8")
+            encoded = json.dumps(forwarded if batch else forwarded[0])
+            body = encoded.encode("utf-8", errors="replace")
         self._forward(handler, body, forwarded, answers, batch)
 
     def _forward(
@@ -151,13 +223,17 @@ class HttpProxy:
         upstream_path = self._strip_prefix(handler)
         if upstream_path is None:
             return
+        target_url = _safe_upstream_url(self._origin, upstream_path)
+        if target_url is None:
+            refuse(handler)
+            return
         session = handler.headers.get(_SESSION) or ""
         headers = {k: v for k, v in handler.headers.items() if k.lower() not in _NOT_FORWARDED}
         request = urllib.request.Request(
-            self._origin + upstream_path, data=body, headers=headers, method=handler.command
+            target_url, data=body, headers=headers, method=handler.command
         )
         try:
-            response = urllib.request.urlopen(request, timeout=self._timeout)
+            response = _OPENER.open(request, timeout=self._timeout)
         except urllib.error.HTTPError as error:
             # The agent gets the server's refusal as it is. The calls are recorded as
             # made and not answered.
@@ -210,8 +286,14 @@ class HttpProxy:
             _send(handler, response.status, response.headers, raw)  # nothing was changed
             return
         completed += answers
+        status = 200 if response.status == 202 and completed else response.status
+        headers = (
+            {**dict(response.headers), "Content-Type": "application/json"}
+            if status != response.status
+            else response.headers
+        )
         payload = json.dumps(completed if batch else completed[0], ensure_ascii=False)
-        _send(handler, response.status, response.headers, payload.encode("utf-8"))
+        _send(handler, status, headers, payload.encode("utf-8", errors="replace"))
 
     def _relay_stream(
         self, handler: BaseHTTPRequestHandler, response: Any, session: str,

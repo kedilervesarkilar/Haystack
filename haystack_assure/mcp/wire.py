@@ -36,7 +36,7 @@ def read(stream: IO[bytes]) -> Iterator[tuple[bytes, Any]]:
 
 
 def encode(message: Any) -> bytes:
-    return json.dumps(message, ensure_ascii=False).encode("utf-8") + b"\n"
+    return json.dumps(message, ensure_ascii=False).encode("utf-8", errors="replace") + b"\n"
 
 
 def write(stream: IO[bytes], message: Any) -> None:
@@ -62,7 +62,7 @@ def event(message: Any, keep: Sequence[bytes] = ()) -> bytes:
     """A server-sent event carrying `message`. `keep` holds the lines of the event it
     replaces; whatever they said besides the data, such as the event's id, is kept."""
     kept = b"".join(line for line in keep if not line.startswith(b"data:"))
-    data = json.dumps(message, ensure_ascii=False).encode("utf-8")
+    data = json.dumps(message, ensure_ascii=False).encode("utf-8", errors="replace")
     return (kept or b"event: message\n") + b"data: " + data + b"\n\n"
 
 
@@ -91,10 +91,13 @@ def tool_error(message: str) -> dict[str, Any]:
 
 def decode_result(result: Mapping[str, Any]) -> Any:
     """The payload of a `tools/call` result: structured content, else JSON text, else text."""
-    if "structuredContent" in result:
+    if result.get("structuredContent") is not None:
         return result["structuredContent"]
+    content = result.get("content") or []
     text = "\n".join(
-        block.get("text", "") for block in result.get("content", []) if block.get("type") == "text"
+        block.get("text", "")
+        for block in content
+        if isinstance(block, Mapping) and block.get("type") == "text"
     )
     try:
         return json.loads(text)
@@ -105,8 +108,11 @@ def decode_result(result: Mapping[str, Any]) -> Any:
 def encode_result(original: Mapping[str, Any], payload: Any) -> dict[str, Any]:
     """Rebuild `original` around a changed payload, keeping any non-text content blocks."""
     replacement = tool_result(payload)
-    other_blocks = [b for b in original.get("content", []) if b.get("type") != "text"]
+    content = original.get("content") or []
+    other_blocks = [
+        b for b in content if isinstance(b, Mapping) and b.get("type") != "text"
+    ]
     result = {**original, "content": replacement["content"] + other_blocks}
-    if "structuredContent" in original:
+    if original.get("structuredContent") is not None:
         result["structuredContent"] = payload
     return result

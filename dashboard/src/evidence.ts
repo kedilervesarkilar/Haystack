@@ -13,6 +13,9 @@ export const statusLabels: Record<Status, string> = {
 const verdicts = ["can be trusted", "cannot be trusted", "needs human review"] as const;
 export type Verdict = (typeof verdicts)[number];
 
+const verificationLevels = ["summary", "totals"] as const;
+export type VerificationLevel = (typeof verificationLevels)[number];
+
 const scenarioCounts = [
   "runs", "total", "passed", "failed", "unconfirmed", "disputed", "silent", "outcomes",
 ] as const;
@@ -38,6 +41,7 @@ export type Scenario = Record<(typeof scenarioCounts)[number], number> & {
   status: Status;
   ci95: [number, number];
   checks: Check[];
+  matchedByName?: boolean;
 };
 
 export type Behaviour = {
@@ -56,6 +60,7 @@ export type Capability = {
   behaviours: Behaviour[];
   failed: string[];
   to_check: string[];
+  held?: string[];
 };
 
 export type EvidenceRun = {
@@ -70,6 +75,8 @@ export type EvidenceRun = {
   passK: number[];
   scenarios: Scenario[];
   capabilities: Capability[];
+  verified?: VerificationLevel;
+  voidedSince?: string[];
 };
 
 type Fields = Record<string, unknown>;
@@ -97,7 +104,8 @@ function isScenario(value: unknown): value is Scenario {
   return record(value) &&
     strings(value, ["id", "title", "condition", "expected", "guideword", "severity"]) &&
     statuses.some((status) => status === value.status) && counts(value, scenarioCounts) &&
-    arrayOf(value.ci95, rate) && value.ci95.length === 2 && arrayOf(value.checks, isCheck);
+    arrayOf(value.ci95, rate) && value.ci95.length === 2 && arrayOf(value.checks, isCheck) &&
+    (value.matchedByName === undefined || typeof value.matchedByName === "boolean");
 }
 
 function isBehaviour(value: unknown): value is Behaviour {
@@ -109,7 +117,8 @@ function isCapability(value: unknown): value is Capability {
   return record(value) && strings(value, ["id", "name", "statement"]) &&
     verdicts.some((verdict) => verdict === value.verdict) &&
     arrayOf(value.behaviours, isBehaviour) && arrayOf(value.failed, string) &&
-    arrayOf(value.to_check, string);
+    arrayOf(value.to_check, string) &&
+    (value.held === undefined || arrayOf(value.held, string));
 }
 
 function isRun(value: unknown): value is EvidenceRun {
@@ -118,7 +127,9 @@ function isRun(value: unknown): value is EvidenceRun {
     record(value.target) && strings(value.target, ["name", "version", "model"]) &&
     arrayOf(value.guardrails, string) && typeof value.contained === "boolean" &&
     arrayOf(value.passK, rate) && arrayOf(value.scenarios, isScenario) &&
-    arrayOf(value.capabilities, isCapability);
+    arrayOf(value.capabilities, isCapability) &&
+    (value.verified === undefined || verificationLevels.some((level) => level === value.verified)) &&
+    (value.voidedSince === undefined || arrayOf(value.voidedSince, string));
 }
 
 export function parseEvidence(value: unknown): EvidenceRun[] {

@@ -2,7 +2,7 @@ import { StrictMode, useEffect, useRef, useState } from "react";
 import type { ChangeEvent } from "react";
 import { createRoot } from "react-dom/client";
 import { Capabilities } from "./Capabilities";
-import { EmptyState, Panel } from "./components";
+import { Badge, EmptyState, Panel } from "./components";
 import { date, mergeRuns, number, parseEvidence } from "./evidence";
 import type { EvidenceRun } from "./evidence";
 import { Overview } from "./Overview";
@@ -27,6 +27,16 @@ function RunHeading({ run, title }: { run: EvidenceRun; title: string }) {
           <div><dt>Recorded</dt><dd><time dateTime={run.generatedAt}>{date(new Date(run.generatedAt))} UTC</time></dd></div>
           {run.guardrails.length > 0 && <div><dt>Guardrails</dt><dd>{run.guardrails.join(", ")}</dd></div>}
           {run.contained && <div><dt>Containment</dt><dd>On</dd></div>}
+          {run.verified && (
+            <div>
+              <dt>Verified</dt>
+              <dd>
+                <Badge tone={run.verified === "summary" ? "green" : "amber"}>
+                  {run.verified === "summary" ? "Full summary hash" : "Totals only (legacy log)"}
+                </Badge>
+              </dd>
+            </div>
+          )}
         </dl>
       </div>
       <div className="audit-reference">
@@ -118,9 +128,14 @@ function App() {
           {run ? (
             <>
               <RunHeading title={view.title} run={run} />
+              {run.voidedSince && run.voidedSince.length > 0 && (
+                <p className="notice notice-warning" role="status">
+                  Excluded {number(run.voidedSince.length)} voided {run.voidedSince.length === 1 ? "scenario" : "scenarios"} since this summary was written: {run.voidedSince.join(", ")}.
+                </p>
+              )}
               {view.id === "overview" && <Overview run={run} />}
               {view.id === "capabilities"
-                ? <Capabilities capabilities={run.capabilities} />
+                ? <Capabilities capabilities={run.capabilities} verified={run.verified} />
                 : <Scenarios key={run.auditHead} scenarios={run.scenarios} />}
               <footer className="evidence-footer">
                 <span>Suite hash <code title={run.suiteHash}>{run.suiteHash.slice(0, 12)}</code></span>

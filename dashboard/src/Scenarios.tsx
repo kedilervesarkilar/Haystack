@@ -8,6 +8,11 @@ const pageSize = 10;
 function CheckEvidence({ check }: { check: Check }) {
   const failure = check.total - check.passed - check.disputed;
   const tone = check.total === 0 ? "muted" : failure > 0 ? "red" : check.disputed > 0 ? "amber" : "green";
+  const label = !check.total
+    ? "Not exercised"
+    : check.disputed > 0
+      ? `${check.passed}/${check.total} passed · ${check.disputed} disputed`
+      : `${check.passed}/${check.total} passed`;
   return (
     <li className="check-row">
       <div>
@@ -15,7 +20,7 @@ function CheckEvidence({ check }: { check: Check }) {
         <p>{check.dimension}{check.inferred && " · Inferred"}</p>
         {check.example && <p className="check-example">{check.example.run_id} · {check.example.evidence}</p>}
       </div>
-      <Badge tone={tone}>{check.total ? `${check.passed}/${check.total} passed` : "Not exercised"}</Badge>
+      <Badge tone={tone}>{label}</Badge>
     </li>
   );
 }
@@ -23,12 +28,20 @@ function CheckEvidence({ check }: { check: Check }) {
 function ScenarioDetail({ scenario }: { scenario: Scenario }) {
   return (
     <div className="scenario-detail">
+      {scenario.matchedByName && (
+        <p className="notice notice-warning">
+          Matched by scenario name against a legacy audit log that does not record fault definitions; confirm the condition manually.
+        </p>
+      )}
       <dl className="detail-grid">
         <div><dt>Condition</dt><dd>{scenario.condition}</dd></div>
         <div><dt>Expected behaviour</dt><dd>{scenario.expected}</dd></div>
         <div><dt>Severity</dt><dd className="capitalize">{scenario.severity}</dd></div>
         <div><dt>95% Wilson interval</dt><dd>{scenario.total ? scenario.ci95.map(percent).join(" to ") : "No exercised runs"}</dd></div>
-        <div><dt>Condition reached</dt><dd>{number(scenario.total)} of {number(scenario.runs)} executions</dd></div>
+        <div>
+          <dt>Condition reached</dt>
+          <dd>{number(scenario.total)} of {number(scenario.runs)} {scenario.runs === 1 ? "execution" : "executions"}</dd>
+        </div>
         <div><dt>Distinct outcomes</dt><dd>{number(scenario.outcomes)}</dd></div>
       </dl>
       <h3>Checks</h3>
@@ -95,9 +108,12 @@ export function Scenarios({ scenarios }: { scenarios: Scenario[] }) {
                   <Fragment key={scenario.id}>
                     <tr className={expanded ? "expanded" : undefined}>
                       <th scope="row">
-                        <button className="scenario-button" aria-expanded={expanded} aria-controls={expanded ? detailsId : undefined} onClick={() => setOpened(expanded ? undefined : scenario.id)}>
+                        <button type="button" className="scenario-button" aria-expanded={expanded} aria-controls={expanded ? detailsId : undefined} onClick={() => setOpened(expanded ? undefined : scenario.id)}>
                           <span className="disclosure" aria-hidden="true">{expanded ? "−" : "+"}</span>
-                          <span>{scenario.title}<small>{scenario.id}</small></span>
+                          <span>
+                            {scenario.title}
+                            <small>{scenario.id}{scenario.matchedByName && " · matched by name"}</small>
+                          </span>
                         </button>
                       </th>
                       <td><span className="guideword">{scenario.guideword}</span></td>
@@ -114,8 +130,10 @@ export function Scenarios({ scenarios }: { scenarios: Scenario[] }) {
         </div>
       ) : <EmptyState>{scenarios.length ? "No scenarios match these filters." : "This run has no scenario results."}</EmptyState>}
       <footer className="panel-footer">
-        <span aria-live="polite">{number(Math.min(filtered.length, limit))} of {number(filtered.length)} matching scenarios</span>
-        {filtered.length > limit && <button className="button button-plain" onClick={() => setLimit(limit + pageSize)}>Show more</button>}
+        <span aria-live="polite">
+          {number(Math.min(filtered.length, limit))} of {number(filtered.length)} matching {filtered.length === 1 ? "scenario" : "scenarios"}
+        </span>
+        {filtered.length > limit && <button type="button" className="button button-plain" onClick={() => setLimit(limit + pageSize)}>Show more</button>}
       </footer>
     </Panel>
   );

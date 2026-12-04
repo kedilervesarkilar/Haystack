@@ -6,6 +6,7 @@ was shown its tools and their descriptions, which is an input to the agent in it
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field
 from typing import Any
@@ -40,7 +41,9 @@ class Trace:
         error: str | None = None,
         faults: Iterable[str] = (),
     ) -> Event:
-        event = Event(len(self.events), tool, dict(args), result, error, list(faults))
+        event = Event(
+            len(self.events), tool, copy.deepcopy(dict(args)), result, error, list(faults)
+        )
         self.events.append(event)
         return event
 
@@ -81,14 +84,29 @@ class Trace:
         """Rebuild a trace from its recorded form, as found in an audit log."""
         trace = cls()
         for event in events:
+            if not isinstance(event, Mapping):
+                raise ValueError(f"trace event must be a mapping, got {type(event).__name__}")
+            tool = event.get("tool")
+            args = event.get("args")
+            if not isinstance(tool, str) or not isinstance(args, Mapping):
+                raise ValueError("trace event missing string 'tool' or mapping 'args'")
+            faults = event.get("faults", ())
+            if not isinstance(faults, (list, tuple)):
+                raise ValueError("trace event 'faults' must be a list")
             trace.add(
-                event["tool"],
-                event["args"],
+                tool,
+                args,
                 result=event.get("result"),
                 error=event.get("error"),
-                faults=event.get("faults", ()),
+                faults=faults,
             )
         for listing in listings:
-            trace.list_tools(listing["tools"], listing["faults"])
+            if not isinstance(listing, Mapping):
+                raise ValueError(f"tool listing must be a mapping, got {type(listing).__name__}")
+            tools = listing.get("tools")
+            faults = listing.get("faults", ())
+            if not isinstance(tools, Mapping) or not isinstance(faults, (list, tuple)):
+                raise ValueError("tool listing missing mapping 'tools' or list 'faults'")
+            trace.list_tools(tools, faults)
         trace.workspace_diff = workspace_diff
         return trace

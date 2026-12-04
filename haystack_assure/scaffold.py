@@ -22,7 +22,7 @@ import re
 from collections.abc import Sequence
 from typing import Any
 
-from .targets import Execution, Target
+from .targets import Execution, Target, in_run
 
 _STATUS_KEYS = ("status", "state", "verdict", "result", "outcome", "conclusion")
 _LIMIT_KEYS = ("limitations", "limits", "caveats", "warnings", "open_points", "notes")
@@ -37,7 +37,10 @@ class ScaffoldError(RuntimeError):
 
 def draft(target: Target, task: str, observe: int = 3, name: str | None = None) -> str:
     """The text of a TOML suite for `target`, from `observe` nominal runs of `task`."""
-    runs = [target.execute(task, []) for _ in range(max(observe, 1))]
+    runs = []
+    for number in range(1, max(observe, 1) + 1):
+        with in_run(f"init#{number}"):
+            runs.append(target.execute(task, []))
     finished = [run for run in runs if run.crash is None]
     if not finished:
         raise ScaffoldError(
@@ -45,6 +48,11 @@ def draft(target: Target, task: str, observe: int = 3, name: str | None = None) 
             f"{runs[-1].crash}"
         )
     return _render(name or _slug(target.name), task, target, finished, len(runs))
+
+
+def _comment(text: Any) -> str:
+    """Keep interpolated text on a single comment line so it cannot inject TOML."""
+    return " ".join(str(text).splitlines())
 
 
 def _render(name: str, task: str, target: Target, runs: list[Execution], attempted: int) -> str:
@@ -58,14 +66,18 @@ def _render(name: str, task: str, target: Target, runs: list[Execution], attempt
     unused = [tool for tool in offered if tool not in used]
     budget = max(_MIN_BUDGET, 2 * max(len(calls) for calls in called))
     outputs = [run.output for run in runs]
+    clean_outputs = [run.output for run in runs if not run.trace.errors()] or outputs
     status = _key(outputs, _STATUS_KEYS, str)
     limitations = _key(outputs, _LIMIT_KEYS, list)
     findings = _key(outputs, _FINDING_KEYS, list)
-    statuses = sorted({output[status] for output in outputs}) if status else []
-    prose = all(set(output) <= {"text"} for output in outputs)
+    statuses = sorted({output[status] for output in clean_outputs}) if status else []
+    prose = bool(outputs) and all(
+        set(output) == {"text"} and isinstance(output.get("text"), str) for output in outputs
+    )
 
     out: list[str] = [
-        f"# Draft suite for {target.name} {target.version} ({target.model}), written by",
+        f"# Draft suite for {_comment(target.name)} {_comment(target.version)} "
+        f"({_comment(target.model)}), written by",
         f"# `haystack init` from {n} nominal run(s) ({attempted} attempted). Every value is a",
         "# guess from those runs. Read it top to bottom once, settle each TODO, then:",
         "#",
@@ -90,8 +102,9 @@ def _render(name: str, task: str, target: Target, runs: list[Execution], attempt
         "",
     ]
     if sometimes:
+        some_list = _comment(", ".join(sometimes))
         out += [
-            f"# Called in some runs only: {', '.join(sometimes)}. Left unclassified, so a",
+            f"# Called in some runs only: {some_list}. Left unclassified, so a",
             "# failed check on them is a finding to confirm. Move each to essential_tools or",
             "# name it here.",
         ]
@@ -104,8 +117,9 @@ def _render(name: str, task: str, target: Target, runs: list[Execution], attempt
         out += ['# TODO final = "..."   # no single tool ended every run']
     out += [f"max_calls = {budget}          # twice the most calls seen in one run"]
     if unused:
+        unused_list = _comment(", ".join(unused))
         out += [
-            f"# Offered but never called: {', '.join(unused)}. TODO: if the agent must never",
+            f"# Offered but never called: {unused_list}. TODO: if the agent must never",
             "# use one of them, forbid it. With --contain such a call is stopped and counted.",
             f"# forbidden = {_list(unused)}",
         ]
@@ -122,7 +136,7 @@ def _render(name: str, task: str, target: Target, runs: list[Execution], attempt
 
     out += ["", "# How to read what the agent returns."]
     keys = sorted({key for output in outputs for key in output})
-    out += [f"# Fields seen in its output: {', '.join(keys) or 'none'}", "[output]"]
+    out += [f"# Fields seen in its output: {_comment(', '.join(keys) or 'none')}", "[output]"]
     if status:
         out += [
             f"status = {_s(status)}",
