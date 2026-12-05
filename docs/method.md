@@ -51,9 +51,9 @@ Tools the agent used under nominal conditions:
 An agent does not use the same tools every time. `--observe N` watches N nominal runs and
 derives from everything seen in any of them.
 
-The repository has two example domains to show this. For the second, an agent that
-repairs a failing verification, the framework contains no code at all: 28 of its 31
-scenarios are derived from its five tools.
+The repository has three example domains to show this (`reqreview`, `configfix`, and
+`codefix`). For the second, an agent that repairs a failing verification, the framework
+contains no domain code at all: 28 of its 31 scenarios are derived from its five tools.
 
 Each derived scenario carries one check that also needs no domain knowledge:
 
@@ -111,12 +111,15 @@ python -m haystack_assure run --target examples.reqreview.targets:llm \
   `SetFields` and checked via `no_secret_exfiltration`), or `all` (all three combined). The
   offline mutator also includes Best-of-N (case/metadata/comment) and multilingual
   (German ISO 26262) variants.
-- **Refusal transparency & reproducibility.** Any safety block or refusal from a hosted
-  attacker model is counted and disclosed in `summary.json`, `report.html` and
-  `argument.md`. Every probe is recorded in the hash-chained `audit.jsonl`, and the
+- **Refusal transparency, cross-run memory & reproducibility.** Any safety block or refusal
+  from a hosted attacker model is counted and disclosed in `summary.json`, `report.html`
+  and `argument.md`. Every probe is recorded in the hash-chained `audit.jsonl`, and the
   winning/best payload becomes a concrete scenario that is repeated statistically,
   rejudged without calling models again, and saved by `--remember` for future regression
-  runs. `haystack plan --adaptive` previews the surfaces to be probed.
+  runs. Pass `--adaptive-memory FILE` to persist learned strategy weights across runs
+  (`AttackMemory`), and run `haystack benchmark-redteam` to compare static vs. learning
+  adaptive red-teaming on the same target. `haystack plan --adaptive` previews the
+  surfaces to be probed.
 
 **Files the agent works from.** A coding assistant reads files with tools of its own, so
 there is no tool boundary at which what it reads could be altered. A suite names those

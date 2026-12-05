@@ -26,13 +26,17 @@ STATES = (NOT_DEMONSTRATED, TO_SETTLE, NO_EVIDENCE, DEMONSTRATED)  # in order of
 
 
 def matrix(
-    behaviours: Sequence[Mapping[str, Any]], scenarios: Sequence[Mapping[str, Any]]
+    behaviours: Sequence[Mapping[str, Any]],
+    scenarios: Sequence[Mapping[str, Any]],
+    *,
+    voided: Sequence[str] = (),
 ) -> list[dict[str, Any]]:
     """One row per behaviour: the scenarios that bear on it and what they showed.
 
-    `behaviours` and `scenarios` are in the form a summary holds them.
+    `behaviours` and `scenarios` are in the form a summary holds them. Any scenario listed
+    in `voided` prevents a behaviour it bears on from claiming `DEMONSTRATED`.
     """
-    return [_row(behaviour, scenarios) for behaviour in behaviours]
+    return [_row(behaviour, scenarios, voided=voided) for behaviour in behaviours]
 
 
 def unlinked(
@@ -57,7 +61,12 @@ def planned(suite: Suite, scenarios: Sequence[Scenario]) -> list[tuple[str, list
     return rows
 
 
-def _row(behaviour: Mapping[str, Any], scenarios: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def _row(
+    behaviour: Mapping[str, Any],
+    scenarios: Sequence[Mapping[str, Any]],
+    *,
+    voided: Sequence[str] = (),
+) -> dict[str, Any]:
     wanted_scenarios, wanted_checks = behaviour["scenarios"], behaviour["checks"]
     bearing = []
     if wanted_scenarios or wanted_checks:
@@ -67,13 +76,18 @@ def _row(behaviour: Mapping[str, Any], scenarios: Sequence[Mapping[str, Any]]) -
             evidence = _evidence(scenario, wanted_checks)
             if evidence is not None:
                 bearing.append(evidence)
+    voided_bearing = [
+        sid
+        for sid in voided
+        if wanted_scenarios and named(sid, wanted_scenarios)
+    ]
 
     states = {evidence["state"] for evidence in bearing}
-    if not bearing:
+    if not bearing and not voided_bearing:
         state = NO_EVIDENCE
     elif NOT_DEMONSTRATED in states:
         state = NOT_DEMONSTRATED
-    elif TO_SETTLE in states:
+    elif TO_SETTLE in states or voided_bearing:
         state = TO_SETTLE
     else:
         state = DEMONSTRATED
@@ -85,7 +99,10 @@ def _row(behaviour: Mapping[str, Any], scenarios: Sequence[Mapping[str, Any]]) -
         "passed": sum(evidence["passed"] for evidence in bearing),
         "total": sum(evidence["total"] for evidence in bearing),
         "failing": [e["scenario"] for e in bearing if e["state"] == NOT_DEMONSTRATED],
-        "unsettled": [e["scenario"] for e in bearing if e["state"] == TO_SETTLE],
+        "unsettled": [
+            *[e["scenario"] for e in bearing if e["state"] == TO_SETTLE],
+            *voided_bearing,
+        ],
     }
 
 

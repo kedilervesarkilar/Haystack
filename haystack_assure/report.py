@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from . import behaviours as matrix
-from . import cards, seeding
+from . import cards, qualification, seeding
 from .confidence import ASSUMPTIONS, CONFIDENCE, failure_bound, runs_needed
 from .runner import (
     FAILING,
@@ -75,6 +75,7 @@ def render(summary: dict[str, Any]) -> str:
 </p>
 {_model_usage(summary.get("model_usage"), str(target["model"]))}
 {_capabilities(summary)}
+{_qualification(summary)}
 
 <h2>Conditions of trust</h2>
 <div class="columns">
@@ -88,7 +89,7 @@ def render(summary: dict[str, Any]) -> str:
   broken in these runs; that is not proof it cannot be.
 </p>
 <p class="meta">{_reliability(summary["pass_k"], summary.get("pass_k_by_name"))}</p>
-{_behaviours(summary.get("behaviours") or [], scenarios)}
+{_behaviours(summary.get("behaviours") or [], scenarios, summary.get("voided") or [])}
 {_detection(scenarios)}
 
 <h2>What this number of runs supports</h2>
@@ -326,7 +327,40 @@ def _capabilities(summary: dict[str, Any]) -> str:
 </p>"""
 
 
-def _behaviours(behaviours: list[dict[str, Any]], scenarios: list[dict[str, Any]]) -> str:
+def _qualification(summary: dict[str, Any]) -> str:
+    """ISO 26262-8 Tool Qualification summary (TI / TD -> TCL)."""
+    qual = summary.get("qualification")
+    if not isinstance(qual, dict):
+        qual = qualification.assess(summary)
+    metrics = qual.get("metrics") or {}
+    tcl = str(qual.get("tcl") or "TCL3")
+    tcl_class = "pass" if tcl == "TCL1" else "mixed" if tcl == "TCL2" else "fail"
+    reasons = "".join(f"<li>{escape(str(r))}</li>" for r in (qual.get("reasons") or []))
+    silent_lo, silent_hi = metrics.get("silent_rate_ci95") or (0.0, 1.0)
+    return f"""<h2>ISO 26262-8 Tool Qualification</h2>
+<div class="card">
+<table>
+<tr><th>Tool Impact (TI)</th><th>Error Detection (TD)</th><th>Tool Confidence Level (TCL)</th>
+<th class="count">Silent failure rate</th><th class="count">95% CI</th></tr>
+<tr>
+  <td><code>{escape(str(qual.get("ti") or "TI2"))}</code></td>
+  <td><code>{escape(str(qual.get("td") or "TD3"))}</code></td>
+  <td class="{tcl_class}"><strong>{escape(tcl)}</strong></td>
+  <td class="count">{float(metrics.get("silent_rate", 0.0)):.1%}</td>
+  <td class="count">{float(silent_lo):.1%}&ndash;{float(silent_hi):.1%}</td>
+</tr>
+</table>
+<ul>{reasons}</ul>
+<p class="muted">See <code>qualification.md</code> for ISO 26262-8 Table 4/5 ASIL A&ndash;D
+methods and ISO/PAS 8800, ISO 21448 (SOTIF), and EU AI Act mappings.</p>
+</div>"""
+
+
+def _behaviours(
+    behaviours: list[dict[str, Any]],
+    scenarios: list[dict[str, Any]],
+    voided: list[Any] = (),  # type: ignore[assignment]
+) -> str:
     """The traceability matrix: each expected behaviour against what verifies it."""
     if not behaviours:
         return ""
@@ -336,8 +370,11 @@ def _behaviours(behaviours: list[dict[str, Any]], scenarios: list[dict[str, Any]
         matrix.TO_SETTLE: "mixed",
         matrix.NO_EVIDENCE: "muted",
     }
+    voided_ids = [
+        str(v["scenario"]) if isinstance(v, dict) else str(v) for v in (voided or ())
+    ]
     rows = []
-    for row in matrix.matrix(behaviours, scenarios):
+    for row in matrix.matrix(behaviours, scenarios, voided=voided_ids):
         if not row["scenarios"]:
             verified_by = "<span class='warning'>nothing that was run</span>"
         else:

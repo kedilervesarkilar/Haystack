@@ -87,13 +87,20 @@ both on every push, on Linux and Windows with Python 3.11 and 3.13.
 This is our reading of how the evidence could be used. Haystack does not qualify or certify
 anything.
 
-- **An agent is a software tool.** ISO 26262-8 clause 11 asks for confidence in the use of
-  software tools, based on whether a malfunction of the tool can introduce or fail to detect
-  an error (tool impact) and on the confidence that such a malfunction is prevented or
-  detected (tool error detection). Haystack produces evidence for the second: how often the
-  agent malfunctions under stated conditions, and how often that malfunction is silent,
-  meaning not detectable from its output. Running Haystack's checks on an agent's work is
-  itself a detection measure.
+- **An agent is a software tool (ISO 26262-8 Clause 11).** ISO 26262-8 clause 11 asks for
+  confidence in the use of software tools, based on Tool Impact (`TI1`/`TI2`) and Tool Error
+  Detection (`TD1`/`TD2`/`TD3`), yielding a Tool Confidence Level (`TCL1`/`TCL2`/`TCL3`).
+  Every run writes `qualification.md` (also available via `haystack qualify`) deriving `TD`
+  conservatively from measured silent-failure rate, sample size, seeded/answer-key recall,
+  and firewall detection rate, together with required ASIL A–D qualification methods
+  (Tables 4 & 5) and mappings to ISO/PAS 8800, ISO 21448 (SOTIF), and EU AI Act Art. 12 & 14.
+- **Constructive defense & multi-tenant assurance.** Beyond post-hoc judging, Haystack
+  provides `TenantGuard` (constructive tenant enforcement at tool, proxy, query, and
+  quarantine boundaries), `SemanticFirewall` + audited `QuarantineStore` (with
+  de-obfuscation without silent character dropping, optional `SemvecAdapter`, and
+  `haystack firewall-bench`), `ODD` drift detection, multi-protocol `ConsensusEngine`
+  (`majority`, `qualified`, `unanimous`, `weighted`), content-addressed `CASStore` &
+  `ReplayGate`, and state-handoff `verify_consistency`.
 - **Record-keeping and human oversight.** The EU AI Act asks high-risk systems for
   automatically generated logs (Article 12) and effective human oversight (Article 14). The
   audit log records what each result was based on. The silent-failure ranking says where

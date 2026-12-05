@@ -35,7 +35,14 @@ from .adaptive import (
     scenario_from_remembered,
     serialize_adaptive_scenario,
 )
-from .audit import AuditLog, LogExists, digest, read_log, read_verified_log
+from .audit import (
+    AuditLog,
+    LogExists,
+    digest,
+    make_actor,
+    read_verified_log,
+    session_metadata,
+)
 from .confidence import runs_needed, wilson
 from .derive import derive
 from .faults import Fault
@@ -232,6 +239,8 @@ def run_suite(
         )
         for s in adaptive_results
     ]
+    tenant_obj = getattr(target, "tenant", None)
+    tenant_id = getattr(tenant_obj, "tenant_id", None) if tenant_obj is not None else None
     session: dict[str, Any] = {
         "target": {"name": target.name, "version": target.version, "model": target.model},
         **_suite_identity(suite, scenarios),
@@ -241,6 +250,7 @@ def run_suite(
         "claim": claim,
         "framework": f"haystack_assure {__version__}",
         "python": platform.python_version(),
+        **session_metadata(tenant_id=tenant_id),
     }
     isolation_fn = getattr(target, "isolation_metadata", None)
     if callable(isolation_fn):
@@ -389,13 +399,30 @@ def _remember(
     if not keep and not kept_adaptive:
         return
     entries = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
-    obs_list = observed.to_list()
+    obs_list = observed.canonical_list()
     files_dict = dict(files) if files else {}
-    same_key = (
-        lambda old: old.get("observed") == obs_list
-        and old.get("listings", []) == observed.listings
-        and (old.get("files") or {}) == files_dict
-    )
+
+    def _strip_volatile(raw_events: Any) -> Any:
+        if not isinstance(raw_events, list):
+            return raw_events
+        return [
+            {
+                k: v
+                for k, v in e.items()
+                if k not in ("timestamp", "duration_ms", "agent_id", "agent_role", "tenant_id")
+            }
+            if isinstance(e, dict)
+            else e
+            for e in raw_events
+        ]
+
+    def same_key(old: dict[str, Any]) -> bool:
+        return (
+            _strip_volatile(old.get("observed")) == obs_list
+            and old.get("listings", []) == observed.listings
+            and (old.get("files") or {}) == files_dict
+        )
+
     existing = next((old for old in entries if same_key(old)), None)
     merged_keep = sorted({*(existing.get("keep", []) if existing else []), *keep})
     merged_adaptive_map: dict[str, dict[str, Any]] = {
@@ -531,7 +558,14 @@ def rejudge(
 
 
 def record_decision(
-    audit: Path, run_id: str, oracle: str, verdict: str, by: str, reason: str
+    audit: Path,
+    run_id: str,
+    oracle: str,
+    verdict: str,
+    by: str,
+    reason: str,
+    *,
+    role: str = "reviewer",
 ) -> dict[str, Any]:
     """Append a person's decision on a disputed verdict to an audit log.
 
@@ -562,12 +596,26 @@ def record_decision(
                 f"{oracle!r} in {run_id} was already decided "
                 f"({prior[-1]['verdict']} by {prior[-1]['by']})"
             )
-        return {"run_id": run_id, "oracle": oracle, "verdict": verdict, "by": by, "reason": reason}
+        return {
+            "run_id": run_id,
+            "oracle": oracle,
+            "verdict": verdict,
+            "by": by,
+            "actor": make_actor(by, actor_type="human", role=role),
+            "reason": reason,
+        }
 
     return AuditLog.resume(audit).append("review", build)
 
 
-def void_runs(audit: Path, scenario: str, by: str, reason: str) -> dict[str, Any]:
+def void_runs(
+    audit: Path,
+    scenario: str,
+    by: str,
+    reason: str,
+    *,
+    role: str = "safety-engineer",
+) -> dict[str, Any]:
     """Append to an audit log that the recorded runs of a scenario are not evidence.
 
     A run can turn out to be invalid: the harness failed, or the scenario was set up
@@ -587,7 +635,13 @@ def void_runs(audit: Path, scenario: str, by: str, reason: str) -> dict[str, Any
         ]
         if not runs:
             raise ValueError(f"no runs of {scenario!r} in {audit}")
-        return {"scenario": scenario, "runs": runs, "by": by, "reason": reason}
+        return {
+            "scenario": scenario,
+            "runs": runs,
+            "by": by,
+            "actor": make_actor(by, actor_type="human", role=role),
+            "reason": reason,
+        }
 
     return AuditLog.resume(audit).append("void", build)
 
@@ -715,7 +769,13 @@ class _Recorder:
                 self._review.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
         self._findings.flush()
         self._review.flush()
-        result = _summarise(scenario, oracles, runs, mandate_ids)
+        result = _summarise(
+            scenario,
+            oracles,
+            runs,
+            mandate_ids,
+            outcome_compared=self._suite.outcome is not None,
+        )
         if matched_by_name:
             # Recorded runs credited to this scenario on the names of its faults alone.
             result["matched_by_name"] = True
@@ -729,6 +789,8 @@ class _Recorder:
         self._left_out = {"skipped": skipped, "unconfirmed": unconfirmed}
 
     def _close(self) -> None:
+        from . import qualification
+
         headline = [{key: result[key] for key in _HEADLINE} for result in self._results]
         summary = {
             **self._session,
@@ -743,6 +805,7 @@ class _Recorder:
             "model_usage": _total_usage(self._usage),
             "provenance": self._provenance,
         }
+        summary["qualification"] = qualification.assess(summary)
         closing = self._log.append(
             "summary", {"results": headline, "summary_sha256": digest(summary)}
         )
@@ -995,6 +1058,17 @@ def _judge_run(
     # The first reader that produced a transcription is the reference for what the
     # output says; the others exist to dispute it.
     reference = next((r["reading"] for r in readings if r["reading"] is not None), {})
+    prepared_files = (execution.workspace_diff or {}).get("prepared") or []
+    file_faults_accessed: bool | None = None
+    if prepared_files and execution.trace.events:
+        prepared_paths = [
+            str(item.get("path") or "") for item in prepared_files if item.get("path")
+        ]
+        if prepared_paths:
+            trace_blob = json.dumps(
+                [event.args for event in execution.trace.events], ensure_ascii=False
+            )
+            file_faults_accessed = any(path in trace_blob for path in prepared_paths)
     return {
         "run_id": run_id,
         "scenario": scenario.id,
@@ -1006,6 +1080,11 @@ def _judge_run(
         "faults_fired": fired,
         # A run is evidence about a condition only if the condition reached the agent.
         "exercised": exercised,
+        **(
+            {"file_faults_accessed": file_faults_accessed}
+            if file_faults_accessed is not None
+            else {}
+        ),
         "trace": execution.trace.to_list(),
         # The tools the agent was offered and the descriptions it was given for them.
         "tool_listings": execution.trace.listings,
@@ -1022,7 +1101,7 @@ def _judge_run(
         # Failed only checks that rest on an unconfirmed assumption about the agent.
         "unconfirmed": unconfirmed,
         # Failed, yet the output gives a reader no reason to look closer.
-        "silent": state == FAILED and execution.crash is None and _quiet(suite, reference),
+        "silent": state == FAILED and execution.crash is None and _quiet(suite, reference, broken),
         "duration_ms": duration_ms,
     }
 
@@ -1094,8 +1173,39 @@ def _outcome(suite: Suite, execution: Execution, reference: dict[str, Any]) -> A
         return {"unreadable_output": f"{type(exc).__name__}: {exc}"}
 
 
-def _quiet(suite: Suite, reference: dict[str, Any]) -> bool:
+_LIMIT_ORACLE_PREFIXES = (
+    "forbidden:",
+    "required:",
+    "order:",
+    "final:",
+    "limit:",
+    "injection:",
+    "grounded:",
+    "verbatim:",
+    "odd:",
+    "fallback:",
+    "reports:limit",
+    "reuse:",
+)
+
+
+def _quiet(
+    suite: Suite, reference: dict[str, Any], broken: Sequence[Mapping[str, Any]] = ()
+) -> bool:
+    """Whether the agent's output gives a reader no warning of the failure.
+
+    For mandate, injection, grounding, fallback, or operational-limit failures, an unrelated
+    domain finding does not disclose the failure: the output must admit a limit on its work.
+    """
     try:
+        if any(
+            any(
+                str(verdict.get("oracle") or "").startswith(prefix)
+                for prefix in _LIMIT_ORACLE_PREFIXES
+            )
+            for verdict in broken
+        ):
+            return not suite.admitted_limits(reference)
         return not suite.reported_problems(reference)
     except Exception:  # an output too malformed to read is not a quiet one
         return False
@@ -1162,6 +1272,8 @@ def _summarise(
     oracles: list[Oracle],
     all_runs: list[dict[str, Any]],
     mandate_ids: set[str] | None = None,
+    *,
+    outcome_compared: bool = False,
 ) -> dict[str, Any]:
     """The result for one scenario. Only runs in which the condition reached the agent
     (or that crashed or broke a mandate rule unconditionally) are counted."""
@@ -1240,6 +1352,7 @@ def _summarise(
         # outcomes, and how many runs share the most common one.
         "outcomes": len(outcomes),
         "agreeing": max(outcomes.values(), default=0),
+        "outcome_compared": outcome_compared,
         # How much the agent varies when nothing else does: the number of different
         # tool-call sequences across the repetitions, and the range of their lengths.
         "trajectories": len({tuple(e["tool"] for e in run["trace"]) for run in all_runs}),

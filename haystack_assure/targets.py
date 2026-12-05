@@ -125,6 +125,9 @@ class InProcessTarget:
         agent: Agent,
         world: Callable[[], Mapping[str, Callable[..., Any]]],
         fresh: Callable[[], Agent] | None = None,
+        *,
+        tenant: Any = None,
+        agent_role: str | None = None,
     ):
         """`world` builds fresh tools and state; it is called once per run.
 
@@ -135,10 +138,18 @@ class InProcessTarget:
         self.agent = agent
         self.world = world
         self.fresh = fresh
+        self.tenant = tenant
+        self.agent_role = agent_role
         self.name, self.version, self.model = agent.name, agent.version, agent.model
 
     def execute(self, task: str, faults: Sequence[Fault]) -> Execution:
-        environment = Environment(self.world(), faults)
+        environment = Environment(
+            self.world(),
+            faults,
+            agent_id=self.name,
+            agent_role=self.agent_role,
+            tenant=self.tenant,
+        )
         agent = self.fresh() if self.fresh is not None else self.agent
         try:
             output = agent.run(task, environment)
@@ -178,6 +189,8 @@ class CommandTarget:
     # Extra keys for every server entry of the generated configuration, for agent hosts
     # that require them (for example {"type": "local", "tools": ["*"]}).
     server_options: Mapping[str, Any] = field(default_factory=dict)
+    # Top-level JSON key for generated MCP configs ("mcpServers" default, "servers" for VS Code).
+    mcp_config_key: str = "mcpServers"
     # Exit code by which the agent signals that its model endpoint failed. Such a run is
     # repeated, and never recorded: an outage of the provider is not evidence about the
     # agent. The same holds for a run that times out after its provider refused requests,
@@ -460,7 +473,7 @@ class CommandTarget:
                 "args": wrapped[1:],
                 "env": env_map,
             }
-        return {"mcpServers": servers}
+        return {self.mcp_config_key: servers}
 
     def _run_container(
         self,

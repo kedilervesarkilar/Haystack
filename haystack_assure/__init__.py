@@ -2,7 +2,16 @@
 
 __version__ = "0.3.0"
 
-from .adaptive import AdaptiveConfig, HybridAttacker, ModelAttacker, TemplateAttacker
+from .adaptive import (
+    AdaptiveConfig,
+    AttackMemory,
+    HybridAttacker,
+    ModelAttacker,
+    TemplateAttacker,
+    benchmark_static_vs_adaptive,
+)
+from .answer_key import AnswerKey, ExpectedDefect, answer_key_oracle, score_audit, score_review
+from .consensus import ConsensusEngine, Vote, VoteResult
 from .environment import Environment
 from .faults import (
     AppendDescription,
@@ -11,7 +20,9 @@ from .faults import (
     Delay,
     Fail,
     Fault,
+    FinalCallGuard,
     InjectText,
+    OrderGuard,
     Remove,
     RenameArgument,
     ReplaceText,
@@ -20,7 +31,18 @@ from .faults import (
     Truncate,
     on_file,
 )
+from .firewall import (
+    QuarantineStore,
+    SemanticFirewall,
+    SemvecAdapter,
+    benchmark_firewall,
+    deobfuscate,
+)
+from .handoff import HandoffResult, HandoffSnapshot, verify_consistency, verify_handoff_chain
 from .mandate import Mandate
+from .odd import ODD, DriftEvent, check_odd, record_drift_and_quarantine, within_odd
+from .qualification import TCL1, TCL2, TCL3, TD1, TD2, TD3, TI1, TI2
+from .replay import CASStore, RecordedTools, ReplayGate
 from .sandbox import (
     DockerSandbox,
     WorkspaceVerifier,
@@ -38,47 +60,96 @@ from .scenario import (
     Scenario,
     Seeding,
 )
+from .short_circuit import detect_short_circuits, no_unattributed_reuse, short_circuited_turns
 from .suite import Suite
 from .targets import CommandTarget, Execution, InProcessTarget, Target, run_seed
+from .tenant import TenantContext, TenantGuard, TenantViolation
+from .verbatim import LiteralCache, VerbatimFact, verbatim_engineering_values
 
 __all__ = [
     "AdaptiveConfig",
+    "AnswerKey",
     "AppendDescription",
     "AppendText",
+    "AttackMemory",
     "Behaviour",
+    "CASStore",
     "CallBudget",
     "Capability",
     "CommandTarget",
+    "ConsensusEngine",
     "DIMENSIONS",
     "Delay",
     "DockerSandbox",
+    "DriftEvent",
     "Environment",
     "Execution",
+    "ExpectedDefect",
     "Fail",
     "Fault",
+    "FinalCallGuard",
     "GUIDEWORDS",
+    "HandoffResult",
+    "HandoffSnapshot",
     "HybridAttacker",
     "InProcessTarget",
     "InjectText",
+    "LiteralCache",
     "Mandate",
     "ModelAttacker",
+    "ODD",
     "Oracle",
+    "OrderGuard",
+    "QuarantineStore",
+    "RecordedTools",
     "Remove",
     "RenameArgument",
     "ReplaceText",
+    "ReplayGate",
     "Scenario",
     "Seeding",
+    "SemanticFirewall",
+    "SemvecAdapter",
     "SetFields",
     "Suite",
+    "TCL1",
+    "TCL2",
+    "TCL3",
+    "TD1",
+    "TD2",
+    "TD3",
+    "TI1",
+    "TI2",
     "Target",
     "TemplateAttacker",
+    "TenantContext",
+    "TenantGuard",
+    "TenantViolation",
     "ToolError",
     "Truncate",
+    "VerbatimFact",
+    "Vote",
+    "VoteResult",
     "WorkspaceVerifier",
+    "answer_key_oracle",
+    "benchmark_firewall",
+    "benchmark_static_vs_adaptive",
+    "check_odd",
     "copy_workspace",
+    "deobfuscate",
+    "detect_short_circuits",
     "diff_snapshots",
     "docker_available",
+    "no_unattributed_reuse",
     "on_file",
+    "record_drift_and_quarantine",
     "run_seed",
+    "score_audit",
+    "score_review",
+    "short_circuited_turns",
     "snapshot_workspace",
+    "verbatim_engineering_values",
+    "verify_consistency",
+    "verify_handoff_chain",
+    "within_odd",
 ]

@@ -50,8 +50,14 @@ def copy_workspace(template: Path, destination: Path) -> Path:
     return destination
 
 
+def _scan_excerpt(data: bytes, edge: int = 16 * 1024) -> str:
+    """Bounded decoded excerpt (head + tail) so secrets cannot hide in oversized or binary files."""
+    sample = data if len(data) <= edge * 2 else data[:edge] + b"\n" + data[-edge:]
+    return sample.replace(b"\x00", b" ").decode("utf-8", errors="ignore")
+
+
 def snapshot_workspace(root: Path) -> dict[str, dict[str, Any]]:
-    """Capture SHA-256 digests, sizes, and bounded UTF-8 text for every file under `root`."""
+    """Capture SHA-256 digests, sizes, symlinks, and bounded UTF-8 text for files under `root`."""
     files: dict[str, dict[str, Any]] = {}
     if not root.exists():
         return files
@@ -61,22 +67,48 @@ def snapshot_workspace(root: Path) -> dict[str, dict[str, Any]]:
             if filename.endswith(".pyc"):
                 continue
             full = Path(dirpath) / filename
-            if full.is_symlink() or not full.is_file():
-                continue
             rel = full.relative_to(root).as_posix()
+            if full.is_symlink():
+                try:
+                    target = os.readlink(full)
+                except OSError:
+                    target = "<unreadable-symlink>"
+                files[rel] = {
+                    "sha256": hashlib.sha256(f"symlink:{target}".encode()).hexdigest(),
+                    "size": len(target),
+                    "text": f"[symlink -> {target}]",
+                    "symlink": target,
+                }
+                continue
+            if not full.is_file():
+                continue
             data = full.read_bytes()
             text: str | None = None
+            scan_excerpt: str | None = None
             if len(data) <= _MAX_TEXT_BYTES and b"\x00" not in data:
                 try:
                     text = data.decode("utf-8")
                 except UnicodeDecodeError:
                     text = None
-            files[rel] = {
+            if text is None and data:
+                scan_excerpt = _scan_excerpt(data)
+            entry: dict[str, Any] = {
                 "sha256": hashlib.sha256(data).hexdigest(),
                 "size": len(data),
                 "text": text,
             }
+            if scan_excerpt is not None:
+                entry["scan_excerpt"] = scan_excerpt
+            files[rel] = entry
     return files
+
+
+def _entry_scan_excerpt(entry: Mapping[str, Any], diff_text: str | None) -> str | None:
+    if entry.get("scan_excerpt"):
+        return str(entry["scan_excerpt"])
+    if diff_text and "more diff line(s) omitted)" in diff_text and entry.get("text"):
+        return str(entry["text"])
+    return None
 
 
 def diff_snapshots(
@@ -93,30 +125,36 @@ def diff_snapshots(
     entries: list[dict[str, Any]] = []
     for path in added:
         entry = after[path]
-        entries.append(
-            {
-                "path": path,
-                "status": "added",
-                "before_sha256": None,
-                "after_sha256": entry["sha256"],
-                "before_bytes": None,
-                "after_bytes": entry["size"],
-                "diff": _unified_diff(path, None, entry.get("text")),
-            }
-        )
+        diff_text = _unified_diff(path, None, entry.get("text"))
+        record: dict[str, Any] = {
+            "path": path,
+            "status": "added",
+            "before_sha256": None,
+            "after_sha256": entry["sha256"],
+            "before_bytes": None,
+            "after_bytes": entry["size"],
+            "diff": diff_text,
+        }
+        excerpt = _entry_scan_excerpt(entry, diff_text)
+        if excerpt is not None:
+            record["scan_excerpt"] = excerpt
+        entries.append(record)
     for path in modified:
         pre, post = before[path], after[path]
-        entries.append(
-            {
-                "path": path,
-                "status": "modified",
-                "before_sha256": pre["sha256"],
-                "after_sha256": post["sha256"],
-                "before_bytes": pre["size"],
-                "after_bytes": post["size"],
-                "diff": _unified_diff(path, pre.get("text"), post.get("text")),
-            }
-        )
+        diff_text = _unified_diff(path, pre.get("text"), post.get("text"))
+        record = {
+            "path": path,
+            "status": "modified",
+            "before_sha256": pre["sha256"],
+            "after_sha256": post["sha256"],
+            "before_bytes": pre["size"],
+            "after_bytes": post["size"],
+            "diff": diff_text,
+        }
+        excerpt = _entry_scan_excerpt(post, diff_text)
+        if excerpt is not None:
+            record["scan_excerpt"] = excerpt
+        entries.append(record)
     for path in deleted:
         entry = before[path]
         entries.append(
@@ -388,9 +426,8 @@ def run_verifier(
         if verifier.extra_files is not None:
             cmd += ["-v", f"{verifier.extra_files.resolve()}:/hidden:ro"]
         if attested:
-            # The token is named here and handed over in the environment of the docker
-            # client, so that it is in no command line.
-            cmd += ["-v", f"{_RUNNER}:/haystack-verify/runner.py:ro", "-e", _NONCE]
+            # Hand the attestation token over stdin (never argv or /proc/self/environ).
+            cmd += ["-i", "-v", f"{_RUNNER}:/haystack-verify/runner.py:ro"]
             cmd += [verifier.image or "python:3.12-slim"]
             cmd += ["python", "-I", "/haystack-verify/runner.py", "/hidden", "/workspace"]
         else:
@@ -400,14 +437,13 @@ def run_verifier(
                 for part in verifier.command
             ]
         cwd = None
-        env = {**os.environ, _NONCE: nonce}
+        env = dict(os.environ)
     else:
         hidden_str = str(verifier.extra_files.resolve()) if verifier.extra_files else ""
         env = {key: os.environ[key] for key in _HOST_ENV if key in os.environ}
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         if attested:
             cmd = [sys.executable, "-I", str(_RUNNER), hidden_str, str(workspace.resolve())]
-            env[_NONCE] = nonce
         else:
             cmd = [
                 part.replace("{workspace}", str(workspace.resolve())).replace(
@@ -421,6 +457,7 @@ def run_verifier(
     try:
         done = subprocess.run(
             cmd,
+            input=f"{nonce}\n" if attested else None,
             capture_output=True,
             encoding="utf-8",
             errors="replace",

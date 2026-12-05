@@ -51,20 +51,27 @@ _MEANING = {
 _LISTED = 8  # conditions named on a page before the rest are counted
 
 
-def verdicts(summary: Mapping[str, Any]) -> list[dict[str, Any]]:
+def verdicts(summary: Mapping[str, Any], *, min_runs: int = 1) -> list[dict[str, Any]]:
     """One entry per capability of the suite: its verdict and what the verdict rests on."""
     scenarios = {scenario["id"]: scenario for scenario in summary["scenarios"]}
     listed = {entry["id"]: entry for entry in summary.get("behaviours") or []}
-    rows = {row["id"]: row for row in matrix.matrix(list(listed.values()), summary["scenarios"])}
+    voided = [
+        str(v["scenario"]) if isinstance(v, dict) else str(v)
+        for v in (summary.get("voided") or ())
+    ]
+    rows = {
+        row["id"]: row
+        for row in matrix.matrix(list(listed.values()), summary["scenarios"], voided=voided)
+    }
     return [
-        _verdict(capability, rows, listed, scenarios)
+        _verdict(capability, rows, listed, scenarios, min_runs=min_runs)
         for capability in summary.get("capabilities") or []
     ]
 
 
-def write(summary: Mapping[str, Any], out_dir: Path) -> list[Path]:
+def write(summary: Mapping[str, Any], out_dir: Path, *, min_runs: int = 1) -> list[Path]:
     """Write one page per capability into `out_dir/capabilities`. Returns the pages."""
-    found = verdicts(summary)
+    found = verdicts(summary, min_runs=min_runs)
     if not found:
         return []
     folder = out_dir / "capabilities"
@@ -145,6 +152,8 @@ def _verdict(
     rows: Mapping[str, Mapping[str, Any]],
     listed: Mapping[str, Mapping[str, Any]],
     scenarios: Mapping[str, Mapping[str, Any]],
+    *,
+    min_runs: int = 1,
 ) -> dict[str, Any]:
     own = [rows.get(name) or _unlisted(name) for name in capability["behaviours"]]
     failed, to_check, bearing = [], [], []
@@ -154,7 +163,12 @@ def _verdict(
         failed += [_failure(scenarios[name], row["id"], checks) for name in row["failing"]]
         if row["state"] == matrix.NO_EVIDENCE:
             to_check.append(f"{row['id']} ({row['statement']}): nothing that was run verifies it.")
-        to_check += [_unsettled(scenarios[name], row["id"]) for name in row["unsettled"]]
+        to_check += [
+            _unsettled(scenarios[name], row["id"])
+            if name in scenarios
+            else f"{row['id']}: scenario {name!r} was voided and excluded from evidence."
+            for name in row["unsettled"]
+        ]
         # Varying conclusions matter where the evidence is the scenario as a whole. A
         # named check that passed in every run did so whatever else the run concluded.
         if not checks:
@@ -167,6 +181,13 @@ def _verdict(
                     )
     if not own:
         to_check.append("No expected behaviour is named for this capability.")
+    counted = [scenarios[name]["total"] for name in bearing if scenarios[name]["total"]]
+    fewest = min(counted, default=0)
+    if min_runs > 1 and fewest < min_runs:
+        to_check.append(
+            f"Minimum evidence threshold not met: fewest exercised runs per condition is "
+            f"{fewest} (< {min_runs} required)."
+        )
     states = {row["state"] for row in own}
     if matrix.NOT_DEMONSTRATED in states:
         verdict = NOT_TRUSTED
@@ -180,7 +201,6 @@ def _verdict(
         for result in (scenarios[name] for name in bearing if name not in open_in)
         if result["total"] and category(result) == HELD
     ]
-    counted = [scenarios[name]["total"] for name in bearing if scenarios[name]["total"]]
     return {
         "id": capability["id"],
         "name": capability["name"],
@@ -192,7 +212,7 @@ def _verdict(
         "held": held,
         "scenarios": len(bearing),
         "runs": sum(counted),
-        "fewest_runs": min(counted, default=0),
+        "fewest_runs": fewest,
     }
 
 

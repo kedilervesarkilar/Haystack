@@ -14,10 +14,12 @@ import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from ..faults import Fault, FaultNotApplicable, Injector
+from ..faults import Fault, FaultNotApplicable, Injector, ToolError
+from ..tenant import TenantGuard
 from . import wire
 
 SERVER_GONE = "the tool server has stopped: its process exited"
@@ -39,12 +41,24 @@ class Pending:
     faults: list[str] = field(default_factory=list)  # already applied to the call
     # The message to pass on in place of the client's, if the call had to be rewritten.
     rewritten: dict[str, Any] | None = None
+    started_at: float = field(default_factory=time.perf_counter)
 
 
 class Interceptor:
-    def __init__(self, faults: Sequence[Fault], trace: Path) -> None:
+    def __init__(
+        self,
+        faults: Sequence[Fault],
+        trace: Path,
+        *,
+        tenant: TenantGuard | None = None,
+        agent_id: str | None = None,
+        agent_role: str | None = None,
+    ) -> None:
         self._injector = Injector(faults)
         self._trace = trace
+        self._tenant = tenant
+        self._agent_id = agent_id
+        self._agent_role = agent_role
         self._lock = threading.Lock()
         self._has_rugpull = self._injector.has_late_description()
         self._notified_change = False
@@ -62,26 +76,57 @@ class Interceptor:
             return None, Pending(listing=True)
         if not _is_request(message, "tools/call"):
             return None, None
+        started = time.perf_counter()
         raw_params = message.get("params")
         params = raw_params if isinstance(raw_params, dict) else {}
         tool = str(params.get("name") or "")
         raw_args = params.get("arguments")
         sent = raw_args if isinstance(raw_args, dict) else {}
+        if self._tenant is not None:
+            try:
+                self._tenant.check_tool_call(tool, sent)
+            except ToolError as exc:
+                self._record(
+                    tool,
+                    sent,
+                    error=str(exc),
+                    faults=["guard:tenant"],
+                    duration_ms=(time.perf_counter() - started) * 1000.0,
+                )
+                return _result(message["id"], wire.tool_error(str(exc))), None
         args, refusal, renamed = self._injector.renamed(tool, sent)
         if refusal is not None:
-            self._record(tool, args, error=refusal, faults=renamed)
+            self._record(
+                tool,
+                args,
+                error=refusal,
+                faults=renamed,
+                duration_ms=(time.perf_counter() - started) * 1000.0,
+            )
             return _result(message["id"], wire.tool_error(refusal)), None
         failing = self._injector.failure(tool, args)
         if failing is not None:
             error = failing.effect.message
-            self._record(tool, args, error=error, faults=[*renamed, failing.id])
+            self._record(
+                tool,
+                args,
+                error=error,
+                faults=[*renamed, failing.id],
+                duration_ms=(time.perf_counter() - started) * 1000.0,
+            )
             return _result(message["id"], wire.tool_error(error)), None
         seconds, slowed = self._injector.delay(tool, args)
         time.sleep(seconds)
         # The trace holds the call under the tool's real argument names, whatever the
         # agent was told they are, so that one call always reads the same.
         rewritten = {**message, "params": {**params, "arguments": args}} if renamed else None
-        return None, Pending(tool=tool, args=args, faults=[*renamed, *slowed], rewritten=rewritten)
+        return None, Pending(
+            tool=tool,
+            args=args,
+            faults=[*renamed, *slowed],
+            rewritten=rewritten,
+            started_at=started,
+        )
 
     def answer(self, message: dict[str, Any], pending: Pending) -> dict[str, Any]:
         """Record the server's answer to a remembered request, altering it if planned."""
@@ -90,10 +135,11 @@ class Interceptor:
         if pending.listing:
             return self._listed(message)
         tool, args = pending.tool, pending.args
+        duration_ms = (time.perf_counter() - pending.started_at) * 1000.0
         if "error" in message:
             err = message["error"]
             error = str(err.get("message")) if isinstance(err, dict) else str(err)
-            self._record(tool, args, error=error, faults=pending.faults)
+            self._record(tool, args, error=error, faults=pending.faults, duration_ms=duration_ms)
             return message
         raw_result = message.get("result")
         result = raw_result if isinstance(raw_result, dict) else {}
@@ -103,7 +149,9 @@ class Interceptor:
             updated_err = wire.encode_result(result, guarded) if guard_fired else dict(result)
             res_changed, res_fired = self._guard_embedded_resources(tool, args, updated_err)
             all_guard = list(dict.fromkeys([*pending.faults, *guard_fired, *res_fired]))
-            self._record(tool, args, error=str(guarded), faults=all_guard)
+            self._record(
+                tool, args, error=str(guarded), faults=all_guard, duration_ms=duration_ms
+            )
             if not guard_fired and not res_changed:
                 return message
             return {**message, "result": updated_err}
@@ -119,7 +167,7 @@ class Interceptor:
         # untrusted text in non-text MCP content blocks cannot bypass boundary defences.
         res_changed, res_fired = self._guard_embedded_resources(tool, args, updated_result)
         all_fired = list(dict.fromkeys([*pending.faults, *fired, *res_fired]))
-        self._record(tool, args, result=altered, faults=all_fired)
+        self._record(tool, args, result=altered, faults=all_fired, duration_ms=duration_ms)
         if not fired and not res_changed:
             return message
         return {**message, "result": updated_result}
@@ -223,7 +271,20 @@ class Interceptor:
         return {**message, "result": {**message["result"], "tools": shown}}
 
     def _record(self, tool: str, args: dict[str, Any], **outcome: Any) -> None:
-        self._write({"at": time.time(), "tool": tool, "args": args, **outcome})
+        record: dict[str, Any] = {
+            "at": time.time(),
+            "timestamp": datetime.now(UTC).isoformat(timespec="milliseconds"),
+            "tool": tool,
+            "args": args,
+            **outcome,
+        }
+        if self._agent_id is not None:
+            record["agent_id"] = self._agent_id
+        if self._agent_role is not None:
+            record["agent_role"] = self._agent_role
+        if self._tenant is not None:
+            record["tenant_id"] = self._tenant.tenant_id
+        self._write(record)
 
     def _write(self, record: dict[str, Any]) -> None:
         encoded = json.dumps(record, ensure_ascii=False, default=str).encode(

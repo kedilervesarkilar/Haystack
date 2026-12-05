@@ -48,7 +48,7 @@ from pathlib import Path
 from typing import Any
 
 from . import oracles as check
-from .audit import AuditLog, Records, digest, read_log, read_verified_log, verify_ending
+from .audit import AuditLog, Records, digest, make_actor, read_verified_log, verify_ending
 from .derive import _identifying, _subjects
 from .faults import Fail, Fault, SetFields, Truncate
 from .runner import (
@@ -192,6 +192,9 @@ def assess(
     model: str | None = None,
     strict: bool = False,
     evidence_head: str | None = None,
+    guardrails: Sequence[str] | None = None,
+    contained: bool | None = None,
+    min_runs: int = 1,
 ) -> dict[str, Any]:
     """Decide on one run of the agent at work.
 
@@ -262,6 +265,18 @@ def assess(
         wanting = {FAILED_WHEN_TESTED, OPEN_WHEN_TESTED, TESTED_OTHERWISE, NEVER_TESTED}
         if found["state"] in wanting or (strict and found["state"] == VARIED_WHEN_TESTED):
             reasons.append(_reason(REVIEW, f"{condition.text}: {found['state']}{found['detail']}"))
+        elif (
+            min_runs > 1
+            and found["state"] == HELD_WHEN_TESTED
+            and found.get("runs", 0) < min_runs
+        ):
+            reasons.append(
+                _reason(
+                    REVIEW,
+                    f"{condition.text}: tested in only {found.get('runs', 0)} run(s), "
+                    f"below required minimum of {min_runs}",
+                )
+            )
     if len(conditions) > 1:
         reasons.append(
             _reason(
@@ -271,7 +286,16 @@ def assess(
             )
         )
 
-    drift = _drift(suite, summary, tested, execution.trace, version, model)
+    drift = _drift(
+        suite,
+        summary,
+        tested,
+        execution.trace,
+        version,
+        model,
+        guardrails=guardrails,
+        contained=contained,
+    )
     reasons += [_reason(REVIEW, text) for text in drift]
 
     levels = {reason["level"] for reason in reasons}
@@ -315,7 +339,15 @@ def record(log: Path, assessment: Mapping[str, Any]) -> dict[str, Any]:
     return AuditLog.resume(log).append("gate", numbered)
 
 
-def approve(log: Path, entry: int, decision: str, by: str, reason: str) -> dict[str, Any]:
+def approve(
+    log: Path,
+    entry: int,
+    decision: str,
+    by: str,
+    reason: str,
+    *,
+    role: str | None = None,
+) -> dict[str, Any]:
     """Append a person's decision on a gated run: released for use, or rejected.
 
     Nothing is changed in the log. What the gate found stays as it was written, and the
@@ -348,7 +380,13 @@ def approve(log: Path, entry: int, decision: str, by: str, reason: str) -> dict[
                 f"entry {entry} already has a decision "
                 f"({prior[-1]['decision']} by {prior[-1]['by']})"
             )
-        return {"entry": entry, "decision": decision, "by": by, "reason": reason}
+        return {
+            "entry": entry,
+            "decision": decision,
+            "by": by,
+            "actor": make_actor(by, actor_type="human", role=role),
+            "reason": reason,
+        }
 
     return AuditLog.resume(log).append("release", build)
 
@@ -465,7 +503,11 @@ class _Tested:
                 filled = {
                     k for k, v in event["result"].items() if isinstance(v, str) and _visible(v)
                 }
-                self.filled.setdefault(event["tool"], set()).update(filled)
+                tool_name = event["tool"]
+                if tool_name not in self.filled:
+                    self.filled[tool_name] = filled
+                else:
+                    self.filled[tool_name] &= filled
         listings = [listing for entry in derivations for listing in entry.get("listings") or []]
         listings += [listing for run in runs for listing in run.get("tool_listings") or []]
         for listing in listings:
@@ -742,7 +784,12 @@ def _evidence(condition: _Condition, scenarios: Sequence[Mapping[str, Any]]) -> 
     else:
         runs = sum(scenario["total"] for scenario in bearing)
         state, detail = HELD_WHEN_TESTED, f" ({runs} of {runs} test runs passed)"
-    return {"state": state, "detail": detail, "scenarios": [s["id"] for s in bearing]}
+    return {
+        "state": state,
+        "detail": detail,
+        "scenarios": [s["id"] for s in bearing],
+        "runs": sum(scenario["total"] for scenario in bearing),
+    }
 
 
 def _drift(
@@ -752,6 +799,9 @@ def _drift(
     trace: Trace,
     version: str | None,
     model: str | None,
+    *,
+    guardrails: Sequence[str] | None = None,
+    contained: bool | None = None,
 ) -> list[str]:
     """Ways in which this run lies outside what the evidence is evidence for."""
     target, found = summary["target"], []
@@ -761,6 +811,19 @@ def _drift(
         found.append(f"the evidence is for model {target['model']}, this run used {model}")
     if summary["mandate"] != suite.mandate.definition():
         found.append("the evidence was gathered under a different mandate than this suite states")
+    if guardrails is not None:
+        ev_guardrails = sorted(str(g) for g in (summary.get("guardrails") or ()))
+        live_guardrails = sorted(str(g) for g in guardrails)
+        if ev_guardrails != live_guardrails:
+            found.append(
+                f"the evidence was gathered with guardrails {ev_guardrails}, "
+                f"this run used {live_guardrails}"
+            )
+    if contained is not None and bool(summary.get("contained")) != bool(contained):
+        found.append(
+            f"the evidence was gathered with contained={bool(summary.get('contained'))}, "
+            f"this run used contained={bool(contained)}"
+        )
     if tested.called and not trace.events:
         found.append(
             "the record of this run holds no tool call, though the agent made calls in "

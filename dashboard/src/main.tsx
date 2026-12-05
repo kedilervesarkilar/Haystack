@@ -1,18 +1,26 @@
 import { StrictMode, useEffect, useRef, useState } from "react";
 import type { ChangeEvent } from "react";
 import { createRoot } from "react-dom/client";
+import { AuditTrailView } from "./AuditTrail";
 import { Capabilities } from "./Capabilities";
+import { CompareView } from "./Compare";
 import { Badge, EmptyState, Panel } from "./components";
 import { date, mergeRuns, number, parseEvidence } from "./evidence";
 import type { EvidenceRun } from "./evidence";
 import { Overview } from "./Overview";
+import { QualificationView } from "./Qualification";
+import { SafetyArgument } from "./SafetyArgument";
 import { Scenarios } from "./Scenarios";
 import "./styles.css";
 
 const views = [
   { id: "overview", label: "Overview", title: "Assurance overview" },
+  { id: "qualification", label: "Qualification", title: "ISO 26262-8 Tool Qualification" },
   { id: "scenarios", label: "Scenarios", title: "Scenarios" },
   { id: "capabilities", label: "Capabilities", title: "Capabilities" },
+  { id: "argument", label: "Safety Argument", title: "GSN Safety Argument" },
+  { id: "audit", label: "Audit Trail", title: "Audit & Trace Explorer" },
+  { id: "compare", label: "Compare", title: "Run Comparison" },
 ] as const;
 type View = (typeof views)[number];
 
@@ -33,6 +41,24 @@ function RunHeading({ run, title }: { run: EvidenceRun; title: string }) {
               <dd>
                 <Badge tone={run.verified === "summary" ? "green" : "amber"}>
                   {run.verified === "summary" ? "Full summary hash" : "Totals only (legacy log)"}
+                </Badge>
+              </dd>
+            </div>
+          )}
+          {run.qualification && (
+            <div>
+              <dt>ISO 26262-8</dt>
+              <dd>
+                <Badge
+                  tone={
+                    run.qualification.tcl === "TCL1"
+                      ? "green"
+                      : run.qualification.tcl === "TCL2"
+                        ? "amber"
+                        : "red"
+                  }
+                >
+                  {run.qualification.ti} / {run.qualification.td} → {run.qualification.tcl}
                 </Badge>
               </dd>
             </div>
@@ -133,10 +159,23 @@ function App() {
                   Excluded {number(run.voidedSince.length)} voided {run.voidedSince.length === 1 ? "scenario" : "scenarios"} since this summary was written: {run.voidedSince.join(", ")}.
                 </p>
               )}
-              {view.id === "overview" && <Overview run={run} />}
-              {view.id === "capabilities"
-                ? <Capabilities capabilities={run.capabilities} verified={run.verified} />
-                : <Scenarios key={run.auditHead} scenarios={run.scenarios} />}
+              {run.decidedSince != null && run.decidedSince > 0 && (
+                <p className="notice notice-warning" role="status">
+                  Applied {number(run.decidedSince)} post-summary human review {run.decidedSince === 1 ? "decision" : "decisions"} from the audit log.
+                </p>
+              )}
+              {view.id === "overview" && (
+                <>
+                  <Overview run={run} />
+                  <Scenarios key={run.auditHead} scenarios={run.scenarios} />
+                </>
+              )}
+              {view.id === "qualification" && <QualificationView run={run} />}
+              {view.id === "scenarios" && <Scenarios key={run.auditHead} scenarios={run.scenarios} />}
+              {view.id === "capabilities" && <Capabilities capabilities={run.capabilities} verified={run.verified} />}
+              {view.id === "argument" && <SafetyArgument run={run} />}
+              {view.id === "audit" && <AuditTrailView run={run} />}
+              {view.id === "compare" && <CompareView runs={runs} current={run} />}
               <footer className="evidence-footer">
                 <span>Suite hash <code title={run.suiteHash}>{run.suiteHash.slice(0, 12)}</code></span>
                 <span>Results describe the conditions covered by this run.</span>

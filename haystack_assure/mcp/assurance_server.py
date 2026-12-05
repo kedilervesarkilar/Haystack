@@ -1,0 +1,166 @@
+"""MCP Assurance Server: exposes Haystack's audit, firewall, and quarantine tools via MCP.
+
+Addresses Concept PDF p. 3:
+  "Integration in Copilot-Umgebungen ist über die mitgelieferten MCP-Tools
+   (Suche, Audit, Löschen, Quarantäne) denkbar."
+
+Every tool call is constructively enforced through an optional `TenantGuard` so
+multi-tenant separation holds even when Copilot or IDE agents query Haystack directly.
+"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+from typing import Any
+
+from ..audit import verify_chain
+from ..firewall import QuarantineStore, SemanticFirewall
+from ..query import agent_history, drift_and_quarantine_events, who_touched
+from ..runner import void_runs
+from ..tenant import TenantGuard
+from ..verbatim import extract_session_values
+from .server import serve
+
+
+def make_assurance_tools(
+    audit_root: Path,
+    *,
+    quarantine_path: Path | None = None,
+    tenant: TenantGuard | None = None,
+    firewall: SemanticFirewall | None = None,
+) -> dict[str, Any]:
+    """Build MCP-ready tool callables over `audit_root` and `quarantine_path`."""
+    root = audit_root.resolve()
+    qpath = quarantine_path or (root / "quarantine.jsonl")
+    qstore = QuarantineStore(qpath)
+    fw = firewall or SemanticFirewall()
+
+    def _audit_files(log: str | None = None) -> list[Path]:
+        if log:
+            candidate = (
+                (root / log).resolve() if not Path(log).is_absolute() else Path(log).resolve()
+            )
+            if candidate != root and root not in candidate.parents:
+                raise ValueError(f"audit path escapes root: {log!r}")
+            return [candidate] if candidate.is_file() else []
+        if root.is_file():
+            return [root]
+        return sorted(root.rglob("audit.jsonl"))
+
+    def search_audit(
+        entity: str | None = None,
+        tool: str | None = None,
+        actor: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        llm_only: bool = False,
+        log: str | None = None,
+    ) -> dict[str, Any]:
+        """Search verified audit trails ('who touched what and when'), tenant-scoped."""
+        hits = who_touched(
+            _audit_files(log),
+            entity=entity,
+            tool=tool,
+            actor=actor,
+            since=since,
+            until=until,
+            llm_only=llm_only,
+            tenant=tenant,
+        )
+        return {"count": len(hits), "events": hits}
+
+    def get_agent_history(agent: str | None = None, log: str | None = None) -> dict[str, Any]:
+        """Return chronological accountability overview per agent across verified logs."""
+        history = agent_history(_audit_files(log), agent=agent, tenant=tenant)
+        return {"agents": history}
+
+    def get_session_values(log: str) -> dict[str, Any]:
+        """Return all verbatim engineering values (ASIL, FTTI, FIT, units) extracted per run."""
+        files = _audit_files(log)
+        if not files:
+            raise ValueError(f"audit log not found: {log!r}")
+        return {"runs": extract_session_values(files[0], tenant=tenant)}
+
+    def verify_audit(log: str) -> dict[str, Any]:
+        """Verify hash-chain, sequence continuity, and signatures of an audit log."""
+        files = _audit_files(log)
+        if not files:
+            return {"ok": False, "detail": f"audit log not found: {log!r}"}
+        ok, detail = verify_chain(files[0])
+        return {"ok": ok, "detail": detail}
+
+    def firewall_scan(
+        text: str,
+        source: str = "mcp-input",
+        entity: str | None = None,
+        quarantine_on_flag: bool = True,
+    ) -> dict[str, Any]:
+        """Inspect untrusted text through the semantic firewall and quarantine if flagged."""
+        verdict = fw.inspect(text)
+        out: dict[str, Any] = verdict.to_dict()
+        if verdict.flagged and quarantine_on_flag:
+            rec = qstore.hold(
+                text,
+                verdict,
+                source=source,
+                entity=entity,
+                tenant_id=tenant.tenant_id if tenant is not None else None,
+            )
+            out["quarantine_id"] = rec["quarantine_id"]
+        return out
+
+    def quarantine_list(status: str | None = None) -> dict[str, Any]:
+        """List quarantined payloads and their review status, scoped to the active tenant."""
+        items = qstore.items(status=status, tenant=tenant)
+        return {"count": len(items), "items": items}
+
+    def quarantine_decide(
+        quarantine_id: str, decision: str, by: str, reason: str, role: str = "security-reviewer"
+    ) -> dict[str, Any]:
+        """Record an audited human release or rejection decision for a quarantined item."""
+        rec = qstore.decide(quarantine_id, decision, by, reason, role=role, tenant=tenant)
+        return {"recorded": True, "hash": rec["hash"], "decision": decision}
+
+    def void_scenario(log: str, scenario: str, by: str, reason: str) -> dict[str, Any]:
+        """Append an audited void record marking a scenario's runs as invalid evidence."""
+        files = _audit_files(log)
+        if not files:
+            raise ValueError(f"audit log not found: {log!r}")
+        rec = void_runs(files[0], scenario, by, reason)
+        return {"voided": scenario, "hash": rec["hash"], "runs": rec["runs"]}
+
+    def get_drift_events(log: str | None = None) -> dict[str, Any]:
+        """Return recorded ODD drift and quarantine events across verified logs."""
+        return drift_and_quarantine_events(_audit_files(log), tenant=tenant)
+
+    tools: dict[str, Any] = {
+        "search_audit": search_audit,
+        "get_agent_history": get_agent_history,
+        "get_session_values": get_session_values,
+        "verify_audit": verify_audit,
+        "firewall_scan": firewall_scan,
+        "quarantine_list": quarantine_list,
+        "quarantine_decide": quarantine_decide,
+        "void_scenario": void_scenario,
+        "get_drift_events": get_drift_events,
+    }
+    return tenant.wrap_tools(tools) if tenant is not None else tools
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Haystack MCP Assurance Server.")
+    parser.add_argument(
+        "--root", type=Path, default=Path("."), help="Root directory for audit logs"
+    )
+    parser.add_argument("--quarantine", type=Path, help="Path to quarantine.jsonl")
+    parser.add_argument("--tenant", help="Enforce TenantGuard for this tenant ID")
+    args = parser.parse_args(argv)
+    guard = TenantGuard(args.tenant) if args.tenant else None
+    tools = make_assurance_tools(args.root, quarantine_path=args.quarantine, tenant=guard)
+    serve(tools, "haystack-assurance", "1.0")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

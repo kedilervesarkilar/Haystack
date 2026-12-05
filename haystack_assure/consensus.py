@@ -15,15 +15,22 @@ from __future__ import annotations
 
 import json
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass
 from html import escape
 from importlib import resources
 from pathlib import Path
 from typing import Any
 
-from .audit import digest, read_verified_log
+from .audit import AuditLog, digest, read_verified_log
 from .compare import load as load_summary
 from .runner import FAILING, HELD, IN_DISPUTE, NOT_TESTED, TO_CONFIRM, VARIED, category
+
+MAJORITY = "majority"
+QUALIFIED = "qualified"
+UNANIMOUS = "unanimous"
+WEIGHTED = "weighted"
+PROTOCOLS = (MAJORITY, QUALIFIED, UNANIMOUS, WEIGHTED)
 
 UNANIMOUS_AGREED = "unanimous agreed"
 PASSED_DIVERGED = "passed but diverged"
@@ -409,3 +416,222 @@ def render_html(result: dict[str, Any]) -> str:
 </body>
 </html>
 """
+
+
+@dataclass(frozen=True)
+class Vote:
+    """One voter's (model / agent / oracle) proposal vote."""
+
+    voter: str
+    value: Any
+    weight: float = 1.0
+    confidence: float | None = None
+    abstain: bool = False
+
+    def __post_init__(self) -> None:
+        if self.weight < 0:
+            raise ValueError(f"vote weight must be >= 0, got {self.weight!r}")
+
+
+@dataclass(frozen=True)
+class VoteResult:
+    """Auditable outcome of a multi-voter consensus round."""
+
+    proposal_id: str
+    protocol: str
+    accepted: bool
+    winner: Any
+    winner_hash: str | None
+    support_ratio: float
+    threshold: float
+    quorum_met: bool
+    votes_cast: int
+    dissenters: tuple[str, ...]
+    tally: Mapping[str, float]
+    reason: str
+    audit_hash: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+class ConsensusEngine:
+    """Runtime & offline N-version voting engine supporting named safety protocols.
+
+    Implements Mindestanforderung #7 (Redundanz):
+      - `majority`:   strict majority (> 50% of active voters)
+      - `qualified`:  qualified supermajority (default >= 2/3 of active voters)
+      - `unanimous`:  100% agreement among active voters
+      - `weighted`:   weighted support >= threshold (default > 50% of total weight)
+
+    Every vote round can be appended to a hash-chained `AuditLog` (`audit_path`),
+    producing a verifiable logged vote per proposal.
+    """
+
+    def __init__(
+        self,
+        protocol: str = QUALIFIED,
+        *,
+        threshold: float | None = None,
+        quorum: int = 2,
+        weights: Mapping[str, float] | None = None,
+        audit_path: Path | None = None,
+    ) -> None:
+        if protocol not in PROTOCOLS:
+            raise ValueError(f"protocol must be one of {PROTOCOLS}, got {protocol!r}")
+        if quorum < 1:
+            raise ValueError(f"quorum must be >= 1, got {quorum!r}")
+        if threshold is not None and not 0.0 < threshold <= 1.0:
+            raise ValueError(f"threshold must be in (0, 1], got {threshold!r}")
+        self.protocol = protocol
+        self.threshold = (
+            threshold
+            if threshold is not None
+            else (
+                1.0
+                if protocol == UNANIMOUS
+                else (2 / 3 if protocol == QUALIFIED else 0.5)
+            )
+        )
+        self.quorum = quorum
+        self.weights = dict(weights or {})
+        self.audit_path = audit_path
+
+    def decide(
+        self,
+        proposal_id: str,
+        votes: Sequence[Vote],
+        *,
+        tenant_id: str | None = None,
+    ) -> VoteResult:
+        """Evaluate `votes` under `self.protocol` and optionally append a logged vote."""
+        active = [v for v in votes if not v.abstain]
+        if len(active) < self.quorum:
+            result = VoteResult(
+                proposal_id=proposal_id,
+                protocol=self.protocol,
+                accepted=False,
+                winner=None,
+                winner_hash=None,
+                support_ratio=0.0,
+                threshold=round(self.threshold, 4),
+                quorum_met=False,
+                votes_cast=len(active),
+                dissenters=tuple(v.voter for v in active),
+                tally={},
+                reason=f"quorum not met: {len(active)} active vote(s) < quorum {self.quorum}",
+            )
+            return self._log(result, votes, tenant_id=tenant_id)
+
+        totals: dict[str, float] = {}
+        values: dict[str, Any] = {}
+        voters_by_hash: dict[str, list[str]] = {}
+        total_weight = 0.0
+
+        for vote in active:
+            w = (
+                float(self.weights.get(vote.voter, vote.weight))
+                if self.protocol == WEIGHTED
+                else 1.0
+            )
+            if w < 0:
+                raise ValueError(f"negative weight for voter {vote.voter!r}: {w}")
+            h = digest(vote.value)
+            totals[h] = totals.get(h, 0.0) + w
+            values[h] = vote.value
+            voters_by_hash.setdefault(h, []).append(vote.voter)
+            total_weight += w
+
+        if total_weight <= 0.0:
+            result = VoteResult(
+                proposal_id=proposal_id,
+                protocol=self.protocol,
+                accepted=False,
+                winner=None,
+                winner_hash=None,
+                support_ratio=0.0,
+                threshold=round(self.threshold, 4),
+                quorum_met=True,
+                votes_cast=len(active),
+                dissenters=tuple(v.voter for v in active),
+                tally={},
+                reason="total vote weight is zero",
+            )
+            return self._log(result, votes, tenant_id=tenant_id)
+
+        ranked = sorted(totals.items(), key=lambda pair: pair[1], reverse=True)
+        top_hash, top_weight = ranked[0]
+        tied = len(ranked) > 1 and abs(ranked[1][1] - top_weight) < 1e-12
+        ratio = top_weight / total_weight
+
+        if tied:
+            accepted = False
+            reason = f"tie between top proposals at {ratio:.1%}"
+        elif self.protocol == UNANIMOUS:
+            accepted = len(totals) == 1
+            reason = "unanimous agreement" if accepted else f"no unanimity ({len(totals)} options)"
+        elif self.protocol == MAJORITY:
+            accepted = ratio > 0.5
+            reason = (
+                f"majority reached ({ratio:.1%} > 50%)"
+                if accepted
+                else f"majority not reached ({ratio:.1%} <= 50%)"
+            )
+        elif self.protocol == QUALIFIED:
+            accepted = ratio + 1e-12 >= self.threshold
+            reason = (
+                f"qualified majority reached ({ratio:.1%} >= {self.threshold:.1%})"
+                if accepted
+                else f"qualified majority not reached ({ratio:.1%} < {self.threshold:.1%})"
+            )
+        else:  # WEIGHTED
+            accepted = (
+                ratio > self.threshold
+                if self.threshold == 0.5
+                else ratio + 1e-12 >= self.threshold
+            )
+            reason = (
+                f"weighted consensus reached ({ratio:.1%})"
+                if accepted
+                else f"weighted consensus not reached ({ratio:.1%} vs {self.threshold:.1%})"
+            )
+
+        winners = set(voters_by_hash[top_hash]) if accepted else set()
+        dissenters = tuple(v.voter for v in active if v.voter not in winners)
+        result = VoteResult(
+            proposal_id=proposal_id,
+            protocol=self.protocol,
+            accepted=accepted,
+            winner=values[top_hash] if accepted else None,
+            winner_hash=top_hash if accepted else None,
+            support_ratio=round(ratio, 4),
+            threshold=round(self.threshold, 4),
+            quorum_met=True,
+            votes_cast=len(active),
+            dissenters=dissenters,
+            tally={k[:12]: round(v, 4) for k, v in ranked},
+            reason=reason,
+        )
+        return self._log(result, votes, tenant_id=tenant_id)
+
+    def _log(
+        self, result: VoteResult, votes: Sequence[Vote], *, tenant_id: str | None = None
+    ) -> VoteResult:
+        if self.audit_path is None:
+            return result
+        body: dict[str, Any] = {
+            **result.to_dict(),
+            "votes": [
+                {
+                    "voter": v.voter,
+                    "value_hash": digest(v.value),
+                    "weight": v.weight,
+                    "abstain": v.abstain,
+                }
+                for v in votes
+            ],
+        }
+        if tenant_id is not None:
+            body["tenant_id"] = tenant_id
+        rec = AuditLog.resume(self.audit_path).append("consensus_vote", body)
+        return VoteResult(**{**result.to_dict(), "audit_hash": rec["hash"]})

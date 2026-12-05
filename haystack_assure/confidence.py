@@ -20,8 +20,9 @@ ASSUMPTIONS = (
     "The runs are independent: the agent carries nothing from one run into the next.",
     "The runs resemble real use. A bound for one task and one set of data is a bound for "
     "that task and that data.",
-    "The checks are right. A run counted as failure-free really was; the calibration "
-    "against seeded defects is the evidence for this.",
+    "The checks are sound. Deterministic checks inspect recorded traces and workspace diffs "
+    "directly; reader/examiner accuracy and agent defect-detection recall must be calibrated "
+    "separately against labelled answer keys.",
 )
 
 

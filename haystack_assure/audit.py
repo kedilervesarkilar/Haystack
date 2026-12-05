@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import getpass
 import hashlib
+import hmac
 import json
 import os
+import subprocess
+import sys
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -13,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 GENESIS = "0" * 64
+SIGNING_KEY_ENV = "HAYSTACK_AUDIT_SIGNING_KEY"
 _LOCK_WAIT = 30.0  # seconds a writer waits for another to finish
 _LOCK_STALE = 120.0  # a lock older than this was left by a writer that died
 
@@ -60,6 +65,121 @@ def digest(value: Any) -> str:
     return hashlib.sha256(canonical(value).encode("utf-8")).hexdigest()
 
 
+def sign_head(head: str, key: str | bytes) -> str:
+    """Compute an HMAC-SHA256 signature over an audit record hash."""
+    secret = key.encode("utf-8") if isinstance(key, str) else key
+    if not secret:
+        raise ValueError("audit signing key must not be empty")
+    return hmac.new(secret, head.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def verify_head_signature(head: str, signature: str, key: str | bytes) -> bool:
+    """Constant-time verification of an HMAC-SHA256 record signature."""
+    if not signature or not key:
+        return False
+    return hmac.compare_digest(sign_head(head, key), signature)
+
+
+def make_actor(
+    name: str,
+    *,
+    actor_type: str = "human",
+    role: str = "reviewer",
+    signing_key: str | None = None,
+) -> dict[str, Any]:
+    """Structured actor attribution for human approvals, voids, and releases."""
+    key = signing_key if signing_key is not None else os.environ.get(SIGNING_KEY_ENV)
+    actor: dict[str, Any] = {
+        "id": name.strip(),
+        "actor_type": actor_type,
+        "role": role,
+        "auth": "hmac-sha256" if key else "unverified",
+    }
+    if key:
+        actor["sig"] = sign_head(canonical(actor), key)
+    return actor
+
+
+def session_metadata(*, tenant_id: str | None = None) -> dict[str, Any]:
+    """Capture run-level operator, CLI invocation, and git commit (best-effort)."""
+    try:
+        operator = os.environ.get("HAYSTACK_OPERATOR") or getpass.getuser()
+    except OSError:
+        operator = "unknown"
+    commit: str | None = None
+    try:
+        done = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        if done.returncode == 0 and done.stdout.strip():
+            commit = done.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        commit = None
+    meta: dict[str, Any] = {
+        "operator": operator,
+        "command": list(sys.argv),
+        "git_commit": commit,
+    }
+    if tenant_id is not None:
+        meta["tenant_id"] = tenant_id
+    return meta
+
+
+def write_anchor(
+    anchor_path: Path,
+    audit_path: Path,
+    head: str,
+    *,
+    signing_key: str | None = None,
+    operator: str | None = None,
+    git_commit: str | None = None,
+) -> dict[str, Any]:
+    """Persist an external anchor file binding an audit log to its head hash."""
+    key = signing_key if signing_key is not None else os.environ.get(SIGNING_KEY_ENV)
+    anchor: dict[str, Any] = {
+        "audit": str(audit_path),
+        "head": head,
+        "anchored_at": datetime.now(UTC).isoformat(timespec="seconds"),
+    }
+    if operator:
+        anchor["operator"] = operator
+    if git_commit:
+        anchor["git_commit"] = git_commit
+    if key:
+        anchor["sig"] = sign_head(head, key)
+    anchor_path.parent.mkdir(parents=True, exist_ok=True)
+    anchor_path.write_text(canonical(anchor) + "\n", encoding="utf-8")
+    return anchor
+
+
+def verify_anchor(
+    audit_path: Path,
+    anchor_path: Path,
+    *,
+    signing_key: str | None = None,
+) -> tuple[bool, str]:
+    """Verify an audit log against an external anchor file (and signature if present)."""
+    try:
+        anchor = json.loads(anchor_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return False, f"cannot read anchor {anchor_path}: {exc}"
+    if not isinstance(anchor, dict) or not isinstance(anchor.get("head"), str):
+        return False, f"invalid anchor file: {anchor_path}"
+    head = anchor["head"]
+    key = signing_key if signing_key is not None else os.environ.get(SIGNING_KEY_ENV)
+    if "sig" in anchor:
+        if not key:
+            return False, "anchor is signed; provide signing_key or HAYSTACK_AUDIT_SIGNING_KEY"
+        if not verify_head_signature(head, str(anchor["sig"]), key):
+            return False, "anchor signature does not match head hash"
+    elif key:
+        return False, "signing key configured, but anchor is unsigned"
+    return verify_ends_at(audit_path, head)
+
+
 def lines(text: str) -> list[str]:
     """The records of a JSONL text, one per line.
 
@@ -76,7 +196,12 @@ def read_log(path: Path) -> Records:
 
 class AuditLog:
     def __init__(
-        self, path: Path, replace: bool = False, *, session: dict[str, Any] | None = None
+        self,
+        path: Path,
+        replace: bool = False,
+        *,
+        session: dict[str, Any] | None = None,
+        signing_key: str | None = None,
     ) -> None:
         """Start a log, optionally claiming it with its first session record.
 
@@ -84,6 +209,8 @@ class AuditLog:
         """
         self.path = path
         self.head = GENESIS
+        self.seq = 0
+        self._signing_key = signing_key
         path.parent.mkdir(parents=True, exist_ok=True)
         self._stat: tuple[int, int] = (0, 0)
         with _held(path):
@@ -98,12 +225,14 @@ class AuditLog:
                 self._write("session", session, mode="w")
 
     @classmethod
-    def resume(cls, path: Path) -> AuditLog:
+    def resume(cls, path: Path, *, signing_key: str | None = None) -> AuditLog:
         """Continue the log at `path`, so that later records extend its chain. A log
         that does not exist yet is begun by the first record appended."""
         log = cls.__new__(cls)
         log.path = path
         log.head = GENESIS
+        log.seq = 0
+        log._signing_key = signing_key
         log._stat = (-1, -1)  # not read yet: the first append looks at what is there
         path.parent.mkdir(parents=True, exist_ok=True)
         return log
@@ -119,11 +248,18 @@ class AuditLog:
                 stat = (0, 0)
             records: Records | None = None
             if stat != self._stat:  # somebody else has written since we last did
-                records = read_verified_log(self.path) if stat[0] else []
+                records = (
+                    read_verified_log(self.path, signing_key=self._signing_key) if stat[0] else []
+                )
                 self.head = records[-1]["hash"] if records else GENESIS
+                self.seq = len(records)
             if callable(body):
                 if records is None:
-                    records = read_verified_log(self.path) if stat[0] else []
+                    records = (
+                        read_verified_log(self.path, signing_key=self._signing_key)
+                        if stat[0]
+                        else []
+                    )
                 body = body(records)
             return self._write(kind, body)
 
@@ -131,20 +267,28 @@ class AuditLog:
         clean = {
             key: value
             for key, value in body.items()
-            if key not in ("kind", "at", "prev", "hash")
+            if key not in ("kind", "at", "prev", "hash", "seq", "sig")
         }
-        record = {
+        next_seq = 1 if mode == "w" else self.seq + 1
+        record: dict[str, Any] = {
             **clean,
+            "seq": next_seq,
             "kind": kind,
             "at": datetime.now(UTC).isoformat(timespec="seconds"),
             "prev": self.head,
         }
         record["hash"] = digest(record)
+        key = (
+            self._signing_key if self._signing_key is not None else os.environ.get(SIGNING_KEY_ENV)
+        )
+        if key:
+            record["sig"] = sign_head(record["hash"], key)
         with self.path.open(mode, encoding="utf-8", newline="\n") as log:
             log.write(canonical(record) + "\n")
             log.flush()
             os.fsync(log.fileno())
         self.head = record["hash"]
+        self.seq = next_seq
         st = self.path.stat()
         self._stat = (st.st_size, st.st_mtime_ns)
         return record
@@ -192,22 +336,26 @@ def _held(path: Path) -> Iterator[None]:
                 time.sleep(0.01)
 
 
-def verify_chain(path: Path) -> tuple[bool, str]:
+def verify_chain(path: Path, *, signing_key: str | None = None) -> tuple[bool, str]:
     """Check that no record was altered, removed or reordered since the log was written."""
     try:
-        records = read_verified_log(path)
+        records = read_verified_log(path, signing_key=signing_key)
     except (ValueError, OSError, UnicodeDecodeError) as exc:
         return False, str(exc)
     if not records:
         return False, "0 records: audit log is empty"
     head = records[-1]["hash"]
-    return True, f"{len(records)} records, chain intact, head {head[:12]}"
+    signed = all("sig" in r for r in records)
+    note = ", signed" if signed else ""
+    return True, f"{len(records)} records, chain intact{note}, head {head[:12]}"
 
 
-def read_verified_log(path: Path) -> Records:
-    """Read and verify a single snapshot of the log."""
+def read_verified_log(path: Path, *, signing_key: str | None = None) -> Records:
+    """Read and verify a single snapshot of the log, including sequence gaps and signatures."""
+    key = signing_key if signing_key is not None else os.environ.get(SIGNING_KEY_ENV)
     head = GENESIS
     records: Records = []
+    seen_seq = False
     for number, line in enumerate(lines(path.read_text(encoding="utf-8")), start=1):
         try:
             record = json.loads(line)
@@ -220,27 +368,43 @@ def read_verified_log(path: Path) -> Records:
             raise ValueError(f"record {number} has no valid hash")
         if record.get("prev") != head:
             raise ValueError(f"record {number} does not follow record {number - 1}")
-        if digest({key: value for key, value in record.items() if key != "hash"}) != claimed:
+        if "seq" in record:
+            seen_seq = True
+            if record["seq"] != number:
+                raise ValueError(
+                    f"sequence gap at record {number}: expected seq {number}, got {record['seq']!r}"
+                )
+        elif seen_seq:
+            raise ValueError(f"record {number} missing seq after sequenced records")
+        payload = {k: v for k, v in record.items() if k not in ("hash", "sig")}
+        if digest(payload) != claimed:
             raise ValueError(f"record {number} does not match its hash")
+        if "sig" in record:
+            if key and not verify_head_signature(claimed, str(record["sig"]), key):
+                raise ValueError(f"record {number} signature verification failed")
+        elif signing_key:
+            raise ValueError(f"record {number} is unsigned while signing_key was required")
         head = claimed
         records.append(record)
     return records
 
 
-def verify_ends_at(path: Path, head: str) -> tuple[bool, str]:
+def verify_ends_at(
+    path: Path, head: str, *, signing_key: str | None = None
+) -> tuple[bool, str]:
     """Check that the log's chain is intact, still holds `head`, and only expected records follow.
 
     A chain proves that the records it holds follow one another. It cannot show that
     records are missing from its end, and whoever can rewrite the whole file can rewrite
     every hash in it. Both are settled by a hash of the last record kept somewhere else:
     in the summary written with the log, and better in a place the holder of the log
-    cannot change, such as the commit that published it.
+    cannot change, such as the commit that published it or a signed external anchor.
 
     Records added after `head` are accepted if they are decisions and voids (for an audit
     log ending at a summary), or gate/release records (for a gate log).
     """
     try:
-        records = read_verified_log(path)
+        records = read_verified_log(path, signing_key=signing_key)
     except (ValueError, OSError, UnicodeDecodeError) as exc:
         return False, str(exc)
     return verify_ending(records, head)
@@ -258,10 +422,18 @@ def verify_ending(records: Records, head: str) -> tuple[bool, str]:
         )
     idx = hashes.index(head)
     at_head = records[idx]
+    _EXTRA_KINDS = (
+        "quarantine",
+        "quarantine_release",
+        "drift",
+        "consensus_vote",
+        "replay",
+        "handoff",
+    )
     allowed = (
-        ("gate", "release")
-        if at_head.get("kind") in ("gate", "release")
-        else ("review", "void")
+        ("gate", "release", *_EXTRA_KINDS)
+        if at_head.get("kind") in ("gate", "release", *_EXTRA_KINDS)
+        else ("review", "void", *_EXTRA_KINDS)
     )
     later = [str(record.get("kind") or "unknown") for record in records[idx + 1 :]]
     unexpected = sorted({kind for kind in later if kind not in allowed})

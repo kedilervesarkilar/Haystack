@@ -307,16 +307,49 @@ class ModelProxy:
             request = json.loads(body)
             reply = _assemble(answer) if streamed else json.loads(answer)
         except ValueError:
-            return  # not a chat completion; nothing to learn from it
-        message = (reply.get("choices") or [{}])[0].get("message") or {}
-        counted = reply.get("usage") or {}
+            return  # not a JSON model exchange; nothing to learn from it
+        if not isinstance(request, dict) or not isinstance(reply, dict):
+            return
+
+        # Support OpenAI Chat Completions, Anthropic Messages API, and Gemini generateContent.
+        if "choices" in reply:
+            message = (reply.get("choices") or [{}])[0].get("message") or {}
+            counted = reply.get("usage") or {}
+            prompt_tokens = counted.get("prompt_tokens") or 0
+            completion_tokens = counted.get("completion_tokens") or 0
+            model_name = reply.get("model")
+            exchange = [*(request.get("messages") or []), message]
+        elif reply.get("type") == "message" or isinstance(reply.get("content"), list):
+            # Native Anthropic Messages API
+            message = _from_anthropic_message(reply)
+            counted = reply.get("usage") or {}
+            prompt_tokens = counted.get("input_tokens") or 0
+            completion_tokens = counted.get("output_tokens") or 0
+            model_name = reply.get("model") or request.get("model")
+            exchange = [
+                *(_from_anthropic_request(request.get("messages") or [])),
+                message,
+            ]
+        elif "candidates" in reply:
+            # Native Google Gemini generateContent API
+            message = _from_gemini_reply(reply)
+            counted = reply.get("usageMetadata") or {}
+            prompt_tokens = counted.get("promptTokenCount") or 0
+            completion_tokens = counted.get("candidatesTokenCount") or 0
+            model_name = reply.get("modelVersion") or request.get("model")
+            exchange = [
+                *(_from_gemini_contents(request.get("contents") or [])),
+                message,
+            ]
+        else:
+            return
+
         with self._lock:
             self.usage["calls"] += 1
-            if reply.get("model") and reply["model"] not in self.usage["served"]:
-                self.usage["served"].append(reply["model"])
-            for key in ("prompt_tokens", "completion_tokens"):
-                self.usage[key] += counted.get(key) or 0
-            exchange = [*(request.get("messages") or []), message]
+            if model_name and model_name not in self.usage["served"]:
+                self.usage["served"].append(model_name)
+            self.usage["prompt_tokens"] += prompt_tokens
+            self.usage["completion_tokens"] += completion_tokens
             if len(exchange) > len(self.conversation):
                 self.conversation = exchange
             for item in exchange:
@@ -333,6 +366,119 @@ class ModelProxy:
                     if cid:
                         self._seen_call_ids.add(cid)
                     self._seen_calls.append(call)
+
+
+def _from_anthropic_message(reply: dict[str, Any]) -> dict[str, Any]:
+    texts: list[str] = []
+    calls: list[dict[str, Any]] = []
+    for block in reply.get("content") or []:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "text":
+            texts.append(str(block.get("text") or ""))
+        elif block.get("type") == "tool_use":
+            calls.append(
+                {
+                    "id": str(block.get("id") or f"anth-{len(calls)}"),
+                    "type": "function",
+                    "function": {
+                        "name": str(block.get("name") or ""),
+                        "arguments": json.dumps(block.get("input") or {}, ensure_ascii=False),
+                    },
+                }
+            )
+    msg: dict[str, Any] = {"role": "assistant", "content": "\n".join(texts)}
+    if calls:
+        msg["tool_calls"] = calls
+    return msg
+
+
+def _from_anthropic_request(messages: list[Any]) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if msg.get("role") == "assistant" and isinstance(content, list):
+            normalized.append(_from_anthropic_message(msg))
+        elif isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_result":
+                    raw = block.get("content")
+                    text = _content_text(raw) if not isinstance(raw, str) else raw
+                    normalized.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": str(block.get("tool_use_id") or ""),
+                            "content": text or "",
+                        }
+                    )
+        else:
+            normalized.append(msg)
+    return normalized
+
+
+def _from_gemini_parts(parts: list[Any], *, role: str) -> list[dict[str, Any]]:
+    texts: list[str] = []
+    calls: list[dict[str, Any]] = []
+    tools: list[dict[str, Any]] = []
+    for idx, part in enumerate(parts):
+        if not isinstance(part, dict):
+            continue
+        if isinstance(part.get("text"), str):
+            texts.append(part["text"])
+        if isinstance(part.get("functionCall"), dict):
+            fc = part["functionCall"]
+            name = str(fc.get("name") or "")
+            calls.append(
+                {
+                    "id": f"gem-{name}-{idx}",
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "arguments": json.dumps(fc.get("args") or {}, ensure_ascii=False),
+                    },
+                }
+            )
+        if isinstance(part.get("functionResponse"), dict):
+            fr = part["functionResponse"]
+            name = str(fr.get("name") or "")
+            tools.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": f"gem-{name}-0",
+                    "content": json.dumps(fr.get("response") or {}, ensure_ascii=False),
+                }
+            )
+    out: list[dict[str, Any]] = []
+    if texts or calls:
+        msg: dict[str, Any] = {
+            "role": "assistant" if role == "model" else role,
+            "content": "\n".join(texts),
+        }
+        if calls:
+            msg["tool_calls"] = calls
+        out.append(msg)
+    out.extend(tools)
+    return out
+
+
+def _from_gemini_contents(contents: list[Any]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for item in contents:
+        if isinstance(item, dict):
+            out.extend(
+                _from_gemini_parts(item.get("parts") or [], role=str(item.get("role") or "user"))
+            )
+    return out
+
+
+def _from_gemini_reply(reply: dict[str, Any]) -> dict[str, Any]:
+    cand = (reply.get("candidates") or [{}])[0]
+    content = cand.get("content") if isinstance(cand, dict) else {}
+    parts = content.get("parts") if isinstance(content, dict) else []
+    built = _from_gemini_parts(parts or [], role="model")
+    return built[0] if built else {"role": "assistant", "content": ""}
 
 
 def trace_from_conversation(
@@ -368,6 +514,7 @@ def trace_from_conversation(
                 result=None if failed else _parsed(answers.get(call.get("id"))),
                 error=failed,
                 faults=altered.get("faults") or (),
+                llm_call=True,
             )
     return trace
 

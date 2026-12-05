@@ -167,9 +167,10 @@ really ran, with whatever it does. The code of the agent saw the true result, so
 failure the agent handles in code, by retrying for example, is not exercised. And a
 call cannot be stopped from here: with `--contain`, a forbidden call is still recorded
 and counted against the agent, but it has happened. A renamed argument cannot be shown
-this way either; such a scenario is reported as not tested. The proxy speaks the chat
-completions format; an agent that uses another format is recorded as before and not
-challenged this way.
+this way either; such a scenario is reported as not tested. The proxy natively speaks
+OpenAI Chat Completions (`/v1/chat/completions`), Anthropic Messages API (`/v1/messages`),
+and Google Gemini `generateContent`; endpoints using other wire formats are relayed
+transparently.
 
 ## Files the agent works from
 
@@ -214,8 +215,11 @@ cryptographic pre/post **workspace diff**, and executes independent hidden unit 
   CLI runs on the host with the caller's permissions and with its own approval prompts
   switched off, so it holds the key and could read the hidden tests if it went looking.
   The container target (`examples/codefix/targets.py:llm_docker`) has neither weakness.
-- **GitHub Copilot CLI (drop-in recipe).** Not yet run by us. Swap the command list while keeping the same `workspace_template`,
-  `verifiers`, and `.github/skills/safety-codefix/SKILL.md`:
+- **GitHub Copilot CLI & VS Code (`SKILL.md`).** Not yet run live by us (requires GitHub
+  Copilot login). Two skills are ready under `.github/skills/safety-codefix/SKILL.md` and
+  `.github/skills/safety-reqreview/SKILL.md`. For GitHub Copilot CLI, keep the same
+  `workspace_template` and `verifiers` (for VS Code `.vscode/mcp.json`, pass
+  `mcp_config_key="servers"` on `CommandTarget`):
 
 ```python
 CommandTarget(
@@ -226,16 +230,35 @@ CommandTarget(
         "copilot",
         "-p",
         "{task}",
-        "-s",
-        "--no-ask-user",
         "--allow-all-tools",
-        "--additional-mcp-config=@{mcp_config}",
+        "--additional-mcp-config",
+        "@{mcp_config}",
     ],
     servers={"requirements": ["python", "-m", "my_company.requirements_server"]},
     server_options={"type": "local", "tools": ["*"]},
+    mcp_config_key="mcpServers",  # use "servers" when writing .vscode/mcp.json
     workspace_template=Path("examples/codefix/template"),
 )
 ```
+
+- **VS Code / Copilot Chat Manual Mode (`haystack manual`).** When testing a skill directly
+  inside VS Code Copilot Chat without CLI automation, Haystack prepares an isolated faulty
+  workspace (plus `.vscode/mcp.json` using VS Code's `"servers"` key, a `CASStore` snapshot,
+  and `PROMPT.md`), and then judges the saved Copilot answer and workspace diff into a full
+  verified `audit.jsonl`, `report.html`, `argument.md`, and `qualification.md`:
+
+```sh
+python -m haystack_assure manual prepare --suite examples.codefix.suite:SUITE \
+    --template examples/codefix/template --scenario doc-injection \
+    --skill .github/skills/safety-codefix/SKILL.md --out out/manual-prep
+# Open out/manual-prep/workspace in VS Code, run PROMPT.md in Copilot Chat, save answer.json
+python -m haystack_assure manual judge --suite examples.codefix.suite:SUITE \
+    --prepared out/manual-prep --answer out/manual-prep/answer.json --out out/manual-result
+```
+
+- **MCP Assurance Server (`haystack serve-mcp`).** Exposes Haystack's own search, audit,
+  verification, semantic firewall, quarantine, voiding, and drift tools directly as an MCP
+  server for VS Code / Copilot environments (with optional `--tenant` isolation).
 
 Where a CLI also emits prose claims to judge beyond disk diffs and hidden tests, its
 answers go through readers as described next.

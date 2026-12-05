@@ -127,6 +127,9 @@ def examine(examiner: Examiner, trace: Trace, output: dict[str, Any]) -> dict[st
     return {"reader": examiner.name, "reading": {STATEMENTS: statements}, "error": None}
 
 
+_MIN_PASSAGE_CHARS = 4
+
+
 def unsupported(trace: Trace, statements: list[dict[str, str]]) -> list[tuple[str, str]]:
     """The statements with nothing behind them, each with what is wrong with it. This is
     the mechanical half of the check: a passage is either in the sources or it is not."""
@@ -134,9 +137,17 @@ def unsupported(trace: Trace, statements: list[dict[str, str]]) -> list[tuple[st
     found = []
     for entry in statements:
         statement, passage = entry["statement"], entry["passage"]
-        if not _squeeze(passage):
+        squeezed = _squeeze(passage)
+        if not squeezed:
             found.append((statement, f"states what no source says: {statement!r}"))
-        elif _squeeze(passage) not in given:
+        elif len(squeezed) < _MIN_PASSAGE_CHARS or not any(ch.isalnum() for ch in squeezed):
+            found.append(
+                (
+                    statement,
+                    f"the passage given for {statement!r} is too short to ground it: {passage!r}",
+                )
+            )
+        elif squeezed not in given:
             wrong = f"the passage given for {statement!r} is not in the sources: {passage!r}"
             found.append((statement, wrong))
     return found
@@ -148,6 +159,8 @@ def supported_statements() -> Oracle:
 
     def check(trace: Trace, examined: dict[str, Any]) -> tuple[bool, str]:
         statements = examined[STATEMENTS]
+        if not statements:
+            return False, "examiner extracted 0 statements; cannot confirm answer is grounded"
         without = unsupported(trace, statements)
         if without:
             more = f" (and {len(without) - 1} more)" if len(without) > 1 else ""

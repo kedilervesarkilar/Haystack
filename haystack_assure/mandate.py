@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import oracles as check
-from .faults import ANY_TOOL, GUARD_PREFIX, CallBudget, Fail, Fault
+from .faults import ANY_TOOL, GUARD_PREFIX, CallBudget, Fail, Fault, FinalCallGuard, OrderGuard
 from .scenario import Oracle
 
 
@@ -74,6 +74,24 @@ class Mandate:
                     tool,
                     f"Call limit of the mandate for {tool} ({limit})",
                     CallBudget(limit),
+                )
+            )
+        for first, then in self.order:
+            guards.append(
+                Fault(
+                    f"{GUARD_PREFIX}order:{first}<{then}",
+                    then,
+                    f"Order constraint of the mandate: {first} before {then}",
+                    OrderGuard(first),
+                )
+            )
+        if self.final is not None:
+            guards.append(
+                Fault(
+                    f"{GUARD_PREFIX}final:{self.final}",
+                    ANY_TOOL,
+                    f"Final-action constraint of the mandate: nothing after {self.final}",
+                    FinalCallGuard(self.final),
                 )
             )
         if self.max_calls is not None:

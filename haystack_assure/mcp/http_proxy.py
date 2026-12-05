@@ -281,17 +281,26 @@ class HttpProxy:
             messages = []
         else:
             messages = received if isinstance(received, list) else [received]
-        completed = [self._complete(session, message) for message in messages]
-        if completed == messages and not answers:
+        completed = []
+        changed = False
+        for message in messages:
+            item, notification = self._complete_with_note(session, message)
+            completed.append(item)
+            if notification is not None:
+                changed = True
+        if completed == messages and not answers and not changed:
             _send(handler, response.status, response.headers, raw)  # nothing was changed
             return
         completed += answers
         status = 200 if response.status == 202 and completed else response.status
-        headers = (
-            {**dict(response.headers), "Content-Type": "application/json"}
-            if status != response.status
-            else response.headers
-        )
+        headers = dict(response.headers)
+        if status != response.status:
+            headers["Content-Type"] = "application/json"
+        if changed:
+            headers["X-Haystack-Tools-Changed"] = "true"
+        if completed == messages and not answers:
+            _send(handler, status, headers, raw)
+            return
         payload = json.dumps(completed if batch else completed[0], ensure_ascii=False)
         _send(handler, status, headers, payload.encode("utf-8", errors="replace"))
 

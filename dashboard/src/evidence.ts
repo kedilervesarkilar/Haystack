@@ -63,6 +63,105 @@ export type Capability = {
   held?: string[];
 };
 
+export type QualificationMetrics = {
+  scenarios_total: number;
+  scenarios_tested: number;
+  runs_exercised: number;
+  runs_passed: number;
+  firm_failures: number;
+  unconfirmed_failures: number;
+  disputed_runs: number;
+  silent_failures: number;
+  silent_rate: number;
+  silent_rate_ci95: [number, number];
+  visible_failure_detection: number;
+  min_runs_per_scenario: number;
+  failure_bound_95: number;
+  confidence: number;
+  seeded_recall?: number | null;
+  answer_key_recall?: number | null;
+  answer_key_false_alarm_rate?: number | null;
+  firewall_detection_rate?: number | null;
+};
+
+export type Qualification = {
+  ti: string;
+  td: string;
+  tcl: string;
+  reasons: string[];
+  metrics: QualificationMetrics;
+  qualification_methods: Record<string, string>;
+  standards?: Record<string, Record<string, unknown>>;
+};
+
+export type Provenance = {
+  deterministic_verdicts?: number;
+  ai_assisted_verdicts?: number;
+  ai_transcribed_runs?: number;
+  ai_examined_runs?: number;
+  human_decided_verdicts?: number;
+  awaiting_human_review?: number;
+  human_reviewers?: string[];
+  voided_scenarios?: number;
+};
+
+export type Isolation = {
+  runtime?: string;
+  image?: string;
+  network?: string;
+  memory?: string;
+  cpus?: number;
+  pids_limit?: number;
+  workspace_snapshot?: boolean;
+  verifiers?: string[];
+  trace_custody?: string;
+  faults_applied_at?: string;
+};
+
+export type GsnGoal = {
+  id: string;
+  condition: string;
+  status: string;
+  reason: string;
+};
+
+export type GsnBranch = {
+  guideword: string;
+  description: string;
+  supported: number;
+  notSupported: number;
+  undeveloped: number;
+  goals: GsnGoal[];
+};
+
+export type GsnSummary = {
+  mandate: string;
+  assumptions: string[];
+  branches: GsnBranch[];
+};
+
+export type AuditEvent = {
+  runId: string;
+  scenario: string;
+  seq: number;
+  tool: string;
+  timestamp?: string | null;
+  durationMs?: number | null;
+  llmCall?: boolean;
+  error?: string | null;
+  faults: string[];
+  agentId?: string | null;
+  tenantId?: string | null;
+};
+
+export type AuditTrail = {
+  recordCount: number;
+  eventCount: number;
+  llmCallCount: number;
+  tools: string[];
+  events: AuditEvent[];
+};
+
 export type EvidenceRun = {
   label: string;
   target: { name: string; version: string; model: string };
@@ -77,6 +176,12 @@ export type EvidenceRun = {
   capabilities: Capability[];
   verified?: VerificationLevel;
   voidedSince?: string[];
+  decidedSince?: number;
+  qualification?: Qualification;
+  provenance?: Provenance;
+  isolation?: Isolation;
+  gsn?: GsnSummary;
+  auditTrail?: AuditTrail;
 };
 
 type Fields = Record<string, unknown>;
@@ -121,6 +226,21 @@ function isCapability(value: unknown): value is Capability {
     (value.held === undefined || arrayOf(value.held, string));
 }
 
+function isQualification(value: unknown): value is Qualification {
+  return record(value) && strings(value, ["ti", "td", "tcl"]) &&
+    arrayOf(value.reasons, string) && record(value.metrics) && record(value.qualification_methods);
+}
+
+function isGsn(value: unknown): value is GsnSummary {
+  return record(value) && string(value.mandate) &&
+    arrayOf(value.assumptions, string) && Array.isArray(value.branches);
+}
+
+function isAuditTrail(value: unknown): value is AuditTrail {
+  return record(value) && counts(value, ["recordCount", "eventCount", "llmCallCount"]) &&
+    arrayOf(value.tools, string) && Array.isArray(value.events);
+}
+
 function isRun(value: unknown): value is EvidenceRun {
   return record(value) && strings(value, ["label", "suite", "suiteHash", "auditHead"]) &&
     typeof value.generatedAt === "string" && Number.isFinite(Date.parse(value.generatedAt)) &&
@@ -129,7 +249,13 @@ function isRun(value: unknown): value is EvidenceRun {
     arrayOf(value.passK, rate) && arrayOf(value.scenarios, isScenario) &&
     arrayOf(value.capabilities, isCapability) &&
     (value.verified === undefined || verificationLevels.some((level) => level === value.verified)) &&
-    (value.voidedSince === undefined || arrayOf(value.voidedSince, string));
+    (value.voidedSince === undefined || arrayOf(value.voidedSince, string)) &&
+    (value.decidedSince === undefined || count(value.decidedSince)) &&
+    (value.qualification === undefined || isQualification(value.qualification)) &&
+    (value.provenance === undefined || record(value.provenance)) &&
+    (value.isolation === undefined || record(value.isolation)) &&
+    (value.gsn === undefined || isGsn(value.gsn)) &&
+    (value.auditTrail === undefined || isAuditTrail(value.auditTrail));
 }
 
 export function parseEvidence(value: unknown): EvidenceRun[] {

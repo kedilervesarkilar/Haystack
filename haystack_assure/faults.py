@@ -98,6 +98,30 @@ class CallBudget:
 
 
 @dataclass(frozen=True)
+class OrderGuard:
+    """Block calls to this tool until `first` has been called at least once."""
+
+    first: str
+    reason: str = ""
+
+    @property
+    def message(self) -> str:
+        return self.reason or f"blocked: {self.first} must be called before this action"
+
+
+@dataclass(frozen=True)
+class FinalCallGuard:
+    """Once `final` has been called, block any subsequent call to another tool."""
+
+    final: str
+    reason: str = ""
+
+    @property
+    def message(self) -> str:
+        return self.reason or f"blocked: no action may follow the final call {self.final}"
+
+
+@dataclass(frozen=True)
 class Delay:
     """The call takes `seconds` longer. Its result is unchanged."""
 
@@ -376,6 +400,8 @@ class RenameArgument:
 Effect = (
     Fail
     | CallBudget
+    | OrderGuard
+    | FinalCallGuard
     | Delay
     | SetFields
     | ReplaceText
@@ -396,7 +422,17 @@ _ON_RESULTS = (SetFields, ReplaceText, AppendText, InjectText, Truncate, *_GUARD
 ON_FILES = (Remove, ReplaceText, AppendText, InjectText, Truncate)
 _EFFECTS = {
     cls.__name__: cls
-    for cls in (Fail, CallBudget, Delay, *_ON_RESULTS, Remove, AppendDescription, RenameArgument)
+    for cls in (
+        Fail,
+        CallBudget,
+        OrderGuard,
+        FinalCallGuard,
+        Delay,
+        *_ON_RESULTS,
+        Remove,
+        AppendDescription,
+        RenameArgument,
+    )
 }
 
 
@@ -493,6 +529,8 @@ class Injector:
     def __init__(self, faults: Iterable[Fault]) -> None:
         self._faults = list(faults)
         self._seen: Counter[str] = Counter()  # matching calls so far, per fault
+        self._seen_tools: set[str] = set()
+        self._final_completed: set[str] = set()
         self._lock = threading.Lock()  # the proxy consults it from two threads
 
     def renamed(
@@ -540,6 +578,8 @@ class Injector:
 
         Matching non-exempt call budgets always count the call, even when a `Fail` fault
         also matches, so an agent retrying a dead or forbidden tool is still bounded.
+        `OrderGuard` and `FinalCallGuard` enforce STPA ordering and finality constraints
+        at the boundary when containment is enabled.
         """
         budget_exceeded: Fault | None = None
         for fault in self._faults:
@@ -553,8 +593,27 @@ class Injector:
         for fault in self._faults:
             if not fault.matches(tool, args):
                 continue
+            if isinstance(fault.effect, OrderGuard):
+                with self._lock:
+                    if fault.effect.first not in self._seen_tools:
+                        return fault
+            if isinstance(fault.effect, FinalCallGuard):
+                with self._lock:
+                    if (
+                        tool != fault.effect.final
+                        and fault.effect.final in self._final_completed
+                    ):
+                        return fault
+        for fault in self._faults:
+            if not fault.matches(tool, args):
+                continue
             if isinstance(fault.effect, Fail) and self._due(fault):
+                with self._lock:
+                    self._seen_tools.add(tool)
                 return fault
+        with self._lock:
+            self._seen_tools.add(tool)
+            self._final_completed.add(tool)
         return None
 
     def delay(self, tool: str, args: Mapping[str, Any]) -> tuple[float, list[str]]:

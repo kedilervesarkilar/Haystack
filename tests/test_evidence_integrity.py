@@ -395,8 +395,15 @@ class TheSameResultsHoweverManyRunsAtOnce(Scratch):
         out = self.folder / f"jobs{jobs}"
         run_suite(eager(), SUITE, 6, out, derive_scenarios=True, jobs=jobs)
         runs = [entry for entry in read_log(out / "audit.jsonl") if entry["kind"] == "run"]
+        def strip_timing(trace):
+            return [
+                {k: v for k, v in step.items() if k not in ("timestamp", "duration_ms")}
+                for step in trace
+            ]
+
         return {
-            entry["run_id"]: (entry["state"], entry["output"], entry["trace"]) for entry in runs
+            entry["run_id"]: (entry["state"], entry["output"], strip_timing(entry["trace"]))
+            for entry in runs
         }
 
     def test_one_at_a_time_and_four_at_a_time_give_the_same_run_for_run(self):

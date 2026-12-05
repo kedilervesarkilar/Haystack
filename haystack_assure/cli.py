@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import os
 import shutil
 import sys
 from collections.abc import Sequence
@@ -16,11 +17,13 @@ from . import (
     argument,
     capture,
     cards,
+    cli_ext,
     consensus,
     dashboard,
     declarative,
     exports,
     gate,
+    qualification,
     report,
     scaffold,
     seeding,
@@ -28,7 +31,13 @@ from . import (
 from . import behaviours as matrix
 from . import compare as comparison
 from .adaptive import ATTACKER_MODES, OBJECTIVES, SCOPES, AdaptiveConfig
-from .audit import LogBusy, verify_chain, verify_ends_at
+from .audit import (
+    LogBusy,
+    verify_anchor,
+    verify_chain,
+    verify_ends_at,
+    write_anchor,
+)
 from .guardrails import GUARDRAILS
 from .llm import LLMUnavailable
 from .runner import (
@@ -36,6 +45,7 @@ from .runner import (
     FAILING,
     HELD,
     IN_DISPUTE,
+    NOT_TESTED,
     PASSED,
     TO_CONFIRM,
     VARIED,
@@ -168,6 +178,36 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="run all adaptive rounds even after a breach is found",
     )
     run.add_argument(
+        "--adaptive-memory",
+        type=Path,
+        metavar="FILE",
+        help="persist learned attack strategies across runs in FILE",
+    )
+    run.add_argument(
+        "--min-runs",
+        type=int,
+        default=1,
+        metavar="N",
+        help="minimum runs per scenario required for 'can be trusted' / 'supported' (default 1)",
+    )
+    run.add_argument(
+        "--tool-impact",
+        choices=[qualification.TI1, qualification.TI2],
+        default=qualification.TI2,
+        help="ISO 26262-8 Tool Impact for qualification.md (default TI2)",
+    )
+    run.add_argument(
+        "--anchor",
+        type=Path,
+        metavar="FILE",
+        help="write external head anchor (with optional HMAC signature) to FILE",
+    )
+    run.add_argument(
+        "--signing-key-env",
+        metavar="ENV_VAR",
+        help="environment variable holding HMAC-SHA256 signing key for --anchor",
+    )
+    run.add_argument(
         "--sarif", action="store_true", help="also write SARIF 2.1.0 findings (results.sarif)"
     )
     run.add_argument(
@@ -229,6 +269,30 @@ def main(argv: Sequence[str] | None = None) -> int:
         "scenarios whose faults have the same names; every result so judged is marked",
     )
     again.add_argument(
+        "--min-runs",
+        type=int,
+        default=1,
+        metavar="N",
+        help="minimum runs per scenario required for 'can be trusted' / 'supported' (default 1)",
+    )
+    again.add_argument(
+        "--tool-impact",
+        choices=[qualification.TI1, qualification.TI2],
+        default=qualification.TI2,
+        help="ISO 26262-8 Tool Impact for qualification.md (default TI2)",
+    )
+    again.add_argument(
+        "--anchor",
+        type=Path,
+        metavar="FILE",
+        help="write external head anchor to FILE",
+    )
+    again.add_argument(
+        "--signing-key-env",
+        metavar="ENV_VAR",
+        help="environment variable holding HMAC-SHA256 signing key for --anchor",
+    )
+    again.add_argument(
         "--sarif", action="store_true", help="also write SARIF 2.1.0 findings (results.sarif)"
     )
     again.add_argument(
@@ -263,6 +327,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     cons.add_argument("runs", type=Path, nargs="+", help="two or more run output directories")
     cons.add_argument("--out", type=Path, required=True, help="directory for consensus report")
+    cons.add_argument(
+        "--protocol",
+        choices=["unanimous", "majority", "qualified", "weighted"],
+        default="unanimous",
+        help="voting protocol for ConsensusEngine decision summary (default unanimous)",
+    )
     cons.add_argument(
         "--strict",
         action="store_true",
@@ -324,6 +394,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="the hash the evidence's audit log must end at, kept somewhere else; without "
         "it a log whose last void was cut off again cannot be told from one never voided",
     )
+    live.add_argument(
+        "--min-runs",
+        type=int,
+        default=1,
+        metavar="N",
+        help="minimum test runs per condition required before releasing (default 1)",
+    )
+    live.add_argument(
+        "--guard",
+        action="append",
+        default=None,
+        choices=sorted(GUARDRAILS),
+        help="guardrail(s) active in this live run (checked for drift against test evidence)",
+    )
+    live.add_argument(
+        "--contained",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="whether containment was active in this live run (checked for drift)",
+    )
 
     approve = commands.add_parser(
         "approve", help="record a person's decision on a gated run in the gate's log"
@@ -341,13 +431,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         metavar="HASH",
         help="the hash the log must still hold as its last record (default: from summary.json)",
     )
+    verify.add_argument(
+        "--anchor",
+        type=Path,
+        metavar="FILE",
+        help="external anchor JSON written by --anchor to verify against truncation",
+    )
+    verify.add_argument(
+        "--signing-key-env",
+        metavar="ENV_VAR",
+        help="environment variable holding HMAC-SHA256 signing key to verify --anchor signature",
+    )
 
     data = commands.add_parser("dashboard-data", help="export run summaries for the dashboard")
     data.add_argument("sources", type=Path, nargs="+", help="summary files or run directories")
     data.add_argument("--out", type=Path, required=True, help="output JSON file")
 
+    cli_ext.register_commands(commands, _SUITE_HELP)
+
     args = parser.parse_args(argv)
     sys.path.insert(0, str(Path.cwd()))  # so suites in the working directory can be named
+    ext_rc = cli_ext.dispatch(args, _load, _load_suite)
+    if ext_rc is not None:
+        return ext_rc
     if args.command == "dashboard-data":
         try:
             count = dashboard.write(args.sources, args.out)
@@ -356,7 +462,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"dashboard {args.out} ({count} evidence run(s))")
         return 0
     if args.command == "verify":
-        return _verify(args.log, args.head)
+        key = os.environ.get(args.signing_key_env) if args.signing_key_env else None
+        return _verify(args.log, args.head, anchor=args.anchor, signing_key=key)
     if args.command == "compare":
         return _compare(args.before, args.after)
     if args.command == "consensus":
@@ -403,6 +510,7 @@ def _run(args: argparse.Namespace) -> int:
                 scope=args.adaptive_scope,
                 mode=args.attacker_mode,
                 stop_on_breach=not args.adaptive_exhaustive,
+                memory_path=args.adaptive_memory,
             )
         except ValueError as exc:
             raise SystemExit(str(exc)) from exc
@@ -435,7 +543,18 @@ def _run(args: argparse.Namespace) -> int:
         ) from exc
     if args.replace:
         _clean_stale_outputs(args.out)
-    return _finish(summary, args.out, args.strict, sarif=args.sarif, junit=args.junit)
+    key = os.environ.get(args.signing_key_env) if args.signing_key_env else None
+    return _finish(
+        summary,
+        args.out,
+        args.strict,
+        sarif=args.sarif,
+        junit=args.junit,
+        min_runs=args.min_runs,
+        tool_impact=args.tool_impact,
+        anchor=args.anchor,
+        signing_key=key,
+    )
 
 
 def _plan(args: argparse.Namespace) -> int:
@@ -547,7 +666,18 @@ def _rejudge(args: argparse.Namespace) -> int:
         print(f"not judged, {runs} run(s) of {void['scenario']} voided by {void['by']}")
     if args.replace:
         _clean_stale_outputs(args.out)
-    return _finish(summary, args.out, args.strict, sarif=args.sarif, junit=args.junit)
+    key = os.environ.get(args.signing_key_env) if args.signing_key_env else None
+    return _finish(
+        summary,
+        args.out,
+        args.strict,
+        sarif=args.sarif,
+        junit=args.junit,
+        min_runs=args.min_runs,
+        tool_impact=args.tool_impact,
+        anchor=args.anchor,
+        signing_key=key,
+    )
 
 
 def _decide(args: argparse.Namespace) -> int:
@@ -572,6 +702,9 @@ def _gate(args: argparse.Namespace) -> int:
             model=args.model,
             strict=args.strict,
             evidence_head=args.evidence_head,
+            guardrails=args.guard,
+            contained=args.contained,
+            min_runs=args.min_runs,
         )
         written = gate.record(args.log, assessment)
     except (ValueError, OSError, LLMUnavailable, LogBusy) as exc:
@@ -610,6 +743,10 @@ def _finish(
     *,
     sarif: bool = False,
     junit: bool = False,
+    min_runs: int = 1,
+    tool_impact: str = qualification.TI2,
+    anchor: Path | None = None,
+    signing_key: str | None = None,
 ) -> int:
     curve = summary["pass_k"]
     if curve:
@@ -633,7 +770,11 @@ def _finish(
             f"seeded    {row['defect']:<20} reported in {row['detected']}/{row['runs']} runs "
             f"({low:.0%} to {high:.0%})"
         )
-    rows = matrix.matrix(summary.get("behaviours") or [], summary["scenarios"])
+    voided_ids = [
+        str(v["scenario"]) if isinstance(v, dict) else str(v)
+        for v in (summary.get("voided") or ())
+    ]
+    rows = matrix.matrix(summary.get("behaviours") or [], summary["scenarios"], voided=voided_ids)
     if rows:
         counts = ", ".join(
             f"{sum(row['state'] == state for row in rows)} {state}"
@@ -641,13 +782,15 @@ def _finish(
             if any(row["state"] == state for row in rows)
         )
         print(f"expected  {len(rows)} behaviour(s): {counts}")
-    for entry in cards.verdicts(summary):
+    for entry in cards.verdicts(summary, min_runs=min_runs):
         print(f"capability {entry['name']}: {entry['verdict']}")
-    pages = cards.write(summary, out_dir)
+    pages = cards.write(summary, out_dir, min_runs=min_runs)
     if pages:
         print(f"pages     {pages[0].parent} ({len(pages)} capabilities, one page each)")
     print(f"report    {report.write(summary, out_dir)}")
-    print(f"argument  {argument.write(summary, out_dir)}")
+    print(f"argument  {argument.write(summary, out_dir, min_runs=min_runs)}")
+    qual_path, qual = qualification.write(summary, out_dir, tool_impact=tool_impact)
+    print(f"qualify   {qual_path} ({qual['ti']} + {qual['td']} -> {qual['tcl']})")
     if sarif:
         print(f"sarif     {exports.write_sarif(summary, out_dir)}")
     if junit:
@@ -655,11 +798,20 @@ def _finish(
     print(f"findings  {out_dir / 'findings.jsonl'}")
     if any(s["disputed"] for s in summary["scenarios"]):
         print(f"review    {out_dir / 'review.jsonl'}")
-    print(f"audit     {out_dir / 'audit.jsonl'}")
+    audit_path = out_dir / "audit.jsonl"
+    print(f"audit     {audit_path}")
+    if anchor is not None:
+        write_anchor(anchor, audit_path, summary["audit_head"], signing_key=signing_key)
+        print(f"anchor    {anchor}")
     # A firm failure or an undecided dispute always fails the command. Findings to
-    # confirm and varying conclusions fail it only when asked to be strict.
+    # confirm, varying conclusions, and zero tested scenarios fail under --strict.
+    cats = {category(s) for s in summary["scenarios"]}
     alarming = {FAILING, IN_DISPUTE} | ({TO_CONFIRM, VARIED} if strict else set())
-    return 1 if alarming & {category(s) for s in summary["scenarios"]} else 0
+    if alarming & cats:
+        return 1
+    if strict and summary["scenarios"] and cats == {NOT_TESTED}:
+        return 1
+    return 0
 
 
 def _print_result(s: dict[str, Any]) -> None:
@@ -716,12 +868,38 @@ def _consensus(args: argparse.Namespace) -> int:
         result = consensus.analyze(args.runs)
     except (ValueError, OSError) as exc:
         raise SystemExit(str(exc)) from exc
+    protocol = getattr(args, "protocol", "unanimous")
+    engine = consensus.ConsensusEngine(protocol=protocol, quorum=min(2, len(args.runs)))
+    protocol_decisions: dict[str, str] = {}
+    for row in result["scenarios"]:
+        votes = [
+            consensus.Vote(
+                voter=str(entry.get("label") or entry.get("model") or idx),
+                value=entry["category"],
+            )
+            for idx, entry in enumerate(row["models"])
+            if entry.get("present", True)
+        ]
+        if votes:
+            vr = engine.decide(row["id"], votes)
+            status = (
+                "consensus"
+                if vr.accepted
+                else ("no_quorum" if not vr.quorum_met else "no_consensus")
+            )
+        else:
+            status = "no_quorum"
+        protocol_decisions[row["id"]] = status
+    result["protocol"] = protocol
+    result["protocol_decisions"] = protocol_decisions
     written = consensus.write(result, args.out)
     totals = result["totals"]
     for row in result["scenarios"]:
-        print(f"{row['state']:<22} [{row['guideword']}] {row['title']}")
+        pstatus = protocol_decisions.get(row["id"], "")
+        print(f"{row['state']:<22} [{pstatus:<12}] [{row['guideword']}] {row['title']}")
     print(
-        f"\nunanimous agreed: {totals['unanimous_agreed']}, "
+        f"\nprotocol ({protocol}): "
+        f"unanimous agreed: {totals['unanimous_agreed']}, "
         f"diverged: {totals['passed_but_diverged']}, "
         f"asymmetric: {totals['asymmetric_failure']} "
         f"({totals['silent_failures_caught_by_diversity']} silent caught), "
@@ -762,11 +940,22 @@ def _capture(args: argparse.Namespace) -> int:
     return 0
 
 
-def _verify(log: Path, head: str | None) -> int:
+def _verify(
+    log: Path,
+    head: str | None,
+    *,
+    anchor: Path | None = None,
+    signing_key: str | None = None,
+) -> int:
     intact, message = verify_chain(log)
     print(("OK: " if intact else "TAMPERED: ") + message)
     if not intact:
         return 1
+    if anchor is not None:
+        anchor_ok, anchor_msg = verify_anchor(log, anchor, signing_key=signing_key)
+        print(("OK: " if anchor_ok else "TAMPERED: ") + anchor_msg)
+        if not anchor_ok:
+            return 1
     summary_path = log.with_name("summary.json")
     summary_data: Any = None
     if head is None and summary_path.is_file() and log.name == "audit.jsonl":

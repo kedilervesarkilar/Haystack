@@ -53,9 +53,24 @@ def _block_workspace_bytecode(workspace: str) -> None:
     sys.path_importer_cache.clear()
 
 
+def _read_nonce() -> str:
+    """Read the per-run attestation nonce from env (legacy) or stdin pipe (hardened)."""
+    env_nonce = os.environ.pop(NONCE, "")
+    if env_nonce:
+        return env_nonce
+    if sys.stdin is not None and not sys.stdin.isatty():
+        line = sys.stdin.readline().strip()
+        try:
+            sys.stdin.close()
+        except OSError:
+            pass
+        return line
+    return ""
+
+
 def main(argv: list[str]) -> int:
     sys.dont_write_bytecode = True
-    nonce = os.environ.pop(NONCE, "")
+    nonce = _read_nonce()
     hidden, workspace = argv[1], argv[2]
     _block_workspace_bytecode(workspace)
 

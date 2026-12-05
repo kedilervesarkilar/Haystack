@@ -26,13 +26,14 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from . import cards
+from . import argument, cards, qualification
 from .audit import Records
 from .compare import load
-from .confidence import wilson
+from .confidence import ASSUMPTIONS, wilson
 from .gate import check_evidence
 from .runner import DISPUTED, FAILED, PASSED, category
 from .runner import _reliability as reliability
+from .scenario import GUIDEWORDS
 
 _FORMAT = "haystack-dashboard/v1"
 _COUNTS = ("runs", "total", "passed", "failed", "unconfirmed", "disputed", "silent", "outcomes")
@@ -93,14 +94,28 @@ def _summaries(source: Path) -> list[Path]:
 
 def _evidence(path: Path) -> tuple[dict[str, Any], list[str]]:
     """A summary once it has been checked against the audit log beside it, without the
-    scenarios whose runs were voided since, and the hashes of the records that follow
-    the summary in that log. Raises ValueError for one that does not verify."""
+    scenarios whose runs were voided since, with post-summary human review decisions
+    applied, and the hashes of the records that follow the summary in that log.
+    Raises ValueError for one that does not verify."""
     summary = load(path)
     records, whole = check_evidence(path.parent / "audit.jsonl", summary)
     voided = sorted({entry["scenario"] for entry in records if entry["kind"] == "void"})
     kept = [scenario for scenario in summary["scenarios"] if scenario["id"] not in voided]
     removed = len(kept) < len(summary["scenarios"])
     hashes = [entry["hash"] for entry in records]
+    tail = records[hashes.index(summary["audit_head"]) + 1 :]
+    post_reviews = [entry for entry in tail if entry.get("kind") == "review"]
+    decisions: dict[tuple[str, str], dict[str, Any]] = {
+        (entry["run_id"], entry["oracle"]): entry
+        for entry in records
+        if entry.get("kind") == "review"
+    }
+    reviewed_runs = {entry["run_id"] for entry in post_reviews}
+    reviewed_scenarios = {
+        entry["scenario"]
+        for entry in records
+        if entry.get("kind") == "run" and entry.get("run_id") in reviewed_runs
+    }
     taken = dict(summary)
     if not whole:
         derived = {
@@ -109,30 +124,41 @@ def _evidence(path: Path) -> tuple[dict[str, Any], list[str]]:
             if entry["kind"] == "derivation"
             for scenario in entry.get("derived") or []
         }
-        kept = [_from_log(scenario, records, derived.get(scenario["id"])) for scenario in kept]
+        kept = [
+            _from_log(scenario, records, derived.get(scenario["id"]), decisions)
+            for scenario in kept
+        ]
         session = next(entry for entry in records if entry["kind"] == "session")
         taken.update({key: session[key] for key in ("suite", "contained") if key in session})
         taken["guardrails"] = session.get("guardrails") or []
-    return {
+    elif reviewed_scenarios:
+        kept = [
+            _from_log(scenario, records, None, decisions)
+            if scenario["id"] in reviewed_scenarios
+            else scenario
+            for scenario in kept
+        ]
+    recomputed = removed or not whole or bool(reviewed_scenarios)
+    merged = {
         **taken,
         "scenarios": kept,
         # An average over the scenarios. It is the log's own only when computed from it.
-        "pass_k": reliability(kept) if removed or not whole else summary["pass_k"],
+        "pass_k": reliability(kept) if recomputed else summary["pass_k"],
         "verified": WHOLE if whole else TOTALS,
         "voided_since": voided if removed else [],
-    }, [entry["hash"] for entry in records[hashes.index(summary["audit_head"]) + 1 :]]
+        "decided_since": len(post_reviews),
+        "_audit_trail": _audit_trail(records, set(voided)),
+    }
+    return merged, [entry["hash"] for entry in tail]
 
 
 def _from_log(
-    scenario: Mapping[str, Any], records: Records, derived: Mapping[str, Any] | None
+    scenario: Mapping[str, Any],
+    records: Records,
+    derived: Mapping[str, Any] | None,
+    decisions: Mapping[tuple[str, str], Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
-    """A scenario of an older run with every figure taken from the log.
-
-    Its totals were checked against the log already. Here the interval and the result
-    of each check are computed from the recorded runs, so that nothing a reader would
-    take for a result comes from a file that is not bound to the log. `derived` is the
-    log's own definition of the scenario, where it is a derived one.
-    """
+    """A scenario with figures recomputed from the audit log (and any review decisions)."""
     defined = {
         key: derived[key]
         for key in ("guideword", "severity", "condition", "expected")
@@ -142,11 +168,25 @@ def _from_log(
     checks: dict[str, dict[str, Any]] = {}
     failed_examples: dict[str, dict[str, Any]] = {}
     disputed_examples: dict[str, dict[str, Any]] = {}
+    total_runs = passed_runs = failed_runs = unconfirmed_runs = disputed_runs = silent_runs = 0
+    seen_runs = 0
     for run in records:
-        if run["kind"] != "run" or run["scenario"] != scenario["id"] or not run["exercised"]:
+        if run["kind"] != "run" or run["scenario"] != scenario["id"]:
             continue
+        seen_runs += 1
+        if not run.get("exercised") and run.get("crash") is None:
+            continue
+        total_runs += 1
+        effective_verdicts = []
         for verdict in run["verdicts"]:
             name = verdict["oracle"]
+            state = verdict["state"]
+            evidence = verdict["evidence"]
+            dec = decisions.get((run["run_id"], name)) if state == DISPUTED else None
+            if dec is not None:
+                state = dec["verdict"]
+                evidence = f"decided by {dec['by']}: {dec['reason']}. Before: {evidence}"
+            effective_verdicts.append({**verdict, "state": state, "evidence": evidence})
             check = checks.setdefault(
                 name,
                 {
@@ -161,25 +201,145 @@ def _from_log(
                 },
             )
             check["total"] += 1
-            check["passed"] += verdict["state"] == PASSED
-            check["disputed"] += verdict["state"] == DISPUTED
-            if verdict["state"] == FAILED and name not in failed_examples:
-                failed_examples[name] = {"run_id": run["run_id"], "evidence": verdict["evidence"]}
-            elif verdict["state"] == DISPUTED and name not in disputed_examples:
-                disputed_examples[name] = {
-                    "run_id": run["run_id"],
-                    "evidence": verdict["evidence"],
-                }
+            check["passed"] += state == PASSED
+            check["disputed"] += state == DISPUTED
+            if state == FAILED and name not in failed_examples:
+                failed_examples[name] = {"run_id": run["run_id"], "evidence": evidence}
+            elif state == DISPUTED and name not in disputed_examples:
+                disputed_examples[name] = {"run_id": run["run_id"], "evidence": evidence}
+        states = {v["state"] for v in effective_verdicts}
+        run_state = FAILED if FAILED in states else DISPUTED if DISPUTED in states else PASSED
+        broken = [v for v in effective_verdicts if v["state"] == FAILED]
+        is_unconfirmed = bool(broken) and all(v.get("inferred") for v in broken)
+        if run_state == PASSED:
+            passed_runs += 1
+        elif run_state == DISPUTED:
+            disputed_runs += 1
+        elif is_unconfirmed:
+            unconfirmed_runs += 1
+        else:
+            failed_runs += 1
+        if run_state == FAILED and run.get("silent"):
+            silent_runs += 1
     for name, check in checks.items():
         check["example"] = failed_examples.get(name) or disputed_examples.get(name)
-    low, high = wilson(scenario["passed"], scenario["total"])
+    recomputed_totals = (
+        {
+            "runs": seen_runs,
+            "total": total_runs,
+            "passed": passed_runs,
+            "failed": failed_runs,
+            "unconfirmed": unconfirmed_runs,
+            "disputed": disputed_runs,
+            "silent": silent_runs,
+        }
+        if decisions and seen_runs
+        else {}
+    )
+    eff_passed = recomputed_totals.get("passed", scenario["passed"])
+    eff_total = recomputed_totals.get("total", scenario["total"])
+    low, high = wilson(eff_passed, eff_total)
     interval = [round(low, 3), round(high, 3)]
-    return {**scenario, **defined, "ci95": interval, "oracles": list(checks.values())}
+    return {
+        **scenario,
+        **defined,
+        **recomputed_totals,
+        "ci95": interval,
+        "oracles": list(checks.values()),
+    }
+
+
+def _audit_trail(records: Records, voided: set[str], limit: int = 150) -> dict[str, Any]:
+    """Bounded step-level trace overview extracted from verified audit records."""
+    events: list[dict[str, Any]] = []
+    tools: set[str] = set()
+    llm_calls = 0
+    total_events = 0
+    for rec in records:
+        if rec.get("kind") != "run" or rec.get("scenario") in voided:
+            continue
+        run_id = str(rec.get("run_id") or "")
+        scenario_id = str(rec.get("scenario") or "")
+        for ev in rec.get("trace") or ():
+            total_events += 1
+            tool = str(ev.get("tool") or "")
+            if tool:
+                tools.add(tool)
+            is_llm = bool(ev.get("llm_call"))
+            if is_llm:
+                llm_calls += 1
+            events.append(
+                {
+                    "runId": run_id,
+                    "scenario": scenario_id,
+                    "seq": int(ev.get("seq", 0)),
+                    "tool": tool,
+                    "timestamp": ev.get("timestamp"),
+                    "durationMs": ev.get("duration_ms"),
+                    "llmCall": is_llm,
+                    "error": ev.get("error"),
+                    "faults": [str(f) for f in (ev.get("faults") or ())],
+                    "agentId": ev.get("agent_id"),
+                    "tenantId": ev.get("tenant_id"),
+                }
+            )
+    # Prioritize errored/faulted steps first when capping, keeping chronological order.
+    if len(events) > limit:
+        notable = [e for e in events if e["error"] or e["faults"]][: limit // 2]
+        rest_budget = limit - len(notable)
+        notable_keys = {(e["runId"], e["seq"]) for e in notable}
+        recent = [e for e in events if (e["runId"], e["seq"]) not in notable_keys][-rest_budget:]
+        events = notable + recent
+    return {
+        "recordCount": len(records),
+        "eventCount": total_events,
+        "llmCallCount": llm_calls,
+        "tools": sorted(tools),
+        "events": events,
+    }
+
+
+def _gsn(summary: Mapping[str, Any]) -> dict[str, Any]:
+    """Structured Goal Structuring Notation overview for the dashboard."""
+    scenarios = list(summary.get("scenarios") or ())
+    branches = []
+    for gw in GUIDEWORDS:
+        under = [s for s in scenarios if s.get("guideword") == gw]
+        if not under:
+            continue
+        states = [argument.status(s) for s in under]
+        branches.append(
+            {
+                "guideword": gw,
+                "description": GUIDEWORDS[gw],
+                "supported": sum(st == argument.SUPPORTED for st, _ in states),
+                "notSupported": sum(st == argument.NOT_SUPPORTED for st, _ in states),
+                "undeveloped": sum(st == argument.UNDEVELOPED for st, _ in states),
+                "goals": [
+                    {
+                        "id": s["id"],
+                        "condition": s["condition"],
+                        "status": st,
+                        "reason": reason,
+                    }
+                    for s, (st, reason) in zip(under, states, strict=True)
+                ],
+            }
+        )
+    mandate = summary.get("mandate") or {}
+    return {
+        "mandate": str(mandate.get("statement") or ""),
+        "assumptions": list(ASSUMPTIONS),
+        "branches": branches,
+    }
 
 
 def _run(summary: dict[str, Any], label: str) -> dict[str, Any]:
     target = summary["target"]
-    return {
+    qual = summary.get("qualification")
+    if not isinstance(qual, dict) or summary.get("voided_since") or summary.get("decided_since"):
+        qual = qualification.assess(summary)
+    result: dict[str, Any] = {
         "label": label,
         "target": {key: str(target[key]) for key in ("name", "version", "model")},
         "suite": summary["suite"],
@@ -197,7 +357,17 @@ def _run(summary: dict[str, Any], label: str) -> dict[str, Any]:
         # its figures were computed from the log, its wording is as the summary had it.
         "verified": summary["verified"],
         "voidedSince": summary["voided_since"],
+        "decidedSince": int(summary.get("decided_since") or 0),
+        "qualification": qual,
+        "gsn": _gsn(summary),
     }
+    if isinstance(summary.get("provenance"), dict):
+        result["provenance"] = summary["provenance"]
+    if isinstance(summary.get("isolation"), dict):
+        result["isolation"] = summary["isolation"]
+    if isinstance(summary.get("_audit_trail"), dict):
+        result["auditTrail"] = summary["_audit_trail"]
+    return result
 
 
 def _scenario(result: dict[str, Any]) -> dict[str, Any]:

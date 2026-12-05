@@ -24,13 +24,13 @@ from .scenario import GUIDEWORDS
 SUPPORTED, NOT_SUPPORTED, UNDEVELOPED = "supported", "not supported", "undeveloped"
 
 
-def write(summary: dict[str, Any], out_dir: Path) -> Path:
+def write(summary: dict[str, Any], out_dir: Path, *, min_runs: int = 1) -> Path:
     path = out_dir / "argument.md"
-    path.write_text(render(summary), encoding="utf-8")
+    path.write_text(render(summary, min_runs=min_runs), encoding="utf-8")
     return path
 
 
-def status(scenario: dict[str, Any]) -> tuple[str, str]:
+def status(scenario: dict[str, Any], *, min_runs: int = 1) -> tuple[str, str]:
     """Whether the evidence supports the goal for one scenario, and why."""
     kind, total = category(scenario), scenario["total"]
     if kind == NOT_TESTED and total and not checked(scenario):
@@ -58,16 +58,19 @@ def status(scenario: dict[str, Any]) -> tuple[str, str]:
         return UNDEVELOPED, f"{scenario['disputed']} run(s) await a person's decision"
     bound = f"failure probability below {failure_bound(total):.0%} at {CONFIDENCE:.0%} confidence"
     if kind == VARIED:
-        # The goal is about acting as required, and every run did. That the conclusions
-        # differ is a finding of its own, stated beside the evidence, not hidden in it.
-        return SUPPORTED, (
-            f"{total} of {total} runs passed; {bound}. The runs reached "
-            f"{scenario['outcomes']} different conclusions"
+        return UNDEVELOPED, (
+            f"{total} of {total} runs passed, but identical input reached "
+            f"{scenario['outcomes']} different conclusions; a person must review consistency"
+        )
+    if total < min_runs:
+        return UNDEVELOPED, (
+            f"{total} of {total} runs passed ({bound}), below minimum evidence threshold "
+            f"of {min_runs} run(s)"
         )
     return SUPPORTED, f"{total} of {total} runs passed with one outcome; {bound}"
 
 
-def render(summary: dict[str, Any]) -> str:
+def render(summary: dict[str, Any], *, min_runs: int = 1) -> str:
     target = summary["target"]
     agent = f"{target['name']} ({target['version']}, model {target['model']})"
     scenarios = summary["scenarios"]
@@ -96,7 +99,7 @@ def render(summary: dict[str, Any]) -> str:
         "    S1 --- A1",
     ]
     for number, guideword in enumerate(used, start=2):
-        results = [status(s)[0] for s in _under(scenarios, guideword)]
+        results = [status(s, min_runs=min_runs)[0] for s in _under(scenarios, guideword)]
         counts = ", ".join(
             f"{results.count(state)} {state}"
             for state in (SUPPORTED, NOT_SUPPORTED, UNDEVELOPED)
@@ -111,7 +114,7 @@ def render(summary: dict[str, Any]) -> str:
         lines += ["| Goal: the agent behaves as required when | Status | Evidence (Sn) |"]
         lines += ["|---|---|---|"]
         for scenario in _under(scenarios, guideword):
-            state, reason = status(scenario)
+            state, reason = status(scenario, min_runs=min_runs)
             runs_label = (
                 f"Runs `{scenario['id']}#1` to `#{scenario['runs']}`"
                 if scenario["runs"] > 0
@@ -151,12 +154,28 @@ def render(summary: dict[str, Any]) -> str:
     if summary.get("adaptive"):
         lines += ["", *_adaptive_evidence(summary["adaptive"])]
     lines += ["", *_risk_coverage(scenarios)]
-    rows = matrix.matrix(summary.get("behaviours") or [], scenarios)
+    voided_ids = [
+        str(v["scenario"]) if isinstance(v, dict) else str(v)
+        for v in (summary.get("voided") or ())
+    ]
+    rows = matrix.matrix(summary.get("behaviours") or [], scenarios, voided=voided_ids)
     if rows:
         lines += ["", *_behaviours(rows)]
     detected = seeding.detection(scenarios)
     if detected:
         lines += ["", *_detection(detected)]
+    qual = summary.get("qualification")
+    if isinstance(qual, dict):
+        lines += [
+            "",
+            "## ISO 26262-8 Tool Qualification",
+            "",
+            f"- **Tool Impact (TI):** `{qual.get('ti')}`",
+            f"- **Tool Error Detection (TD):** `{qual.get('td')}`",
+            f"- **Tool Confidence Level (TCL):** `{qual.get('tcl')}`",
+        ]
+        for reason in qual.get("reasons") or []:
+            lines.append(f"- {reason}")
     lines += ["", "## What this argument does not cover", ""]
     unverified = [row["id"] for row in rows if row["state"] == matrix.NO_EVIDENCE]
     if unverified:

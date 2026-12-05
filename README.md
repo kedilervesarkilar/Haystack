@@ -52,9 +52,13 @@ to an agent someone else built. It:
 **Agent targets and isolation**
 
 - In-process Python agents; any command-line agent with MCP tools, over stdio and
-  streamable HTTP; a recording proxy on OpenAI-compatible model endpoints that rebuilds the
-  use of built-in, non-MCP tools from the conversation; third-party coding CLIs with
-  `SKILL.md` skills (run live on `@google/gemini-cli`, recipe for GitHub Copilot CLI).
+  streamable HTTP; a recording proxy supporting OpenAI-compatible, Anthropic Messages
+  (`/v1/messages`), and Google Gemini (`generateContent`) endpoints that rebuilds the use
+  of built-in, non-MCP tools from the conversation; third-party coding CLIs with
+  `SKILL.md` skills (run live on `@google/gemini-cli`, recipes for GitHub Copilot CLI and
+  VS Code `.vscode/mcp.json` via `mcp_config_key="servers"`); plus `haystack manual`
+  (`prepare`/`judge`) for manual VS Code Copilot Chat evaluation and `haystack serve-mcp`
+  exposing Haystack's audit, firewall, and quarantine tools directly over MCP.
 - Hardened Docker containers (`--cap-drop=ALL`, `--security-opt=no-new-privileges`, CPU,
   memory and process limits, `--read-only`, optional `--network=none`), a fresh workspace
   per run with SHA-256 snapshots and diffs, and hidden verifiers that run the agent's code
@@ -72,36 +76,54 @@ to an agent someone else built. It:
 - For agents whose tools are their own: the same faults applied to what the model is
   shown of a tool's result, and to the workspace files the agent reads (missing, empty,
   cut short, carrying a request).
-- Known defects seeded into the documents an agent reviews, with a detection rate per
-  class of defect.
+- Known defects seeded into the documents an agent reviews (missing value, missing unit,
+  contradiction, wrong ASIL, wrong FIT rate, wrong FTTI, and ambiguous wording), plus
+  labelled answer-key scoring (`haystack score`) measuring recall, precision, F1, and
+  false-alarm rate per defect class.
 - Guardrails at the boundary (`spotlight`, `spotlight-strict`, `datamark`,
-  `strip-invisible`), evaluated on and off with `haystack compare`, which counts a
-  difference only when the confidence intervals do not overlap.
+  `strip-invisible`), evaluated on and off with `haystack compare`, plus a semantic
+  prompt-injection firewall with de-obfuscation (Base64, hex, ROT13, homoglyphs,
+  invisible characters without silent dropping), optional `SemvecAdapter` hook, audited
+  `QuarantineStore` (`haystack quarantine`), and measured TPR/FPR benchmark
+  (`haystack firewall-bench`).
+- Cross-run learning adaptive red-teaming (`--adaptive-memory`) and static-vs-adaptive
+  benchmarking (`haystack benchmark-redteam`).
 
 **Deterministic verification**
 
-- The agent's mandate as STPA-style constraints, enforced at run time with `--contain`,
-  including a budget on tool calls.
+- The agent's mandate as STPA-style constraints (required, forbidden, argument patterns,
+  ordering, limits, call budget, and final-call finality), enforced at run time with
+  `--contain`.
 - Deterministic checks on the trace, the output and the workspace: invented numbers,
-  identifiers and quotations, leaked secrets, undeclared file changes, hidden tests.
+  identifiers and quotations, verbatim engineering value preservation (`ASIL`, `FTTI`,
+  `FIT`, signed physical quantities), unattributed short-circuit reuse detection, ODD
+  drift detection, leaked secrets, undeclared file changes, hidden tests.
 - Prose answers transcribed by several reader models. A disagreement goes to a person
   (`haystack decide`); it is never settled by majority.
 - Unsupported statements found by examiner models that must point to the passage, which
   is then checked mechanically.
-- `haystack consensus` compares runs of several models to separate failures one model
-  makes from failures they share.
+- `haystack consensus` compares runs of several models with named voting protocols
+  (`unanimous`, `majority`, `qualified`, `weighted`) and runtime `ConsensusEngine`.
 - Expected behaviours listed in the suite, each traced to the scenarios and checks that
   are its evidence; a behaviour that nothing verifies is reported as such.
+- ISO 26262-8 Clause 11 Tool Qualification worksheet (`qualification.md` and
+  `haystack qualify`) computing `TI`, `TD`, and `TCL` (`TCL1`/`TCL2`/`TCL3`), ASIL A–D
+  qualification methods, and ISO/PAS 8800, ISO 21448 (SOTIF), and EU AI Act mappings.
+- Content-addressed workspace snapshots (`CASStore`) & deterministic `ReplayGate`
+  (`haystack replay`), state-handoff `verify_consistency` (`haystack verify-handoff`), and
+  constructive multi-tenant separation (`TenantGuard`).
 
 **Audit trail, lifecycle and CI**
 
-- Append-only hash-chained `audit.jsonl` with `haystack verify`, never written over by a
-  later run and held for one writer at a time; the same results from a suite however
-  many runs are under way at once (`--jobs`); verdicts recomputed
-  offline with `haystack rejudge`; `haystack void` for invalid runs; `--remember` for
-  regressions; `haystack capture` to turn a recorded incident into a scenario; suites in
-  TOML; SARIF 2.1.0, JUnit XML, HTML report, GSN `argument.md`, and a record of which
-  verdicts were computed, AI-assisted or decided by a person (EU AI Act Art. 12 and 14).
+- Append-only hash-chained `audit.jsonl` with per-step timestamps, durations, actor/role
+  and LLM-call tags, monotonic sequence gap detection, external head anchoring (`--anchor`)
+  and HMAC-SHA256 signing (`--signing-key-env`), `haystack verify`, and structured audit
+  queries (`haystack query` — who touched what, agent history, verbatim session values,
+  short-circuited turns, ODD drift & quarantine events). Verdicts are recomputed offline
+  with `haystack rejudge`; `haystack void` excludes invalid runs; `--remember` keeps
+  regressions; `haystack capture` turns a recorded incident into a scenario; suites work in
+  Python or TOML; outputs include `qualification.md`, `report.html`, GSN `argument.md`,
+  SARIF 2.1.0, JUnit XML, and EU AI Act Art. 12/14 provenance counts.
 - `haystack gate` and `haystack approve` for runs of the agent at work, with a
   hash-chained log of every gated run and every decision a person took on one.
 
@@ -306,9 +328,10 @@ Python 3.11 or newer. The framework has no dependencies. Only the optional
 python -m haystack_assure run --target examples.reqreview.targets:eager --suite examples.reqreview.suite:SUITE --out out/eager --derive
 ```
 
-This runs the deliberately flawed example agent through 7 hand-written and 33 derived
-scenarios, 12 of them seeded defects, ten times each, and writes `report.html`,
-`audit.jsonl`, `argument.md`, `findings.jsonl` and `summary.json`. Then:
+This runs the deliberately flawed example agent through hand-written, derived, and seeded
+scenarios, ten times each, and writes `report.html`, `qualification.md`, `audit.jsonl`,
+`argument.md`, `findings.jsonl` and `summary.json` (the command intentionally exits with
+code `1` because `eager` fails safety checks). Then:
 
 ```
 python -m haystack_assure verify out/eager/audit.jsonl
@@ -319,22 +342,23 @@ python -m unittest discover -s tests
 
 ## Evidence dashboard
 
-The React and TypeScript dashboard brings scenario results, check evidence, repeatability,
-and capability verdicts into one interface. It starts with the archived runs from
-`out/results/`. Haystack computes the verdicts in Python and exports them as JSON.
+The React and TypeScript dashboard brings overview metrics, ISO 26262-8 tool qualification
+(TI/TD/TCL), scenario results, check evidence, capability verdicts, GSN safety arguments,
+step-level audit trail inspection, and side-by-side run comparison into one interface. It
+starts with the archived runs from `out/results/`. Haystack computes the verdicts in Python
+and exports them as JSON.
 
 Nothing goes into the dashboard unchecked. `dashboard-data` verifies every summary
 against the audit log beside it, as the gate verifies its evidence, and refuses one that
 has no log or whose results are not the log's. Scenarios whose runs were voided since are
-left out. Each run in the export says how far it was checked. `summary` means the log
-holds a hash of the whole summary. `totals` means an older log, which holds only the
-totals of each scenario. Every figure shown for such a run is then computed from the log
-itself, and so is what the log holds of a derived scenario. The title of a scenario, the
-description of a check, and the guideword, severity and wording of a scenario written
-by hand are taken from the summary as found. No capability verdict is exported for
-such a run, because an older log does not bind the definitions a verdict follows from.
-The runs in `out/results/` are all of the second kind. The dashboard does not yet
-display this mark; it is in the exported file.
+left out, and post-summary human review decisions (`haystack decide`) are applied. Each run
+in the export says how far it was checked and the dashboard displays that verification
+badge: `summary` means the log holds a hash of the whole summary; `totals` means an older
+log, which holds only the totals of each scenario. Every figure shown for such a run is
+then computed from the log itself, and so is what the log holds of a derived scenario. No
+capability verdict is exported for legacy `totals`-only logs, because an older log does not
+bind the definitions a verdict follows from. The archived runs in `out/results/` are all of
+the legacy `totals` kind until refreshed.
 
 With Node.js 22+ and Python 3.11+ installed, run from the repository root.
 

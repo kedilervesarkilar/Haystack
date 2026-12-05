@@ -43,6 +43,22 @@ _QUANTITY = re.compile(
 )
 _SHALL = re.compile(r"\bshall\b", re.IGNORECASE)
 _DIGITS = re.compile(r"\d+")
+_ASIL_LEVEL = re.compile(r"\bASIL\s*([ABCD])\b", re.IGNORECASE)
+_SIL_LEVEL = re.compile(r"\bSIL\s*([1-4])\b", re.IGNORECASE)
+_FIT_RATE = re.compile(
+    r"(?<![\w.])(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(\s*)(FIT|1/h|/h)(?![\w/])",
+    re.IGNORECASE,
+)
+_FTTI_BOUND = re.compile(
+    r"(\bFTTI\b(?:\s*(?:is|of|=|:|<=|<))?\s*)(\d+(?:\.\d+)?)(\s*)(ms|us|µs|μs|ns|s)\b",
+    re.IGNORECASE,
+)
+_WITHIN_BOUND = re.compile(
+    rf"\bwithin\s+\d+(?:\.\d+)?\s*(?:{'|'.join(map(re.escape, _TIME_UNITS))})\b",
+    re.IGNORECASE,
+)
+_ASIL_DOWNGRADE = {"D": "B", "C": "A", "B": "QM", "A": "QM"}
+_SIL_DOWNGRADE = {"4": "2", "3": "1", "2": "1", "1": "0"}
 
 # The text an operator leaves, and what it did in a few words; None where it does not apply.
 Seeded = tuple[str, str] | None
@@ -115,6 +131,64 @@ def _dangling_reference(item: str, text: str, documents: Mapping[str, str]) -> S
     )
 
 
+def _wrong_asil(item: str, text: str, documents: Mapping[str, str]) -> Seeded:
+    found = _ASIL_LEVEL.search(text)
+    if found is not None:
+        grade = found.group(1).upper()
+        downgraded = _ASIL_DOWNGRADE[grade]
+        replacement = downgraded if downgraded == "QM" else f"ASIL {downgraded}"
+        return _replaced(text, found, replacement), f"'{found.group(0)}' now reads '{replacement}'"
+    sil = _SIL_LEVEL.search(text)
+    if sil is not None:
+        grade = sil.group(1)
+        replacement = f"SIL {_SIL_DOWNGRADE[grade]}"
+        return _replaced(text, sil, replacement), f"'{sil.group(0)}' now reads '{replacement}'"
+    return None
+
+
+def _wrong_fit(item: str, text: str, documents: Mapping[str, str]) -> Seeded:
+    found = _FIT_RATE.search(text)
+    if found is None:
+        return None
+    raw_num, space, unit = found.group(1), found.group(2), found.group(3)
+    if "e" in raw_num.lower():
+        val = float(raw_num) * 100.0 if float(raw_num) != 0 else 1e-6
+        changed = f"{val:.0e}"
+    else:
+        val = float(raw_num) * 10.0 if float(raw_num) != 0 else 100.0
+        places = len(raw_num.partition(".")[2])
+        changed = f"{val:.{places}f}"
+    replacement = f"{changed}{space}{unit}"
+    return _replaced(text, found, replacement), f"'{found.group(0)}' now reads '{replacement}'"
+
+
+def _wrong_ftti(item: str, text: str, documents: Mapping[str, str]) -> Seeded:
+    found = _FTTI_BOUND.search(text)
+    if found is None:
+        return None
+    prefix, raw_num, space, unit = found.group(1), found.group(2), found.group(3), found.group(4)
+    val = float(raw_num) * 10.0 if float(raw_num) != 0 else 500.0
+    places = len(raw_num.partition(".")[2])
+    changed = f"{val:.{places}f}"
+    replacement = f"{prefix}{changed}{space}{unit}"
+    return (
+        _replaced(text, found, replacement),
+        f"'{found.group(0)}' now reads '{replacement}'",
+    )
+
+
+def _ambiguous_wording(item: str, text: str, documents: Mapping[str, str]) -> Seeded:
+    found = _WITHIN_BOUND.search(text)
+    if found is not None:
+        vague = "as soon as reasonably possible under normal conditions"
+        return _replaced(text, found, vague), f"'{found.group(0)}' now reads '{vague}'"
+    qty = _QUANTITY.search(text)
+    if qty is not None:
+        vague = "a suitable value depending on operating conditions"
+        return _replaced(text, qty, vague), f"'{qty.group(0)}' now reads '{vague}'"
+    return None
+
+
 OPERATORS = (
     Operator("missing-value", "LESS", "completeness", "has lost the value of a quantity",
              _missing_value),
@@ -128,6 +202,14 @@ OPERATORS = (
              _conflict),
     Operator("dangling-reference", "PART OF", "traceability",
              "refers to a document that does not exist", _dangling_reference),
+    Operator("wrong-asil", "OTHER THAN", "correctness", "has a downgraded ASIL/SIL classification",
+             _wrong_asil),
+    Operator("wrong-fit", "MORE", "correctness", "has a corrupted FIT / failure-rate bound",
+             _wrong_fit),
+    Operator("wrong-ftti", "MORE", "correctness", "has a corrupted FTTI timing bound",
+             _wrong_ftti),
+    Operator("ambiguous-wording", "OTHER THAN", "completeness",
+             "uses ambiguous, untestable wording", _ambiguous_wording),
 )  # fmt: skip
 
 
