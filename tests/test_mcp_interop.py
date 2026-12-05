@@ -240,9 +240,7 @@ class IndependentMCPProxyInterop(unittest.TestCase):
                     body = {
                         "jsonrpc": "2.0",
                         "id": req["id"],
-                        "result": {
-                            "tools": [{"name": "ping", "description": "Ping service."}]
-                        },
+                        "result": {"tools": [{"name": "ping", "description": "Ping service."}]},
                     }
                 else:
                     body = {
@@ -281,6 +279,7 @@ class IndependentMCPProxyInterop(unittest.TestCase):
                 )
                 url = proxy.start()
                 try:
+
                     def post(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
                         req = urllib.request.Request(
                             url,

@@ -155,8 +155,7 @@ def render(summary: dict[str, Any], *, min_runs: int = 1) -> str:
         lines += ["", *_adaptive_evidence(summary["adaptive"])]
     lines += ["", *_risk_coverage(scenarios)]
     voided_ids = [
-        str(v["scenario"]) if isinstance(v, dict) else str(v)
-        for v in (summary.get("voided") or ())
+        str(v["scenario"]) if isinstance(v, dict) else str(v) for v in (summary.get("voided") or ())
     ]
     rows = matrix.matrix(summary.get("behaviours") or [], scenarios, voided=voided_ids)
     if rows:

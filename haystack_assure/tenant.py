@@ -99,8 +99,10 @@ class TenantGuard:
                 if not isinstance(raw, str) or not raw.strip():
                     continue
                 norm = _normalize_rel(raw)
-                if norm == ".." or norm.startswith("../") or not (
-                    norm == expected.rstrip("/") or norm.startswith(expected)
+                if (
+                    norm == ".."
+                    or norm.startswith("../")
+                    or not (norm == expected.rstrip("/") or norm.startswith(expected))
                 ):
                     self._deny(
                         f"call {tool}",
@@ -150,9 +152,7 @@ class TenantGuard:
         """Attach this guard's tenant_id to an outgoing record."""
         return {**record, "tenant_id": self.tenant_id}
 
-    def wrap_tools(
-        self, tools: Mapping[str, Callable[..., Any]]
-    ) -> dict[str, Callable[..., Any]]:
+    def wrap_tools(self, tools: Mapping[str, Callable[..., Any]]) -> dict[str, Callable[..., Any]]:
         """Wrap every tool function so cross-tenant arguments are rejected before execution."""
         wrapped: dict[str, Callable[..., Any]] = {}
         for name, func in tools.items():

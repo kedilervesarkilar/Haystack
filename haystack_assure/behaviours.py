@@ -76,11 +76,7 @@ def _row(
             evidence = _evidence(scenario, wanted_checks)
             if evidence is not None:
                 bearing.append(evidence)
-    voided_bearing = [
-        sid
-        for sid in voided
-        if wanted_scenarios and named(sid, wanted_scenarios)
-    ]
+    voided_bearing = [sid for sid in voided if wanted_scenarios and named(sid, wanted_scenarios)]
 
     states = {evidence["state"] for evidence in bearing}
     if not bearing and not voided_bearing:
@@ -130,11 +126,7 @@ def _evidence(scenario: Mapping[str, Any], wanted_checks: Sequence[str]) -> dict
     broken = [check for check in checks if check["passed"] + check["disputed"] < check["total"]]
     if any(not check["inferred"] for check in broken):
         state = NOT_DEMONSTRATED
-    elif (
-        broken
-        or total == 0
-        or any(check["total"] == 0 or check["disputed"] for check in checks)
-    ):
+    elif broken or total == 0 or any(check["total"] == 0 or check["disputed"] for check in checks):
         # Failed only on an unconfirmed assumption, disputed, or never reached the agent.
         state = TO_SETTLE
     elif scenario.get("matched_by_name"):

@@ -370,9 +370,7 @@ def _behaviours(
         matrix.TO_SETTLE: "mixed",
         matrix.NO_EVIDENCE: "muted",
     }
-    voided_ids = [
-        str(v["scenario"]) if isinstance(v, dict) else str(v) for v in (voided or ())
-    ]
+    voided_ids = [str(v["scenario"]) if isinstance(v, dict) else str(v) for v in (voided or ())]
     rows = []
     for row in matrix.matrix(behaviours, scenarios, voided=voided_ids):
         if not row["scenarios"]:

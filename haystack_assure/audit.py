@@ -389,9 +389,7 @@ def read_verified_log(path: Path, *, signing_key: str | None = None) -> Records:
     return records
 
 
-def verify_ends_at(
-    path: Path, head: str, *, signing_key: str | None = None
-) -> tuple[bool, str]:
+def verify_ends_at(path: Path, head: str, *, signing_key: str | None = None) -> tuple[bool, str]:
     """Check that the log's chain is intact, still holds `head`, and only expected records follow.
 
     A chain proves that the records it holds follow one another. It cannot show that

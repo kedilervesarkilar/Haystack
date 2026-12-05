@@ -139,9 +139,7 @@ def assess(
             if silent_rate > 0.05:
                 td2_blockers.append(f"silent failure rate {silent_rate:.1%} exceeds 5%")
         if firm_failures > 0 and silent_failures > 0:
-            td1_blockers.append(
-                f"visible failure detection is {visible_detection:.1%} (< 100%)"
-            )
+            td1_blockers.append(f"visible failure detection is {visible_detection:.1%} (< 100%)")
         if min_scenario_runs < min_runs_td1:
             td1_blockers.append(
                 f"minimum runs per tested scenario is {min_scenario_runs} (< {min_runs_td1})"

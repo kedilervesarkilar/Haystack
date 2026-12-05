@@ -57,9 +57,7 @@ def write_vscode_mcp_config(
                 **({"env": dict(spec["env"])} if spec.get("env") else {}),
             }
     config_path = vscode_dir / "mcp.json"
-    config_path.write_text(
-        json.dumps({"servers": formatted}, indent=2) + "\n", encoding="utf-8"
-    )
+    config_path.write_text(json.dumps({"servers": formatted}, indent=2) + "\n", encoding="utf-8")
     return config_path
 
 

@@ -262,9 +262,7 @@ class ChatClient:
             return self._send(request)
         finally:
             with self._lock:
-                self.usage["seconds"] = round(
-                    self.usage["seconds"] + time.monotonic() - started, 1
-                )
+                self.usage["seconds"] = round(self.usage["seconds"] + time.monotonic() - started, 1)
 
     def _send(self, request: urllib.request.Request) -> dict[str, Any]:
         problem = "no attempt made"

@@ -119,9 +119,7 @@ class AuditAndTraceEnhancements(unittest.TestCase):
             body = {k: v for k, v in records[1].items() if k != "hash"}
             body["prev"] = prev
             records[1] = {**body, "hash": audit_mod.digest(body)}
-            log_path.write_text(
-                "\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8"
-            )
+            log_path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "sequence gap"):
                 audit_mod.read_verified_log(log_path)
 

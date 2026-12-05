@@ -233,9 +233,7 @@ def _compare_scenario(sid: str, members: list[dict[str, Any]]) -> dict[str, Any]
         all_consistent = all(cat == HELD for cat in cats)
         if not all_have_outcomes:
             state = NEEDS_REVIEW
-            reason = (
-                "every model held, but comparable outcomes were not recorded for every member"
-            )
+            reason = "every model held, but comparable outcomes were not recorded for every member"
         elif len(hashes) == 1 and all_consistent:
             state = UNANIMOUS_AGREED
             reason = "every model held with the same conclusion"
@@ -323,9 +321,7 @@ def render_markdown(result: dict[str, Any]) -> str:
                 cells.append(_md_cell(tally))
         lines.append(
             f"| `[{_md_cell(row['guideword'])}]` {_md_cell(row['title'])}"
-            f" | {_md_cell(row['state'])} | "
-            + " | ".join(cells)
-            + " |"
+            f" | {_md_cell(row['state'])} | " + " | ".join(cells) + " |"
         )
     if result["review_queue"]:
         lines += ["", "## Targeted human review queue", ""]
@@ -487,11 +483,7 @@ class ConsensusEngine:
         self.threshold = (
             threshold
             if threshold is not None
-            else (
-                1.0
-                if protocol == UNANIMOUS
-                else (2 / 3 if protocol == QUALIFIED else 0.5)
-            )
+            else (1.0 if protocol == UNANIMOUS else (2 / 3 if protocol == QUALIFIED else 0.5))
         )
         self.quorum = quorum
         self.weights = dict(weights or {})
@@ -586,9 +578,7 @@ class ConsensusEngine:
             )
         else:  # WEIGHTED
             accepted = (
-                ratio > self.threshold
-                if self.threshold == 0.5
-                else ratio + 1e-12 >= self.threshold
+                ratio > self.threshold if self.threshold == 0.5 else ratio + 1e-12 >= self.threshold
             )
             reason = (
                 f"weighted consensus reached ({ratio:.1%})"

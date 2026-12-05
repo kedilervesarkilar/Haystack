@@ -95,8 +95,10 @@ class Trace:
         tenant_id: str | None = None,
     ) -> Event:
         step_seq = len(self.events) if seq is None else seq
-        step_ts = timestamp if timestamp is not None else datetime.now(UTC).isoformat(
-            timespec="milliseconds"
+        step_ts = (
+            timestamp
+            if timestamp is not None
+            else datetime.now(UTC).isoformat(timespec="milliseconds")
         )
         event = Event(
             step_seq,

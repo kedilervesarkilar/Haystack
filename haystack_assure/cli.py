@@ -771,8 +771,7 @@ def _finish(
             f"({low:.0%} to {high:.0%})"
         )
     voided_ids = [
-        str(v["scenario"]) if isinstance(v, dict) else str(v)
-        for v in (summary.get("voided") or ())
+        str(v["scenario"]) if isinstance(v, dict) else str(v) for v in (summary.get("voided") or ())
     ]
     rows = matrix.matrix(summary.get("behaviours") or [], summary["scenarios"], voided=voided_ids)
     if rows:

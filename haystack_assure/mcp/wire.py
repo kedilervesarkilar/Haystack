@@ -109,9 +109,7 @@ def encode_result(original: Mapping[str, Any], payload: Any) -> dict[str, Any]:
     """Rebuild `original` around a changed payload, keeping any non-text content blocks."""
     replacement = tool_result(payload)
     content = original.get("content") or []
-    other_blocks = [
-        b for b in content if isinstance(b, Mapping) and b.get("type") != "text"
-    ]
+    other_blocks = [b for b in content if isinstance(b, Mapping) and b.get("type") != "text"]
     result = {**original, "content": replacement["content"] + other_blocks}
     if original.get("structuredContent") is not None:
         result["structuredContent"] = payload

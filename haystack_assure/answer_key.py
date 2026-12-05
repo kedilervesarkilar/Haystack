@@ -168,9 +168,7 @@ def score_review(answer_key: AnswerKey, output: Mapping[str, Any]) -> dict[str, 
     classes = sorted({d.kind for d in answer_key.defects} | {f[1] for f in findings})
     by_class: dict[str, dict[str, Any]] = {}
     for cls_name in classes:
-        cls_tp = sum(
-            1 for i in matched_defects if answer_key.defects[i].kind == cls_name
-        )
+        cls_tp = sum(1 for i in matched_defects if answer_key.defects[i].kind == cls_name)
         cls_fn = sum(
             1
             for i, d in enumerate(answer_key.defects)
@@ -257,9 +255,7 @@ def answer_key_oracle(
         reasons: list[str] = []
         if ov["recall"] < min_recall:
             missed_str = ", ".join(f"{m['item']}:{m['kind']}" for m in scored["missed"])
-            reasons.append(
-                f"recall {ov['recall']:.0%} < {min_recall:.0%} (missed: {missed_str})"
-            )
+            reasons.append(f"recall {ov['recall']:.0%} < {min_recall:.0%} (missed: {missed_str})")
         if ov["fp"] > max_false_alarms:
             fp_str = ", ".join(
                 f"{'/'.join(f['items']) or '?'}:{f['kind']}" for f in scored["false_alarms"]

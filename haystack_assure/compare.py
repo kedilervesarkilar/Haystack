@@ -84,18 +84,12 @@ def _fisher_two_sided(passed_a: int, total_a: int, passed_b: int, total_b: int) 
         return 1.0
 
     def prob(k: int) -> float:
-        return (
-            math.comb(all_passed, k)
-            * math.comb(total - all_passed, total_a - k)
-            / denom
-        )
+        return math.comb(all_passed, k) * math.comb(total - all_passed, total_a - k) / denom
 
     observed = prob(passed_a)
     low = max(0, all_passed - total_b)
     high = min(total_a, all_passed)
-    p_value = sum(
-        p for k in range(low, high + 1) if (p := prob(k)) <= observed * (1 + 1e-12)
-    )
+    p_value = sum(p for k in range(low, high + 1) if (p := prob(k)) <= observed * (1 + 1e-12))
     return min(1.0, p_value)
 
 

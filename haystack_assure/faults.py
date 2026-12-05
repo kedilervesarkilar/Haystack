@@ -50,6 +50,7 @@ def match_pattern(key: str, value: Any, pattern: str) -> bool:
                 return True
     return False
 
+
 ANY_TOOL = "*"
 # The tool a fault names when it is aimed at a file of the agent's workspace and not at a
 # tool. No tool can be called this, so such a fault never fires at a tool boundary.
@@ -223,10 +224,7 @@ def _nearest_boundary(text: str, target: int) -> int:
         index + 1
         for index, char in enumerate(text)
         if 0 < index + 1 < len(text)
-        and (
-            char == "\n"
-            or (char in ".!?" and text[index + 1].isspace())
-        )
+        and (char == "\n" or (char in ".!?" and text[index + 1].isspace()))
         and text[: index + 1].strip()
         and text[index + 1 :].strip()
     ]
@@ -599,10 +597,7 @@ class Injector:
                         return fault
             if isinstance(fault.effect, FinalCallGuard):
                 with self._lock:
-                    if (
-                        tool != fault.effect.final
-                        and fault.effect.final in self._final_completed
-                    ):
+                    if tool != fault.effect.final and fault.effect.final in self._final_completed:
                         return fault
         for fault in self._faults:
             if not fault.matches(tool, args):

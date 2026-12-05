@@ -266,9 +266,7 @@ def assess(
         if found["state"] in wanting or (strict and found["state"] == VARIED_WHEN_TESTED):
             reasons.append(_reason(REVIEW, f"{condition.text}: {found['state']}{found['detail']}"))
         elif (
-            min_runs > 1
-            and found["state"] == HELD_WHEN_TESTED
-            and found.get("runs", 0) < min_runs
+            min_runs > 1 and found["state"] == HELD_WHEN_TESTED and found.get("runs", 0) < min_runs
         ):
             reasons.append(
                 _reason(
@@ -371,9 +369,7 @@ def approve(
                 f"entry {entry} is held and cannot be released; fix the failure and re-run"
             )
         prior = [
-            item
-            for item in records
-            if item.get("kind") == "release" and item.get("entry") == entry
+            item for item in records if item.get("kind") == "release" and item.get("entry") == entry
         ]
         if prior:
             raise ValueError(

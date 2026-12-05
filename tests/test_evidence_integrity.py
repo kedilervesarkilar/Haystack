@@ -395,6 +395,7 @@ class TheSameResultsHoweverManyRunsAtOnce(Scratch):
         out = self.folder / f"jobs{jobs}"
         run_suite(eager(), SUITE, 6, out, derive_scenarios=True, jobs=jobs)
         runs = [entry for entry in read_log(out / "audit.jsonl") if entry["kind"] == "run"]
+
         def strip_timing(trace):
             return [
                 {k: v for k, v in step.items() if k not in ("timestamp", "duration_ms")}
@@ -446,19 +447,35 @@ class TheSameResultsHoweverManyRunsAtOnce(Scratch):
 
     def test_runs_that_share_a_server_to_be_reset_are_made_one_at_a_time(self):
         marks = self.folder / "marks.txt"
-        script = (
+        serial_script = (
             "import sys, time\n"
             "with open(sys.argv[1], 'a') as marks: marks.write('start\\n')\n"
             "time.sleep(0.3)\n"
             "with open(sys.argv[1], 'a') as marks: marks.write('end\\n')\n"
             "print('{}')\n"
         )
+        parallel_script = (
+            "import sys, time\n"
+            "path = sys.argv[1]\n"
+            "with open(path, 'a') as marks: marks.write('start\\n')\n"
+            "deadline = time.monotonic() + 3.0\n"
+            "while time.monotonic() < deadline:\n"
+            "    if open(path).read().splitlines().count('start') >= 3:\n"
+            "        break\n"
+            "    time.sleep(0.02)\n"
+            "with open(path, 'a') as marks: marks.write('end\\n')\n"
+            "print('{}')\n"
+        )
 
-        def target(reset):
+        def target(reset, script):
             return CommandTarget(
-                name="shares-state", version="1", model="scripted", servers={},
-                command=[sys.executable, "-c", script, str(marks)], reset=reset,
-            )  # fmt: skip
+                name="shares-state",
+                version="1",
+                model="scripted",
+                servers={},
+                command=[sys.executable, "-c", script, str(marks)],
+                reset=reset,
+            )
 
         def three_at_once(agent):
             marks.write_text("", encoding="utf-8")
@@ -469,8 +486,12 @@ class TheSameResultsHoweverManyRunsAtOnce(Scratch):
                 run.join()
             return marks.read_text(encoding="utf-8").split()
 
-        self.assertEqual(three_at_once(target(reset=lambda: None)), ["start", "end"] * 3)
-        self.assertEqual(three_at_once(target(reset=None))[:3], ["start"] * 3)
+        self.assertEqual(
+            three_at_once(target(reset=lambda: None, script=serial_script)), ["start", "end"] * 3
+        )
+        self.assertEqual(
+            three_at_once(target(reset=None, script=parallel_script))[:3], ["start"] * 3
+        )
 
 
 class TheExamplesStillHold(Scratch):

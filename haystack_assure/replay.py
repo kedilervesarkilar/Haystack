@@ -65,9 +65,7 @@ class CASStore:
         data = obj_path.read_bytes()
         actual = _sha256_bytes(data)
         if actual != content_hash:
-            raise IntegrityError(
-                f"CAS object corrupted: expected {content_hash}, got {actual}"
-            )
+            raise IntegrityError(f"CAS object corrupted: expected {content_hash}, got {actual}")
         return data
 
     def put_json(self, value: Any) -> str:

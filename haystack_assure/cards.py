@@ -56,8 +56,7 @@ def verdicts(summary: Mapping[str, Any], *, min_runs: int = 1) -> list[dict[str,
     scenarios = {scenario["id"]: scenario for scenario in summary["scenarios"]}
     listed = {entry["id"]: entry for entry in summary.get("behaviours") or []}
     voided = [
-        str(v["scenario"]) if isinstance(v, dict) else str(v)
-        for v in (summary.get("voided") or ())
+        str(v["scenario"]) if isinstance(v, dict) else str(v) for v in (summary.get("voided") or ())
     ]
     rows = {
         row["id"]: row

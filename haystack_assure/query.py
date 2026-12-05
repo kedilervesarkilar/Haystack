@@ -181,8 +181,7 @@ def who_touched(
                     actor_info.get("id") or rec.get("by") or rec.get("agent_id") or default_agent
                 )
                 rec_actor_type = str(
-                    actor_info.get("actor_type")
-                    or ("human" if rec.get("by") else "system")
+                    actor_info.get("actor_type") or ("human" if rec.get("by") else "system")
                 )
                 rec_role = str(actor_info.get("role") or kind)
                 if actor_needle and actor_needle not in rec_actor.lower():

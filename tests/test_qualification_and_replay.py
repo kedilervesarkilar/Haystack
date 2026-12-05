@@ -132,12 +132,8 @@ class MultiProtocolConsensusEngine(unittest.TestCase):
         self.assertTrue(ConsensusEngine("majority").decide("p1", votes).accepted)
         self.assertEqual(ConsensusEngine("majority").decide("p1", votes).winner, "PASS")
 
-        self.assertTrue(
-            ConsensusEngine("qualified", threshold=0.66).decide("p2", votes).accepted
-        )
-        self.assertFalse(
-            ConsensusEngine("qualified", threshold=0.8).decide("p3", votes).accepted
-        )
+        self.assertTrue(ConsensusEngine("qualified", threshold=0.66).decide("p2", votes).accepted)
+        self.assertFalse(ConsensusEngine("qualified", threshold=0.8).decide("p3", votes).accepted)
 
         self.assertFalse(ConsensusEngine("unanimous").decide("p4", votes).accepted)
         self.assertTrue(

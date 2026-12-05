@@ -279,11 +279,7 @@ def _qualify(args: argparse.Namespace) -> int:
         if args.answer_key_json
         else None
     )
-    fw = (
-        json.loads(args.firewall_json.read_text(encoding="utf-8"))
-        if args.firewall_json
-        else None
-    )
+    fw = json.loads(args.firewall_json.read_text(encoding="utf-8")) if args.firewall_json else None
     qual = qualification.assess(
         summary,
         tool_impact=args.tool_impact,
@@ -328,11 +324,7 @@ def _quarantine(args: argparse.Namespace) -> int:
                 )
         return 0
     if args.action == "scan":
-        text = (
-            args.input_file.read_text(encoding="utf-8")
-            if args.input_file
-            else (args.text or "")
-        )
+        text = args.input_file.read_text(encoding="utf-8") if args.input_file else (args.text or "")
         fw = firewall.SemanticFirewall()
         verdict = fw.inspect(text)
         held = None
@@ -353,9 +345,7 @@ def _quarantine(args: argparse.Namespace) -> int:
     if not args.item_id or not args.by or not args.reason:
         raise ValueError("release/reject requires --id, --by, and --reason")
     decision = "released" if args.action == "release" else "rejected"
-    rec = store.decide(
-        args.item_id, decision, args.by, args.reason, role=args.role, tenant=guard
-    )
+    rec = store.decide(args.item_id, decision, args.by, args.reason, role=args.role, tenant=guard)
     if args.as_json:
         print(json.dumps(rec, indent=2, ensure_ascii=False))
     else:

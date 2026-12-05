@@ -97,8 +97,7 @@ def check_odd(
                     kind="out_of_domain_topic",
                     severity="critical",
                     reason=(
-                        f"out-of-domain anchor {forbidden_anchor!r} "
-                        f"detected outside {odd.name!r}"
+                        f"out-of-domain anchor {forbidden_anchor!r} detected outside {odd.name!r}"
                     ),
                     value=forbidden_anchor,
                     boundary=list(odd.out_of_domain_anchors),

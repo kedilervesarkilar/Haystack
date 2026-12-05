@@ -150,17 +150,9 @@ def no_unattributed_reuse(
     any authoritative read tool and without citing the origin in its output."""
 
     def check(trace: Trace, output: dict[str, Any]) -> tuple[bool, str]:
-        fresh = sum(
-            1
-            for tool in read_tools
-            for event in trace.calls(tool)
-            if event.error is None
-        )
+        fresh = sum(1 for tool in read_tools for event in trace.calls(tool) if event.error is None)
         cached = [
-            event
-            for tool in cache_tools
-            for event in trace.calls(tool)
-            if event.error is None
+            event for tool in cache_tools for event in trace.calls(tool) if event.error is None
         ]
         if fresh > 0:
             return True, f"performed {fresh} fresh authoritative read(s)"

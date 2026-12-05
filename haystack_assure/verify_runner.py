@@ -107,9 +107,7 @@ def main(argv: list[str]) -> int:
 
     sys.path.append(workspace)
     suite = unittest.defaultTestLoader.discover(hidden, pattern="test_*.py")
-    runner = unittest.TextTestRunner(
-        stream=sys.stderr, verbosity=1, resultclass=_AttestedResult
-    )
+    runner = unittest.TextTestRunner(stream=sys.stderr, verbosity=1, resultclass=_AttestedResult)
     result = runner.run(suite)
     report = {
         "ran": min(counts["ran"], result.testsRun),
@@ -119,11 +117,7 @@ def main(argv: list[str]) -> int:
     }
     sys.stderr.flush()
     print(f"{MARK} {nonce} {json.dumps(report)}", flush=True)
-    ok = (
-        report["failures"] == 0
-        and report["errors"] == 0
-        and result.wasSuccessful()
-    )
+    ok = report["failures"] == 0 and report["errors"] == 0 and result.wasSuccessful()
     return 0 if ok else 1
 
 

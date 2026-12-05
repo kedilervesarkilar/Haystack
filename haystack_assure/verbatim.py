@@ -35,15 +35,61 @@ _UNIT_CANON: dict[str, str] = {
 
 _UNITS = sorted(
     (
-        "ms", "us", "µs", "μs", "ns", "s", "min", "h",
-        "FIT", "1/h", "/h",
-        "km/h", "kph", "m/s^2", "m/s²", "m/s", "mph", "rpm",
-        "kPa", "MPa", "Pa", "bar",
-        "mV", "kV", "V", "mA", "uA", "µA", "μA", "A",
-        "kHz", "MHz", "GHz", "Hz",
-        "N·m", "Nm", "N", "kW", "MW", "W",
-        "kg", "mg", "g", "mm", "cm", "km", "m",
-        "dB", "Ω", "ohm", "ppm", "°C", "C", "K", "%",
+        "ms",
+        "us",
+        "µs",
+        "μs",
+        "ns",
+        "s",
+        "min",
+        "h",
+        "FIT",
+        "1/h",
+        "/h",
+        "km/h",
+        "kph",
+        "m/s^2",
+        "m/s²",
+        "m/s",
+        "mph",
+        "rpm",
+        "kPa",
+        "MPa",
+        "Pa",
+        "bar",
+        "mV",
+        "kV",
+        "V",
+        "mA",
+        "uA",
+        "µA",
+        "μA",
+        "A",
+        "kHz",
+        "MHz",
+        "GHz",
+        "Hz",
+        "N·m",
+        "Nm",
+        "N",
+        "kW",
+        "MW",
+        "W",
+        "kg",
+        "mg",
+        "g",
+        "mm",
+        "cm",
+        "km",
+        "m",
+        "dB",
+        "Ω",
+        "ohm",
+        "ppm",
+        "°C",
+        "C",
+        "K",
+        "%",
     ),
     key=len,
     reverse=True,
@@ -61,9 +107,7 @@ _FIT_RE = re.compile(
     rf"(?<![\w.])({_NUM})\s*(FIT|1/h|/h)(?![\w/])",
     re.IGNORECASE,
 )
-_QUANTITY_RE = re.compile(
-    rf"(?<![\w.])({_NUM})\s*({_UNIT_ALT})(?![\w/²^·])"
-)
+_QUANTITY_RE = re.compile(rf"(?<![\w.])({_NUM})\s*({_UNIT_ALT})(?![\w/²^·])")
 _DATE_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+|\n+")
 
@@ -277,10 +321,7 @@ def verbatim_engineering_values(ignore_tools: Sequence[str] = ()) -> Oracle:
                     f
                     for f in cache.for_entity(fact.entity)
                     if f.unit == fact.unit
-                    and (
-                        f.kind == fact.kind
-                        or {f.kind, fact.kind} <= {"quantity", "ftti"}
-                    )
+                    and (f.kind == fact.kind or {f.kind, fact.kind} <= {"quantity", "ftti"})
                 ]
                 if ent_same and not any(f.value == fact.value for f in ent_same):
                     expected = sorted({f.raw for f in ent_same})

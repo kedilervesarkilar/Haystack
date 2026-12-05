@@ -149,9 +149,7 @@ class Interceptor:
             updated_err = wire.encode_result(result, guarded) if guard_fired else dict(result)
             res_changed, res_fired = self._guard_embedded_resources(tool, args, updated_err)
             all_guard = list(dict.fromkeys([*pending.faults, *guard_fired, *res_fired]))
-            self._record(
-                tool, args, error=str(guarded), faults=all_guard, duration_ms=duration_ms
-            )
+            self._record(tool, args, error=str(guarded), faults=all_guard, duration_ms=duration_ms)
             if not guard_fired and not res_changed:
                 return message
             return {**message, "result": updated_err}
