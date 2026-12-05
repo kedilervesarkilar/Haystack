@@ -12,14 +12,6 @@ from pathlib import Path
 from examples.reqreview.suite import SUITE as REQ_SUITE
 from examples.reqreview.targets import careful, eager
 from haystack_assure import (
-    AdaptiveConfig,
-    AttackMemory,
-    CASStore,
-    ConsensusEngine,
-    Environment,
-    HandoffSnapshot,
-    Mandate,
-    ReplayGate,
     TCL1,
     TCL2,
     TCL3,
@@ -28,14 +20,27 @@ from haystack_assure import (
     TD3,
     TI1,
     TI2,
+    AdaptiveConfig,
+    AttackMemory,
+    CASStore,
+    ConsensusEngine,
+    Environment,
+    HandoffSnapshot,
+    Mandate,
+    ReplayGate,
     TemplateAttacker,
     ToolError,
     Vote,
+    argument,
+    behaviours,
     benchmark_static_vs_adaptive,
+    dashboard,
+    grounding,
+    qualification,
+    sandbox,
     verify_consistency,
     verify_handoff_chain,
 )
-from haystack_assure import argument, behaviours, dashboard, grounding, qualification, sandbox
 from haystack_assure.adaptive import AttackContext, Attempt, Candidate, Surface
 from haystack_assure.audit import AuditLog, read_verified_log, verify_chain
 from haystack_assure.runner import _observe, run_suite
