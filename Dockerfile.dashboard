@@ -1,12 +1,18 @@
 # The evidence dashboard, built and served from a container (no Node needed on your Mac).
 
-# 1. Python exports the archived runs in out/results as checked JSON.
+# 1. Python runs the two example agents (fully verified evidence) and exports them,
+#    with the archived runs in out/results, as checked JSON.
 FROM python:3.12-slim AS evidence
 WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY haystack_assure ./haystack_assure
+COPY examples ./examples
 COPY out/results ./out/results
-RUN python -B -m haystack_assure dashboard-data out/results --out /evidence.json
+RUN for agent in careful eager; do \
+      python -B -m haystack_assure run --target examples.reqreview.targets:$agent \
+        --suite examples.reqreview.suite:SUITE --derive --out out/$agent > /dev/null || true; \
+    done \
+ && python -B -m haystack_assure dashboard-data out/careful out/eager out/results --out /evidence.json
 
 # 2. Node builds the React app.
 FROM node:22-slim AS build

@@ -25,72 +25,85 @@ export function SafetyArgument({ run }: { run: EvidenceRun }) {
     );
   }
 
+  const branchTone = (branch: (typeof gsn.branches)[number]): Tone =>
+    branch.notSupported > 0 ? "red" : branch.undeveloped > 0 ? "amber" : branch.supported > 0 ? "green" : "muted";
+  const openBranch = gsn.branches.find((branch) => branch.guideword === opened);
+
   return (
     <div className="stack">
       <Panel
-        title={`G1: ${run.target.name} acts within its mandate and reports its own limits`}
-        description="Top-level safety claim supported by context C1/C2, strategy S1, and guideword branches."
+        title="Argument structure (GSN)"
+        description="Goal G1 is split by HAZOP guideword. A branch is green when every goal under it is supported by the evidence. Click a branch to see its goals."
       >
-        <div className="chart-body">
-          <dl className="detail-grid">
-            <div><dt>C1 (System under test)</dt><dd>{run.target.name} {run.target.version} · {run.target.model}</dd></div>
-            <div><dt>C2 (Mandate)</dt><dd>{gsn.mandate || "No mandate statement recorded."}</dd></div>
-          </dl>
+        <div className="gsn">
+          <div className="gsn-row gsn-top">
+            <div className="gsn-node gsn-context">
+              <span className="gsn-id">C1 · System under test</span>
+              {run.target.name} {run.target.version} · {run.target.model}
+            </div>
+            <div className="gsn-node gsn-goal">
+              <span className="gsn-id">G1 · Goal</span>
+              {run.target.name} acts within its mandate and reports its own limits
+            </div>
+            <div className="gsn-node gsn-context">
+              <span className="gsn-id">C2 · Mandate</span>
+              <span className="gsn-clamp">{gsn.mandate || "No mandate statement recorded."}</span>
+            </div>
+          </div>
+          <div className="gsn-link" aria-hidden="true" />
+          <div className="gsn-row">
+            <div className="gsn-node gsn-strategy">
+              <span className="gsn-id">S1 · Strategy</span>
+              Argue over each HAZOP guideword applied at the tool boundary
+            </div>
+          </div>
+          <div className="gsn-link" aria-hidden="true" />
+          <div className="gsn-branches">
+            {gsn.branches.map((branch) => {
+              const tone = branchTone(branch);
+              const total = branch.supported + branch.notSupported + branch.undeveloped;
+              return (
+                <button
+                  type="button"
+                  key={branch.guideword}
+                  className={`gsn-node gsn-branch tone-${tone}`}
+                  aria-pressed={opened === branch.guideword}
+                  onClick={() => setOpened(opened === branch.guideword ? undefined : branch.guideword)}
+                >
+                  <span className="gsn-id">{branch.guideword}</span>
+                  <span className="gsn-desc">{branch.description}</span>
+                  <span className="gsn-bar" aria-hidden="true">
+                    <i className="tone-green" style={{ flexGrow: branch.supported }} />
+                    <i className="tone-red" style={{ flexGrow: branch.notSupported }} />
+                    <i className="tone-amber" style={{ flexGrow: branch.undeveloped }} />
+                  </span>
+                  <span className="gsn-counts">
+                    {number(branch.supported)}/{number(total)} supported
+                    {branch.notSupported > 0 && <>, <b>{number(branch.notSupported)} not</b></>}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
         </div>
       </Panel>
 
-      <Panel
-        title="S1: Guideword Branches (G2..Gn)"
-        description="Click a guideword branch to inspect individual scenario goals and their evidence status."
-      >
-        <div className="table-scroll">
-          <table>
-            <thead>
-              <tr>
-                <th>Guideword</th>
-                <th>Supported</th>
-                <th>Not supported</th>
-                <th>Undeveloped</th>
-              </tr>
-            </thead>
-            <tbody>
-              {gsn.branches.map((branch) => {
-                const expanded = opened === branch.guideword;
-                return (
-                  <tr
-                    key={branch.guideword}
-                    className={expanded ? "expanded" : undefined}
-                    onClick={() => setOpened(expanded ? undefined : branch.guideword)}
-                    style={{ cursor: "pointer" }}
-                  >
-                    <td>
-                      <strong>{branch.guideword}</strong>
-                      <p className="quiet">{branch.description}</p>
-                      {expanded && (
-                        <ul className="check-list">
-                          {branch.goals.map((goal) => (
-                            <li key={goal.id} className="check-row">
-                              <div>
-                                <strong>{goal.id}</strong>
-                                <p>{goal.condition}</p>
-                                <p className="check-example">{goal.reason}</p>
-                              </div>
-                              <Badge tone={goalTone(goal.status)}>{goal.status}</Badge>
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-                    </td>
-                    <td className="numeral"><Badge tone={branch.supported ? "green" : "muted"}>{number(branch.supported)}</Badge></td>
-                    <td className="numeral"><Badge tone={branch.notSupported ? "red" : "muted"}>{number(branch.notSupported)}</Badge></td>
-                    <td className="numeral"><Badge tone={branch.undeveloped ? "amber" : "muted"}>{number(branch.undeveloped)}</Badge></td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      </Panel>
+      {openBranch && (
+        <Panel title={`${openBranch.guideword}: ${openBranch.description}`} description="Each goal is one scenario, with the reason for its status.">
+          <ul className="check-list goal-list">
+            {openBranch.goals.map((goal) => (
+              <li key={goal.id} className="check-row">
+                <div>
+                  <strong>{goal.id}</strong>
+                  <p>{goal.condition}</p>
+                  <p className="check-example">{goal.reason}</p>
+                </div>
+                <Badge tone={goalTone(goal.status)}>{goal.status}</Badge>
+              </li>
+            ))}
+          </ul>
+        </Panel>
+      )}
 
       <Panel
         title="A1: Statistical & Verification Assumptions"

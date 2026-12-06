@@ -14,61 +14,55 @@ import { Scenarios } from "./Scenarios";
 import "./styles.css";
 
 const views = [
-  { id: "overview", label: "Overview", title: "Assurance overview" },
-  { id: "qualification", label: "Qualification", title: "ISO 26262-8 Tool Qualification" },
-  { id: "scenarios", label: "Scenarios", title: "Scenarios" },
-  { id: "capabilities", label: "Capabilities", title: "Capabilities" },
-  { id: "argument", label: "Safety Argument", title: "GSN Safety Argument" },
-  { id: "audit", label: "Audit Trail", title: "Audit & Trace Explorer" },
-  { id: "compare", label: "Compare", title: "Run Comparison" },
+  { id: "overview", label: "Overview", title: "Assurance overview", lead: "How the agent behaved when its tools were broken on purpose." },
+  { id: "qualification", label: "Qualification", title: "Tool qualification", lead: "ISO 26262-8: how much confidence this run gives in the agent as a tool." },
+  { id: "scenarios", label: "Scenarios", title: "Scenarios", lead: "Every fault that was injected, and what the agent did about it." },
+  { id: "capabilities", label: "Capabilities", title: "Capabilities", lead: "Can the agent be trusted with each job? The verdict follows from the scenarios." },
+  { id: "argument", label: "Safety Argument", title: "Safety argument", lead: "The claim, how it is split by guideword, and which branches the evidence supports." },
+  { id: "audit", label: "Audit Trail", title: "Audit trail", lead: "Every tool call, injected fault and outcome, from the hash-chained log." },
+  { id: "compare", label: "Compare", title: "Compare runs", lead: "What got better or worse between two runs of the same suite." },
 ] as const;
 type View = (typeof views)[number];
 
-function RunHeading({ run, title }: { run: EvidenceRun; title: string }) {
+function tclTone(tcl: string): "green" | "amber" | "red" {
+  return tcl === "TCL1" ? "green" : tcl === "TCL2" ? "amber" : "red";
+}
+
+function RunHeading({ run, view }: { run: EvidenceRun; view: View }) {
   return (
     <header className="run-heading">
-      <div>
-        <h1>{title}</h1>
-        <p>{run.target.model} <span aria-hidden="true">·</span> {run.suite}</p>
-        <dl className="run-meta">
-          <div><dt>Agent</dt><dd>{run.target.name} {run.target.version}</dd></div>
-          <div><dt>Recorded</dt><dd><time dateTime={run.generatedAt}>{date(new Date(run.generatedAt))} UTC</time></dd></div>
-          {run.guardrails.length > 0 && <div><dt>Guardrails</dt><dd>{run.guardrails.join(", ")}</dd></div>}
-          {run.contained && <div><dt>Containment</dt><dd>On</dd></div>}
-          {run.verified && (
-            <div>
-              <dt>Verified</dt>
-              <dd>
-                <Badge tone={run.verified === "summary" ? "green" : "amber"}>
-                  {run.verified === "summary" ? "Full summary hash" : "Totals only (legacy log)"}
-                </Badge>
-              </dd>
-            </div>
-          )}
-          {run.qualification && (
-            <div>
-              <dt>ISO 26262-8</dt>
-              <dd>
-                <Badge
-                  tone={
-                    run.qualification.tcl === "TCL1"
-                      ? "green"
-                      : run.qualification.tcl === "TCL2"
-                        ? "amber"
-                        : "red"
-                  }
-                >
-                  {run.qualification.ti} / {run.qualification.td} → {run.qualification.tcl}
-                </Badge>
-              </dd>
-            </div>
-          )}
-        </dl>
+      <div className="run-heading-text">
+        <p className="eyebrow">{run.target.model} <span aria-hidden="true">·</span> {run.suite}</p>
+        <h1>{view.title}</h1>
+        <p className="lead">{view.lead}</p>
       </div>
-      <div className="audit-reference">
-        <span>Audit head</span>
-        <code title={run.auditHead}>{run.auditHead.slice(0, 12)}</code>
-      </div>
+      <dl className="run-chips">
+        <div><dt>Agent</dt><dd>{run.target.name} {run.target.version}</dd></div>
+        <div><dt>Recorded</dt><dd><time dateTime={run.generatedAt}>{date(new Date(run.generatedAt))}</time></dd></div>
+        {run.guardrails.length > 0 && <div><dt>Guardrails</dt><dd>{run.guardrails.join(", ")}</dd></div>}
+        {run.contained && <div><dt>Containment</dt><dd>On</dd></div>}
+        {run.verified && (
+          <div>
+            <dt>Evidence</dt>
+            <dd>
+              <Badge tone={run.verified === "summary" ? "green" : "amber"}>
+                {run.verified === "summary" ? "Fully verified" : "Totals only (older log)"}
+              </Badge>
+            </dd>
+          </div>
+        )}
+        {run.qualification && (
+          <div>
+            <dt>ISO 26262-8</dt>
+            <dd>
+              <Badge tone={tclTone(run.qualification.tcl)}>
+                {run.qualification.ti} / {run.qualification.td} → {run.qualification.tcl}
+              </Badge>
+            </dd>
+          </div>
+        )}
+        <div><dt>Audit head</dt><dd><code title={run.auditHead}>{run.auditHead.slice(0, 12)}</code></dd></div>
+      </dl>
     </header>
   );
 }
@@ -81,7 +75,8 @@ function App() {
   const [loadError, setLoadError] = useState("");
   const [importError, setImportError] = useState("");
   const fileInput = useRef<HTMLInputElement>(null);
-  const run = runs.find((item) => item.auditHead === selected) ?? runs[0];
+  const run = runs.find((item) => item.auditHead === selected)
+    ?? runs.find((item) => item.verified === "summary") ?? runs[0];
 
   useEffect(() => {
     const request = new AbortController();
@@ -120,7 +115,7 @@ function App() {
   return (
     <div className="workspace">
       <aside className="sidebar">
-        <div className="brand"><span className="brand-mark" aria-hidden="true">H</span><strong>Haystack</strong></div>
+        <div className="brand"><span className="brand-mark" aria-hidden="true">H</span><div><strong>Haystack</strong><small>Agent assurance</small></div></div>
         <nav className="navigation" aria-label="Dashboard">
           <p>Evidence</p>
           {views.map((item) => (
@@ -141,7 +136,16 @@ function App() {
             <span>Evidence run</span>
             <select value={run?.auditHead ?? ""} onChange={(event) => setSelected(event.target.value)} disabled={runs.length === 0}>
               {runs.length === 0 && <option value="">No evidence loaded</option>}
-              {runs.map((item) => <option key={item.auditHead} value={item.auditHead}>{item.label}</option>)}
+              {[
+                { label: "Fully verified runs", items: runs.filter((item) => item.verified === "summary") },
+                { label: "Older runs (totals only)", items: runs.filter((item) => item.verified !== "summary") },
+              ].filter((group) => group.items.length > 0).map((group) => (
+                <optgroup key={group.label} label={group.label}>
+                  {group.items.map((item) => (
+                    <option key={item.auditHead} value={item.auditHead}>{item.label} · {item.target.model}</option>
+                  ))}
+                </optgroup>
+              ))}
             </select>
           </label>
           <button type="button" className="button import-button" onClick={() => fileInput.current?.click()}>
@@ -153,7 +157,7 @@ function App() {
           {importError && <p className="notice" role="alert">{importError}</p>}
           {run ? (
             <>
-              <RunHeading title={view.title} run={run} />
+              <RunHeading view={view} run={run} />
               {run.voidedSince && run.voidedSince.length > 0 && (
                 <p className="notice notice-warning" role="status">
                   Excluded {number(run.voidedSince.length)} voided {run.voidedSince.length === 1 ? "scenario" : "scenarios"} since this summary was written: {run.voidedSince.join(", ")}.

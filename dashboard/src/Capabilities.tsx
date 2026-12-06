@@ -9,10 +9,17 @@ const verdictTones: Record<Verdict, Tone> = {
 };
 
 function CapabilityCard({ capability }: { capability: Capability }) {
+  const tone = verdictTones[capability.verdict];
   return (
-    <Panel title={capability.name} description={capability.statement}>
+    <section className={`panel capability-card tone-${tone}`}>
+      <header className="capability-header">
+        <div>
+          <h2>{capability.name}</h2>
+          <p>{capability.statement}</p>
+        </div>
+        <Badge tone={tone}>{capability.verdict}</Badge>
+      </header>
       <div className="capability-body">
-        <Badge tone={verdictTones[capability.verdict]}>{capability.verdict}</Badge>
         {capability.behaviours.length > 0 && (
           <ul className="check-list">
             {capability.behaviours.map((behaviour) => (
@@ -44,7 +51,7 @@ function CapabilityCard({ capability }: { capability: Capability }) {
           </div>
         )}
       </div>
-    </Panel>
+    </section>
   );
 }
 
@@ -55,10 +62,21 @@ export function Capabilities({
   capabilities: Capability[];
   verified?: VerificationLevel;
 }) {
+  const tally = (verdict: Verdict) => capabilities.filter((item) => item.verdict === verdict).length;
   return capabilities.length > 0 ? (
-    <div className="capabilities">
-      {capabilities.map((capability) => <CapabilityCard key={capability.id} capability={capability} />)}
-    </div>
+    <>
+      <dl className="metrics verdict-strip" aria-label="Capability verdicts">
+        {(Object.keys(verdictTones) as Verdict[]).map((verdict) => (
+          <div key={verdict} className={`metric tone-${verdictTones[verdict]}`}>
+            <dt>{verdict.charAt(0).toUpperCase() + verdict.slice(1)}</dt>
+            <dd>{tally(verdict)}<span>of {capabilities.length} capabilities</span></dd>
+          </div>
+        ))}
+      </dl>
+      <div className="capabilities">
+        {capabilities.map((capability) => <CapabilityCard key={capability.id} capability={capability} />)}
+      </div>
+    </>
   ) : (
     <Panel title="No capability verdicts">
       <EmptyState>
