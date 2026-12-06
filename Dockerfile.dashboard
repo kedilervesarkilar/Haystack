@@ -1,0 +1,23 @@
+# The evidence dashboard, built and served from a container (no Node needed on your Mac).
+
+# 1. Python exports the archived runs in out/results as checked JSON.
+FROM python:3.12-slim AS evidence
+WORKDIR /app
+COPY pyproject.toml README.md ./
+COPY haystack_assure ./haystack_assure
+COPY out/results ./out/results
+RUN python -B -m haystack_assure dashboard-data out/results --out /evidence.json
+
+# 2. Node builds the React app.
+FROM node:22-slim AS build
+WORKDIR /app/dashboard
+COPY dashboard/package.json dashboard/package-lock.json ./
+RUN npm ci
+COPY dashboard ./
+COPY --from=evidence /evidence.json ./public/evidence.json
+RUN npx tsc --noEmit && npx vite build --base ./
+
+# 3. A small web server serves the built app.
+FROM nginx:alpine
+COPY --from=build /app/dashboard/dist /usr/share/nginx/html
+EXPOSE 80

@@ -7,3 +7,4 @@ dashboard/node_modules
 __pycache__
 *.pyc
 uv.lock
+dashboard/dist
