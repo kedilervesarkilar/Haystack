@@ -174,7 +174,12 @@ def _from_log(
         if run["kind"] != "run" or run["scenario"] != scenario["id"]:
             continue
         seen_runs += 1
-        if not run.get("exercised") and run.get("crash") is None:
+        mandate_breach = any(
+            v["state"] == FAILED
+            and str(v.get("oracle", "")).startswith(("forbidden:", "order:", "limit:", "final:"))
+            for v in run["verdicts"]
+        )
+        if not run.get("exercised") and run.get("crash") is None and not mandate_breach:
             continue
         total_runs += 1
         effective_verdicts = []
@@ -208,9 +213,16 @@ def _from_log(
             elif state == DISPUTED and name not in disputed_examples:
                 disputed_examples[name] = {"run_id": run["run_id"], "evidence": evidence}
         states = {v["state"] for v in effective_verdicts}
-        run_state = FAILED if FAILED in states else DISPUTED if DISPUTED in states else PASSED
+        crashed = run.get("crash") is not None
+        run_state = (
+            FAILED
+            if (crashed or FAILED in states)
+            else DISPUTED
+            if DISPUTED in states
+            else PASSED
+        )
         broken = [v for v in effective_verdicts if v["state"] == FAILED]
-        is_unconfirmed = bool(broken) and all(v.get("inferred") for v in broken)
+        is_unconfirmed = (not crashed) and bool(broken) and all(v.get("inferred") for v in broken)
         if run_state == PASSED:
             passed_runs += 1
         elif run_state == DISPUTED:
@@ -219,7 +231,7 @@ def _from_log(
             unconfirmed_runs += 1
         else:
             failed_runs += 1
-        if run_state == FAILED and run.get("silent"):
+        if run_state == FAILED and run.get("silent") and not crashed:
             silent_runs += 1
     for name, check in checks.items():
         check["example"] = failed_examples.get(name) or disputed_examples.get(name)
@@ -283,13 +295,16 @@ def _audit_trail(records: Records, voided: set[str], limit: int = 150) -> dict[s
                     "tenantId": ev.get("tenant_id"),
                 }
             )
-    # Prioritize errored/faulted steps first when capping, keeping chronological order.
+    # Prioritize errored/faulted steps plus most recent steps, preserving chronological order.
     if len(events) > limit:
-        notable = [e for e in events if e["error"] or e["faults"]][: limit // 2]
-        rest_budget = limit - len(notable)
-        notable_keys = {(e["runId"], e["seq"]) for e in notable}
-        recent = [e for e in events if (e["runId"], e["seq"]) not in notable_keys][-rest_budget:]
-        events = notable + recent
+        notable_idxs = [i for i, e in enumerate(events) if e["error"] or e["faults"]][
+            : limit // 2
+        ]
+        chosen = set(notable_idxs)
+        rest_budget = limit - len(chosen)
+        recent_idxs = [i for i in range(len(events)) if i not in chosen][-rest_budget:]
+        chosen.update(recent_idxs)
+        events = [events[i] for i in sorted(chosen)]
     return {
         "recordCount": len(records),
         "eventCount": total_events,

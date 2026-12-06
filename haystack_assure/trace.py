@@ -104,7 +104,7 @@ class Trace:
             step_seq,
             tool,
             copy.deepcopy(dict(args)),
-            result,
+            copy.deepcopy(result),
             error,
             list(faults),
             timestamp=step_ts,

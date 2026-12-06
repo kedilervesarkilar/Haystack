@@ -38,8 +38,10 @@ from .audit import (
     verify_ends_at,
     write_anchor,
 )
+from .faults import FaultNotApplicable
 from .guardrails import GUARDRAILS
 from .llm import LLMUnavailable
+from .reading import ReadingFailed
 from .runner import (
     FAILED,
     FAILING,
@@ -334,6 +336,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="voting protocol for ConsensusEngine decision summary (default unanimous)",
     )
     cons.add_argument(
+        "--weights",
+        help="voter weights for --protocol weighted as JSON dict or 'label=weight,...'",
+    )
+    cons.add_argument(
+        "--audit",
+        type=Path,
+        help="optional audit.jsonl path to append logged consensus_vote records",
+    )
+    cons.add_argument(
         "--strict",
         action="store_true",
         help="also exit with an error on diverged outcomes or asymmetric failures",
@@ -462,7 +473,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"dashboard {args.out} ({count} evidence run(s))")
         return 0
     if args.command == "verify":
-        key = os.environ.get(args.signing_key_env) if args.signing_key_env else None
+        key = _resolve_signing_key(args.signing_key_env)
         return _verify(args.log, args.head, anchor=args.anchor, signing_key=key)
     if args.command == "compare":
         return _compare(args.before, args.after)
@@ -487,9 +498,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     return _run(args)
 
 
+def _resolve_signing_key(env_var: str | None) -> str | None:
+    if not env_var:
+        return None
+    val = os.environ.get(env_var)
+    if not val:
+        raise SystemExit(f"signing key environment variable {env_var!r} is not set or empty")
+    return val
+
+
 def _clean_stale_outputs(out_dir: Path) -> None:
     """Remove optional artifacts left behind by an earlier run when --replace is used."""
-    for name in ("junit.xml", "results.sarif"):
+    for name in ("junit.xml", "results.sarif", "qualification.md"):
         (out_dir / name).unlink(missing_ok=True)
     cap_dir = out_dir / "capabilities"
     if cap_dir.is_dir():
@@ -497,6 +517,7 @@ def _clean_stale_outputs(out_dir: Path) -> None:
 
 
 def _run(args: argparse.Namespace) -> int:
+    key = _resolve_signing_key(args.signing_key_env)
     target = _load(args.target)()
     suite = _load_suite(args.suite)
     adaptive = None
@@ -531,10 +552,19 @@ def _run(args: argparse.Namespace) -> int:
             adaptive=adaptive,
             on_result=_print_result,
             replace=args.replace,
+            tool_impact=args.tool_impact,
+            signing_key=key,
         )
     except DerivationError as exc:
         raise SystemExit(f"cannot derive scenarios: {exc}") from exc
-    except (ValueError, OSError, LLMUnavailable, LogBusy) as exc:
+    except (
+        ValueError,
+        OSError,
+        LLMUnavailable,
+        LogBusy,
+        FaultNotApplicable,
+        ReadingFailed,
+    ) as exc:
         raise SystemExit(str(exc)) from exc
     except TargetUnavailable as exc:
         audit = args.out / "audit.jsonl"
@@ -543,7 +573,6 @@ def _run(args: argparse.Namespace) -> int:
         ) from exc
     if args.replace:
         _clean_stale_outputs(args.out)
-    key = os.environ.get(args.signing_key_env) if args.signing_key_env else None
     return _finish(
         summary,
         args.out,
@@ -632,6 +661,7 @@ def _init(args: argparse.Namespace) -> int:
 def _rejudge(args: argparse.Namespace) -> int:
     if args.audit.resolve().parent == args.out.resolve():
         raise SystemExit("--out must differ from the directory of the audit log being judged")
+    key = _resolve_signing_key(args.signing_key_env)
     try:
         summary = rejudge(
             args.audit,
@@ -641,8 +671,10 @@ def _rejudge(args: argparse.Namespace) -> int:
             reread=args.reread,
             replace=args.replace,
             by_name=args.match_by_name,
+            tool_impact=args.tool_impact,
+            signing_key=key,
         )
-    except (ValueError, OSError, LogBusy) as exc:
+    except (ValueError, OSError, LogBusy, LLMUnavailable, ReadingFailed) as exc:
         raise SystemExit(str(exc)) from exc
     if summary["skipped"]:
         print(
@@ -666,7 +698,6 @@ def _rejudge(args: argparse.Namespace) -> int:
         print(f"not judged, {runs} run(s) of {void['scenario']} voided by {void['by']}")
     if args.replace:
         _clean_stale_outputs(args.out)
-    key = os.environ.get(args.signing_key_env) if args.signing_key_env else None
     return _finish(
         summary,
         args.out,
@@ -786,7 +817,7 @@ def _finish(
     pages = cards.write(summary, out_dir, min_runs=min_runs)
     if pages:
         print(f"pages     {pages[0].parent} ({len(pages)} capabilities, one page each)")
-    print(f"report    {report.write(summary, out_dir)}")
+    print(f"report    {report.write(summary, out_dir, min_runs=min_runs)}")
     print(f"argument  {argument.write(summary, out_dir, min_runs=min_runs)}")
     qual_path, qual = qualification.write(summary, out_dir, tool_impact=tool_impact)
     print(f"qualify   {qual_path} ({qual['ti']} + {qual['td']} -> {qual['tcl']})")
@@ -862,25 +893,69 @@ def _compare(before: Path, after: Path) -> int:
     return 1 if any(counts[change] for change in comparison.WORSE) else 0
 
 
+def _parse_weights(raw: str | None) -> dict[str, float]:
+    if not raw:
+        return {}
+    text = raw.strip()
+    if text.startswith("{"):
+        parsed = json.loads(text)
+        if not isinstance(parsed, dict):
+            raise ValueError("--weights JSON must be an object mapping voter label to number")
+        return {str(k): float(v) for k, v in parsed.items()}
+    weights: dict[str, float] = {}
+    for pair in text.split(","):
+        if not pair.strip():
+            continue
+        label, sep, val = pair.partition("=")
+        if not sep:
+            raise ValueError(f"invalid weight entry {pair!r}; expected label=number")
+        weights[label.strip()] = float(val.strip())
+    return weights
+
+
 def _consensus(args: argparse.Namespace) -> int:
     try:
         result = consensus.analyze(args.runs)
+        weights = _parse_weights(getattr(args, "weights", None))
+        protocol = getattr(args, "protocol", "unanimous")
+        audit_path = getattr(args, "audit", None)
+        engine = consensus.ConsensusEngine(
+            protocol=protocol,
+            quorum=min(2, len(args.runs)),
+            weights=weights,
+            audit_path=audit_path,
+        )
     except (ValueError, OSError) as exc:
         raise SystemExit(str(exc)) from exc
-    protocol = getattr(args, "protocol", "unanimous")
-    engine = consensus.ConsensusEngine(protocol=protocol, quorum=min(2, len(args.runs)))
-    protocol_decisions: dict[str, str] = {}
+    protocol_decisions: list[dict[str, Any]] = []
+    protocol_status: dict[str, str] = {}
     for row in result["scenarios"]:
-        votes = [
-            consensus.Vote(
-                voter=str(entry.get("label") or entry.get("model") or idx),
-                value=entry["category"],
+        votes: list[consensus.Vote] = []
+        seen_labels: dict[str, int] = {}
+        for idx, entry in enumerate(row["models"]):
+            if not entry.get("present", True):
+                continue
+            base_label = str(entry.get("label") or entry.get("model") or idx)
+            seen_labels[base_label] = seen_labels.get(base_label, 0) + 1
+            voter_label = (
+                base_label
+                if seen_labels[base_label] == 1
+                else f"{base_label}#{seen_labels[base_label]}"
             )
-            for idx, entry in enumerate(row["models"])
-            if entry.get("present", True)
-        ]
+            cat = entry["category"]
+            # Only passing members with a comparable outcome vote on their outcome; failing
+            # or unsettled members cast distinct non-passing votes so common-cause failures
+            # never produce a false consensus.
+            if cat in (HELD, VARIED) and entry.get("modal_hash") is not None:
+                val: Any = {"passed": True, "outcome_hash": entry["modal_hash"]}
+            elif cat in (HELD, VARIED):
+                val = {"passed": True, "uncompared": voter_label}
+            else:
+                val = {"passed": False, "category": cat, "voter": voter_label}
+            votes.append(consensus.Vote(voter=voter_label, value=val))
         if votes:
             vr = engine.decide(row["id"], votes)
+            protocol_decisions.append(vr.to_dict())
             status = (
                 "consensus"
                 if vr.accepted
@@ -888,13 +963,14 @@ def _consensus(args: argparse.Namespace) -> int:
             )
         else:
             status = "no_quorum"
-        protocol_decisions[row["id"]] = status
+        protocol_status[row["id"]] = status
     result["protocol"] = protocol
     result["protocol_decisions"] = protocol_decisions
+    result["protocol_status"] = protocol_status
     written = consensus.write(result, args.out)
     totals = result["totals"]
     for row in result["scenarios"]:
-        pstatus = protocol_decisions.get(row["id"], "")
+        pstatus = protocol_status.get(row["id"], "")
         print(f"{row['state']:<22} [{pstatus:<12}] [{row['guideword']}] {row['title']}")
     print(
         f"\nprotocol ({protocol}): "
@@ -946,7 +1022,7 @@ def _verify(
     anchor: Path | None = None,
     signing_key: str | None = None,
 ) -> int:
-    intact, message = verify_chain(log)
+    intact, message = verify_chain(log, signing_key=signing_key)
     print(("OK: " if intact else "TAMPERED: ") + message)
     if not intact:
         return 1
@@ -969,7 +1045,7 @@ def _verify(
         print("NOTE: no summary beside the log and no --head given: a log cut short at its "
               "end would pass this check")  # fmt: skip
         return 0
-    complete, message = verify_ends_at(log, head)
+    complete, message = verify_ends_at(log, head, signing_key=signing_key)
     print(("OK: " if complete else "TAMPERED: ") + message)
     if not complete:
         return 1

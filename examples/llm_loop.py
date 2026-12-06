@@ -83,7 +83,8 @@ def main(prompts: Mapping[str, str], description: str) -> int:
     args = parser.parse_args()
 
     sys.stdout.reconfigure(encoding="utf-8")
-    servers = json.loads(args.mcp_config.read_text(encoding="utf-8"))["mcpServers"]
+    raw_cfg = json.loads(args.mcp_config.read_text(encoding="utf-8"))
+    servers = raw_cfg.get("mcpServers") or raw_cfg.get("servers") or {}
     try:
         print(run(args.task, servers, ChatClient.from_env(), prompts[args.prompt]))
     except LLMUnavailable as exc:
@@ -103,7 +104,10 @@ def _report_usage(model: Model) -> None:
     path = os.environ.get(USAGE_FILE)
     usage = getattr(model, "usage", None)
     if path and usage is not None:
-        Path(path).write_text(json.dumps(usage), encoding="utf-8")
+        target = Path(path)
+        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(usage), encoding="utf-8")
+        os.replace(tmp, target)
 
 
 def _as_function(tool: Mapping[str, Any]) -> dict[str, Any]:

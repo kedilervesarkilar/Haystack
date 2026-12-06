@@ -129,11 +129,12 @@ def render(entry: Mapping[str, Any], summary: Mapping[str, Any]) -> str:
     lines += ["", "## What this rests on", ""]
     if entry["fewest_runs"]:
         bound = failure_bound(entry["fewest_runs"])
+        bound_str = "< 1%" if 0 < bound < 0.005 else f"{bound:.0%}"
         lines.append(
             f"- {entry['runs']} run(s) over {entry['scenarios']} scenario(s), at least "
             f"{entry['fewest_runs']} per condition. A condition that held in all of its runs "
             f"supports, at {CONFIDENCE:.0%} confidence, a failure probability below "
-            f"{bound:.0%} for that condition, and nothing stronger."
+            f"{bound_str} for that condition, and nothing stronger."
         )
     else:
         lines.append("- No run bears on this capability.")

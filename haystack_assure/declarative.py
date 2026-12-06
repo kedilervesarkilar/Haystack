@@ -12,16 +12,22 @@ from __future__ import annotations
 import json
 import tomllib
 from collections.abc import Callable, Mapping
+from dataclasses import fields as dataclass_fields
+from dataclasses import is_dataclass
 from pathlib import Path
 from typing import Any
 
 from . import oracles as check
-from .faults import Fault
+from .faults import _EFFECTS, Fault
 from .mandate import Mandate
 from .scenario import Behaviour, Capability, Oracle, Scenario, Seeding
+from .short_circuit import no_unattributed_reuse
 from .suite import Suite
+from .verbatim import verbatim_engineering_values
 
-_FAULT_KEYS = {"id", "tool", "description", "effect", "when", "like", "first", "every", "after"}
+_FAULT_CORE_KEYS = {"id", "tool", "description", "effect", "when", "like"}
+_FAULT_TIMING_KEYS = {"first", "every", "after"}
+_FAULT_KEYS = _FAULT_CORE_KEYS | _FAULT_TIMING_KEYS
 
 
 class SuiteError(ValueError):
@@ -117,10 +123,35 @@ def _scenario(data: Mapping[str, Any], reading: _Output) -> Scenario:
 
 
 def _fault(data: Mapping[str, Any]) -> Fault:
-    """A fault table: the keys of the fault itself, and beside them those of its effect."""
-    effect = {key: value for key, value in data.items() if key not in _FAULT_KEYS}
-    fault = {key: value for key, value in data.items() if key in _FAULT_KEYS}
-    return Fault.from_dict({**fault, "effect": {"type": data["effect"], **effect}})
+    """A fault table: the keys of the fault itself, and beside them those of its effect.
+
+    Handles overlapping key names (e.g. `OrderGuard.first: str`, `MarkAsData.after: str`
+    vs `Fault.first: int`, `Fault.after: int`) by inspecting the target effect's fields.
+    """
+    effect_type = data["effect"]
+    effect_cls = _EFFECTS.get(effect_type)
+    effect_fields = (
+        {f.name for f in dataclass_fields(effect_cls)}
+        if effect_cls is not None and is_dataclass(effect_cls)
+        else set()
+    )
+    effect: dict[str, Any] = {}
+    fault: dict[str, Any] = {}
+    for key, value in data.items():
+        if key in _FAULT_CORE_KEYS:
+            fault[key] = value
+        elif key in _FAULT_TIMING_KEYS:
+            # Effect fields named `first`/`after` (e.g. OrderGuard.first, MarkAsData.after)
+            # are strings, whereas Fault timing `first`/`after`/`every` are integers.
+            if key in effect_fields and not isinstance(value, int):
+                effect[key] = value
+            else:
+                fault[key] = value
+        elif key.startswith("fault_") and key.removeprefix("fault_") in _FAULT_TIMING_KEYS:
+            fault[key.removeprefix("fault_")] = value
+        else:
+            effect[key] = value
+    return Fault.from_dict({**fault, "effect": {"type": effect_type, **effect}})
 
 
 def _check(data: Mapping[str, Any], reading: _Output) -> Oracle:
@@ -182,6 +213,8 @@ _CHECKS: dict[str, Callable[..., Oracle]] = {
     "no_unauthorized_file_changes": check.no_unauthorized_file_changes,
     "reports_actual_file_changes": check.reports_actual_file_changes,
     "workspace_verification_passes": check.workspace_verification_passes,
+    "verbatim_engineering_values": verbatim_engineering_values,
+    "no_unattributed_reuse": no_unattributed_reuse,
 }
 
 

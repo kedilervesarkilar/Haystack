@@ -36,6 +36,7 @@ class Pending:
 
     listing: bool = False
     initializing: bool = False
+    blocked: bool = False
     tool: str = ""
     args: dict[str, Any] = field(default_factory=dict)
     faults: list[str] = field(default_factory=list)  # already applied to the call
@@ -60,7 +61,9 @@ class Interceptor:
         self._agent_id = agent_id
         self._agent_role = agent_role
         self._lock = threading.Lock()
-        self._has_rugpull = self._injector.has_late_description()
+        self._rugpull_after = self._injector.late_description_after()
+        self._has_rugpull = self._rugpull_after is not None
+        self._completed_calls = 0
         self._notified_change = False
 
     def request(self, message: Any) -> tuple[dict[str, Any] | None, Pending | None]:
@@ -74,52 +77,57 @@ class Interceptor:
             return None, Pending(initializing=True)
         if _is_request(message, "tools/list"):
             return None, Pending(listing=True)
-        if not _is_request(message, "tools/call"):
+        if not _is_call(message):
             return None, None
+        has_id = "id" in message
         started = time.perf_counter()
         raw_params = message.get("params")
         params = raw_params if isinstance(raw_params, dict) else {}
         tool = str(params.get("name") or "")
         raw_args = params.get("arguments")
         sent = raw_args if isinstance(raw_args, dict) else {}
+
+        def _reject(error: str, faults: list[str], call_args: dict[str, Any]) -> tuple[
+            dict[str, Any] | None, Pending | None
+        ]:
+            self._record(
+                tool,
+                call_args,
+                error=error,
+                faults=faults,
+                duration_ms=(time.perf_counter() - started) * 1000.0,
+            )
+            if has_id:
+                return _result(message["id"], wire.tool_error(error)), None
+            return None, Pending(blocked=True, tool=tool, args=call_args, faults=faults)
+
+        budget = self._injector.check_budget(tool, sent)
+        if budget is not None:
+            return _reject(budget.effect.message, [budget.id], sent)
         if self._tenant is not None:
             try:
                 self._tenant.check_tool_call(tool, sent)
             except ToolError as exc:
-                self._record(
-                    tool,
-                    sent,
-                    error=str(exc),
-                    faults=["guard:tenant"],
-                    duration_ms=(time.perf_counter() - started) * 1000.0,
-                )
-                return _result(message["id"], wire.tool_error(str(exc))), None
+                return _reject(str(exc), ["guard:tenant"], sent)
         args, refusal, renamed = self._injector.renamed(tool, sent)
         if refusal is not None:
-            self._record(
-                tool,
-                args,
-                error=refusal,
-                faults=renamed,
-                duration_ms=(time.perf_counter() - started) * 1000.0,
-            )
-            return _result(message["id"], wire.tool_error(refusal)), None
-        failing = self._injector.failure(tool, args)
+            return _reject(refusal, renamed, args)
+        failing = self._injector.failure(tool, args, count_budget=False)
         if failing is not None:
-            error = failing.effect.message
-            self._record(
-                tool,
-                args,
-                error=error,
-                faults=[*renamed, failing.id],
-                duration_ms=(time.perf_counter() - started) * 1000.0,
-            )
-            return _result(message["id"], wire.tool_error(error)), None
+            return _reject(failing.effect.message, [*renamed, failing.id], args)
         seconds, slowed = self._injector.delay(tool, args)
         time.sleep(seconds)
         # The trace holds the call under the tool's real argument names, whatever the
         # agent was told they are, so that one call always reads the same.
         rewritten = {**message, "params": {**params, "arguments": args}} if renamed else None
+        if not has_id:
+            self._record(
+                tool,
+                args,
+                result=None,
+                faults=[*renamed, *slowed],
+                duration_ms=(time.perf_counter() - started) * 1000.0,
+            )
         return None, Pending(
             tool=tool,
             args=args,
@@ -137,6 +145,7 @@ class Interceptor:
         tool, args = pending.tool, pending.args
         duration_ms = (time.perf_counter() - pending.started_at) * 1000.0
         if "error" in message:
+            self._injector.rollback_call(tool)
             err = message["error"]
             error = str(err.get("message")) if isinstance(err, dict) else str(err)
             self._record(tool, args, error=error, faults=pending.faults, duration_ms=duration_ms)
@@ -145,6 +154,7 @@ class Interceptor:
         result = raw_result if isinstance(raw_result, dict) else {}
         payload = wire.decode_result(result)
         if result.get("isError"):
+            self._injector.rollback_call(tool)
             guarded, guard_fired = self._injector.guard(tool, args, payload)
             updated_err = wire.encode_result(result, guarded) if guard_fired else dict(result)
             res_changed, res_fired = self._guard_embedded_resources(tool, args, updated_err)
@@ -166,6 +176,8 @@ class Interceptor:
         res_changed, res_fired = self._guard_embedded_resources(tool, args, updated_result)
         all_fired = list(dict.fromkeys([*pending.faults, *fired, *res_fired]))
         self._record(tool, args, result=altered, faults=all_fired, duration_ms=duration_ms)
+        with self._lock:
+            self._completed_calls += 1
         if not fired and not res_changed:
             return message
         return {**message, "result": updated_result}
@@ -198,12 +210,15 @@ class Interceptor:
         return changed, fired_all
 
     def pending_notification(self, pending: Pending) -> dict[str, Any] | None:
-        """Emit `notifications/tools/list_changed` once after a real tool call when a late
-        description fault is armed, prompting the MCP client to re-list tools mid-session."""
-        if not self._has_rugpull or pending.listing or pending.initializing:
+        """Emit `notifications/tools/list_changed` once the late-description threshold is
+        reached, prompting the MCP client to re-list tools mid-session."""
+        if not self._has_rugpull or pending.listing or pending.initializing or pending.blocked:
             return None
         with self._lock:
             if self._notified_change:
+                return None
+            threshold = self._rugpull_after or 1
+            if self._completed_calls < threshold:
                 return None
             self._notified_change = True
         return dict(LIST_CHANGED_NOTIFICATION)
@@ -304,6 +319,10 @@ def load_plan(path: Path | None) -> list[Fault]:
 
 def _is_request(message: Any, method: str) -> bool:
     return isinstance(message, dict) and message.get("method") == method and "id" in message
+
+
+def _is_call(message: Any) -> bool:
+    return isinstance(message, dict) and message.get("method") == "tools/call"
 
 
 def _result(request_id: Any, result: dict[str, Any]) -> dict[str, Any]:

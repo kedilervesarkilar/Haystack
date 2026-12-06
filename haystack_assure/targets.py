@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -224,6 +225,9 @@ class CommandTarget:
     verifiers: Sequence[WorkspaceVerifier] = ()
     # Extra environment variables passed to the agent (host or container mode).
     env: Mapping[str, str] = field(default_factory=dict)
+    # Optional tenant guard and agent role enforced on MCP proxies and stamped in traces.
+    tenant: Any = None
+    agent_role: str | None = None
     # With `reset`, the runs share something that has to be put back between them, so
     # they are made one at a time however many jobs were asked for.
     _turn: threading.Lock = field(
@@ -286,7 +290,10 @@ class CommandTarget:
         if self.reset is not None:
             self.reset()
         in_container = self.container is not None
-        with tempfile.TemporaryDirectory(prefix="haystack-") as workdir:
+        tmp_kwargs: dict[str, Any] = {"prefix": "haystack-"}
+        if sys.platform == "win32":
+            tmp_kwargs["ignore_cleanup_errors"] = True
+        with tempfile.TemporaryDirectory(**tmp_kwargs) as workdir:
             work = Path(workdir)
             # Three places, by who may do what there. `control` is where a contained
             # agent may write. `shown` is what it may read and not change. `private` is
@@ -327,7 +334,13 @@ class CommandTarget:
             remote = {
                 name: HttpProxy(
                     server,
-                    Interceptor(faults, trace_files[name]),
+                    Interceptor(
+                        faults,
+                        trace_files[name],
+                        tenant=self.tenant,
+                        agent_id=self.name,
+                        agent_role=self.agent_role,
+                    ),
                     bind_host=proxy_bind,
                     advertise_host=proxy_adv,
                     path_token=token,
@@ -409,6 +422,13 @@ class CommandTarget:
                                 result=event.result,
                                 error=event.error,
                                 faults=event.faults,
+                                timestamp=event.timestamp,
+                                duration_ms=event.duration_ms,
+                                llm_call=event.llm_call,
+                                agent_id=event.agent_id or self.name,
+                                agent_role=event.agent_role or self.agent_role,
+                                tenant_id=event.tenant_id
+                                or (self.tenant.tenant_id if self.tenant is not None else None),
                             )
             workspace_diff: dict[str, Any] | None = None
             if workspace_host is not None and pre_snapshot is not None:
@@ -456,22 +476,35 @@ class CommandTarget:
             resolved_server = [
                 part.replace("{workspace}", ws_map["{workspace}"]) for part in server
             ]
+            tenant_id = self.tenant.tenant_id if self.tenant is not None else None
             if in_container:
                 wrapped = proxy_command(
                     resolved_server,
                     f"/haystack-control/{name}.trace.jsonl",
                     "/haystack-config/plan.json",
                     python_exe="python",
+                    tenant=tenant_id,
+                    agent_id=self.name,
+                    agent_role=self.agent_role,
                 )
                 env_map = {"PYTHONPATH": "/haystack-pkg"}
             else:
-                wrapped = proxy_command(resolved_server, trace_files[name], plan)
+                wrapped = proxy_command(
+                    resolved_server,
+                    trace_files[name],
+                    plan,
+                    tenant=tenant_id,
+                    agent_id=self.name,
+                    agent_role=self.agent_role,
+                )
                 env_map = {"PYTHONPATH": _python_path()}
+            option_env = self.server_options.get("env")
+            merged_env = {**(option_env if isinstance(option_env, Mapping) else {}), **env_map}
             servers[name] = {
                 **self.server_options,
                 "command": wrapped[0],
                 "args": wrapped[1:],
-                "env": env_map,
+                "env": merged_env,
             }
         return {self.mcp_config_key: servers}
 
@@ -495,6 +528,7 @@ class CommandTarget:
             config_host=config_host,
             hide_paths=[v.extra_files for v in self.verifiers if v.extra_files is not None],
         )
+        finished = False
         try:
             done = subprocess.run(
                 docker_cmd,
@@ -505,6 +539,7 @@ class CommandTarget:
                 # The values of the container's variables travel here, not in the command.
                 env={**os.environ, **self.container.environment(variables)},
             )
+            finished = True
         except subprocess.TimeoutExpired as exc:
             cleanup_container(container_name)
             stderr_text = _decode_stream(exc.stderr)
@@ -513,6 +548,9 @@ class CommandTarget:
             return "", f"no result after {self.timeout:.0f} s{detail}", None
         except OSError as exc:
             return "", f"could not start docker: {exc}", None
+        finally:
+            if not finished:
+                cleanup_container(container_name)
         if done.returncode != 0:
             detail = done.stderr.strip().splitlines()[-1:] or ["no error output"]
             return done.stdout, f"exit code {done.returncode}: {detail[0]}", done.returncode
@@ -534,6 +572,8 @@ class CommandTarget:
         }
         if sys.platform == "win32":
             popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            popen_kwargs["start_new_session"] = True
         try:
             proc = subprocess.Popen(resolved_argv, **popen_kwargs)
         except OSError as exc:
@@ -615,10 +655,24 @@ def _resolve_command(argv: Sequence[str]) -> list[str]:
         unwrapped = _unwrap_node_cmd(path)
         if unwrapped is not None:
             return [*unwrapped, *argv[1:]]
-        # Non-Node batch files still pass through cmd.exe; prevent newline injection.
-        safe_args = [arg.replace("\r", " ").replace("\n", " ") for arg in argv[1:]]
+        # Non-Node batch files still pass through cmd.exe; neutralize shell metacharacters.
+        safe_args = [_escape_cmd_arg(arg) for arg in argv[1:]]
         return [str(path), *safe_args]
     return [resolved, *argv[1:]]
+
+
+def _escape_cmd_arg(arg: str) -> str:
+    cleaned = arg.replace("\r", " ").replace("\n", " ")
+    for ch, repl in (
+        ("^", "^^"),
+        ("&", "^&"),
+        ("|", "^|"),
+        ("<", "^<"),
+        (">", "^>"),
+        ("%", "%%"),
+    ):
+        cleaned = cleaned.replace(ch, repl)
+    return cleaned
 
 
 def _kill_tree(proc: subprocess.Popen[Any]) -> None:
@@ -631,6 +685,11 @@ def _kill_tree(proc: subprocess.Popen[Any]) -> None:
                 timeout=5,
             )
         except (OSError, subprocess.TimeoutExpired):
+            pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
             pass
     try:
         proc.kill()

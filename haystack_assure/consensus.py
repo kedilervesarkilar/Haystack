@@ -14,6 +14,7 @@ across every shared scenario and writes `consensus.json`, `consensus.md` and
 from __future__ import annotations
 
 import json
+import math
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
@@ -252,7 +253,9 @@ def _compare_scenario(sid: str, members: list[dict[str, Any]]) -> dict[str, Any]
         for e in entries
         if e["category"] in (HELD, VARIED) and e["modal_hash"] is not None
     }
-    outcomes_differ = not (len(silent_hashes) == 1 and silent_hashes == passing_hashes)
+    outcomes_differ = bool(silent_hashes and passing_hashes) and not (
+        len(silent_hashes) == 1 and silent_hashes == passing_hashes
+    )
     silent_caught = (
         state == ASYMMETRIC_FAILURE
         and any(e["silent"] > 0 for e in entries)
@@ -323,6 +326,14 @@ def render_markdown(result: dict[str, Any]) -> str:
             f"| `[{_md_cell(row['guideword'])}]` {_md_cell(row['title'])}"
             f" | {_md_cell(row['state'])} | " + " | ".join(cells) + " |"
         )
+    if result.get("protocol"):
+        lines += ["", f"## Voting protocol (`{result['protocol']}`)", ""]
+        for dec in result.get("protocol_decisions") or []:
+            verdict = "ACCEPTED" if dec.get("accepted") else "REJECTED"
+            lines.append(
+                f"- **`{dec['proposal_id']}`** — {verdict} "
+                f"({dec.get('support_ratio', 0):.0%}, {dec.get('reason', '')})"
+            )
     if result["review_queue"]:
         lines += ["", "## Targeted human review queue", ""]
         for item in result["review_queue"]:
@@ -375,6 +386,19 @@ def render_html(result: dict[str, Any]) -> str:
         else ""
     )
 
+    proto_items = "".join(
+        f"<li><strong><code>{escape(str(dec['proposal_id']))}</code></strong> "
+        f"({'ACCEPTED' if dec.get('accepted') else 'REJECTED'}, "
+        f"{dec.get('support_ratio', 0):.0%}): {escape(str(dec.get('reason', '')))}</li>"
+        for dec in result.get("protocol_decisions") or []
+    )
+    proto_section = (
+        f"<h2>Voting protocol ({escape(str(result.get('protocol', '')))})</h2>"
+        f"<div class='card'><ul>{proto_items}</ul></div>"
+        if proto_items
+        else ""
+    )
+
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -407,6 +431,7 @@ def render_html(result: dict[str, Any]) -> str:
 <tr><th>Scenario</th><th>Consensus</th>{member_headers}</tr>
 {"".join(rows)}
 </table></div>
+{proto_section}
 {review_section}
 </main>
 </body>
@@ -425,8 +450,12 @@ class Vote:
     abstain: bool = False
 
     def __post_init__(self) -> None:
-        if self.weight < 0:
-            raise ValueError(f"vote weight must be >= 0, got {self.weight!r}")
+        if not math.isfinite(self.weight) or self.weight < 0:
+            raise ValueError(f"vote weight must be finite and >= 0, got {self.weight!r}")
+        if self.confidence is not None and (
+            not math.isfinite(self.confidence) or not 0.0 <= self.confidence <= 1.0
+        ):
+            raise ValueError(f"confidence must be in [0, 1], got {self.confidence!r}")
 
 
 @dataclass(frozen=True)
@@ -472,22 +501,32 @@ class ConsensusEngine:
         quorum: int = 2,
         weights: Mapping[str, float] | None = None,
         audit_path: Path | None = None,
+        signing_key: str | None = None,
     ) -> None:
         if protocol not in PROTOCOLS:
             raise ValueError(f"protocol must be one of {PROTOCOLS}, got {protocol!r}")
         if quorum < 1:
             raise ValueError(f"quorum must be >= 1, got {quorum!r}")
-        if threshold is not None and not 0.0 < threshold <= 1.0:
-            raise ValueError(f"threshold must be in (0, 1], got {threshold!r}")
+        if threshold is not None and (
+            not math.isfinite(threshold) or not 0.0 < threshold <= 1.0
+        ):
+            raise ValueError(f"threshold must be finite and in (0, 1], got {threshold!r}")
         self.protocol = protocol
+        self._custom_threshold = threshold is not None
         self.threshold = (
             threshold
             if threshold is not None
             else (1.0 if protocol == UNANIMOUS else (2 / 3 if protocol == QUALIFIED else 0.5))
         )
         self.quorum = quorum
-        self.weights = dict(weights or {})
+        self.weights: dict[str, float] = {}
+        for voter_name, w_val in (weights or {}).items():
+            wf = float(w_val)
+            if not math.isfinite(wf) or wf < 0:
+                raise ValueError(f"invalid weight for voter {voter_name!r}: {w_val!r}")
+            self.weights[voter_name] = wf
         self.audit_path = audit_path
+        self._signing_key = signing_key
 
     def decide(
         self,
@@ -497,6 +536,11 @@ class ConsensusEngine:
         tenant_id: str | None = None,
     ) -> VoteResult:
         """Evaluate `votes` under `self.protocol` and optionally append a logged vote."""
+        seen_voters: set[str] = set()
+        for vote in votes:
+            if vote.voter in seen_voters:
+                raise ValueError(f"duplicate vote from voter {vote.voter!r}")
+            seen_voters.add(vote.voter)
         active = [v for v in votes if not v.abstain]
         if len(active) < self.quorum:
             result = VoteResult(
@@ -526,8 +570,8 @@ class ConsensusEngine:
                 if self.protocol == WEIGHTED
                 else 1.0
             )
-            if w < 0:
-                raise ValueError(f"negative weight for voter {vote.voter!r}: {w}")
+            if not math.isfinite(w) or w < 0:
+                raise ValueError(f"invalid weight for voter {vote.voter!r}: {w}")
             h = digest(vote.value)
             totals[h] = totals.get(h, 0.0) + w
             values[h] = vote.value
@@ -563,11 +607,13 @@ class ConsensusEngine:
             accepted = len(totals) == 1
             reason = "unanimous agreement" if accepted else f"no unanimity ({len(totals)} options)"
         elif self.protocol == MAJORITY:
-            accepted = ratio > 0.5
+            accepted = (
+                ratio + 1e-12 >= self.threshold if self._custom_threshold else ratio > 0.5
+            )
             reason = (
-                f"majority reached ({ratio:.1%} > 50%)"
+                f"majority reached ({ratio:.1%})"
                 if accepted
-                else f"majority not reached ({ratio:.1%} <= 50%)"
+                else f"majority not reached ({ratio:.1%} vs {self.threshold:.1%})"
             )
         elif self.protocol == QUALIFIED:
             accepted = ratio + 1e-12 >= self.threshold
@@ -615,7 +661,12 @@ class ConsensusEngine:
                 {
                     "voter": v.voter,
                     "value_hash": digest(v.value),
-                    "weight": v.weight,
+                    "weight": (
+                        float(self.weights.get(v.voter, v.weight))
+                        if self.protocol == WEIGHTED
+                        else 1.0
+                    ),
+                    "confidence": v.confidence,
                     "abstain": v.abstain,
                 }
                 for v in votes
@@ -623,5 +674,7 @@ class ConsensusEngine:
         }
         if tenant_id is not None:
             body["tenant_id"] = tenant_id
-        rec = AuditLog.resume(self.audit_path).append("consensus_vote", body)
+        rec = AuditLog.resume(self.audit_path, signing_key=self._signing_key).append(
+            "consensus_vote", body
+        )
         return VoteResult(**{**result.to_dict(), "audit_hash": rec["hash"]})

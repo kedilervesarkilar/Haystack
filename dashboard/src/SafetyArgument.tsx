@@ -60,12 +60,20 @@ export function SafetyArgument({ run }: { run: EvidenceRun }) {
                   <tr
                     key={branch.guideword}
                     className={expanded ? "expanded" : undefined}
-                    onClick={() => setOpened(expanded ? undefined : branch.guideword)}
-                    style={{ cursor: "pointer" }}
                   >
                     <td>
-                      <strong>{branch.guideword}</strong>
-                      <p className="quiet">{branch.description}</p>
+                      <button
+                        type="button"
+                        className="scenario-button"
+                        aria-expanded={expanded}
+                        onClick={() => setOpened(expanded ? undefined : branch.guideword)}
+                      >
+                        <span className="disclosure" aria-hidden="true">{expanded ? "−" : "+"}</span>
+                        <span>
+                          {branch.guideword}
+                          <small>{branch.description}</small>
+                        </span>
+                      </button>
                       {expanded && (
                         <ul className="check-list">
                           {branch.goals.map((goal) => (

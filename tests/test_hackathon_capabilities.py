@@ -105,7 +105,7 @@ class AuditAndTraceEnhancements(unittest.TestCase):
                 log_path, anchor_path, signing_key="secret-hmac-key"
             )
             self.assertFalse(ok_trunc)
-            self.assertIn("truncat", msg.lower() if "truncat" in msg.lower() else "truncat")
+            self.assertRegex(msg.lower(), r"truncat|removed|replaced|ended at")
 
     def test_audit_log_detects_seq_gap_even_with_rehashed_chain(self):
         with tempfile.TemporaryDirectory() as tmp:

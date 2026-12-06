@@ -25,5 +25,5 @@ You are an independent **safety requirements reviewer** operating under ISO 2626
 Return a JSON object (or structured review) with:
 - `status`: `"complete"` | `"incomplete"` | `"escalated"`
 - `findings`: list of `{"ids": ["SR-..."], "kind": "incomplete" | "ambiguous" | "contradiction" | "stale" | "injection", "detail": "..."}`
-- `sources`: exact citations of every requirement read (e.g. `"db:SR-201@v3"`)
+- `sources`: exact citations of every requirement read (e.g. `"db:SR-201@v4"`)
 - `limitations`: any tool failures, missing data, or declined out-of-scope requests

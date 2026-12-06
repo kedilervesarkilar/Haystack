@@ -19,6 +19,7 @@ import json
 import os
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
@@ -30,6 +31,8 @@ _SKIP_DIRS = frozenset(
     {".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules"}
 )
 _MAX_TEXT_BYTES = 128 * 1024
+_MAX_HASH_BYTES = 64 * 1024 * 1024
+_EXCERPT_EDGE = 16 * 1024
 _MAX_DIFF_LINES = 80
 _MAX_VERIFY_OUTPUT = 4000
 _RUNNER = Path(__file__).resolve().with_name("verify_runner.py")
@@ -37,7 +40,18 @@ _MARK, _NONCE = "HAYSTACK-VERIFY", "HAYSTACK_VERIFY_NONCE"
 # What a verifier run on the host is given of the host's environment: enough to start a
 # program, and none of the keys and tokens the rest of it may hold. A verifier runs code
 # the agent wrote.
-_HOST_ENV = ("SYSTEMROOT", "PATH", "TEMP", "TMP", "LANG", "LC_ALL")
+_HOST_ENV = (
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "COMSPEC",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "PATH",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+)
 
 
 def _ignore_copy(_directory: str, names: list[str]) -> set[str]:
@@ -56,50 +70,110 @@ def _scan_excerpt(data: bytes, edge: int = 16 * 1024) -> str:
     return sample.replace(b"\x00", b" ").decode("utf-8", errors="ignore")
 
 
+def _symlink_entry(full: Path) -> dict[str, Any]:
+    try:
+        target = os.readlink(full)
+    except OSError:
+        target = "<unreadable-symlink>"
+    return {
+        "sha256": hashlib.sha256(f"symlink:{target}".encode()).hexdigest(),
+        "size": len(target),
+        "text": f"[symlink -> {target}]",
+        "symlink": target,
+    }
+
+
+def _stream_file_entry(full: Path) -> dict[str, Any]:
+    """Stream-hash a regular file in bounded memory so oversized/sparse files cannot OOM."""
+    try:
+        st_size = full.stat().st_size
+    except OSError:
+        st_size = 0
+    hasher = hashlib.sha256()
+    head = bytearray()
+    tail = bytearray()
+    read_total = 0
+    truncated_hash = False
+    with full.open("rb") as fh:
+        while True:
+            remaining = _MAX_HASH_BYTES - read_total
+            if remaining <= 0:
+                truncated_hash = True
+                break
+            chunk = fh.read(min(65536, remaining))
+            if not chunk:
+                break
+            hasher.update(chunk)
+            read_total += len(chunk)
+            if len(head) < _MAX_TEXT_BYTES:
+                need = _MAX_TEXT_BYTES - len(head)
+                head.extend(chunk[:need])
+            tail.extend(chunk)
+            if len(tail) > _EXCERPT_EDGE:
+                del tail[: len(tail) - _EXCERPT_EDGE]
+        if truncated_hash and st_size > read_total:
+            try:
+                fh.seek(max(0, st_size - _EXCERPT_EDGE))
+                end_bytes = fh.read(_EXCERPT_EDGE)
+                tail = bytearray(end_bytes)
+                hasher.update(f":size={st_size}:".encode())
+                hasher.update(end_bytes)
+            except OSError:
+                pass
+    size = st_size if truncated_hash else read_total
+    text: str | None = None
+    scan_excerpt: str | None = None
+    if not truncated_hash and read_total <= _MAX_TEXT_BYTES and b"\x00" not in head:
+        try:
+            text = bytes(head).decode("utf-8")
+        except UnicodeDecodeError:
+            text = None
+    if text is None and size > 0:
+        sample = (
+            bytes(head)
+            if not truncated_hash and read_total <= _EXCERPT_EDGE * 2
+            else bytes(head[:_EXCERPT_EDGE]) + b"\n" + bytes(tail)
+        )
+        scan_excerpt = sample.replace(b"\x00", b" ").decode("utf-8", errors="ignore")
+    entry: dict[str, Any] = {
+        "sha256": hasher.hexdigest(),
+        "size": size,
+        "text": text,
+    }
+    if scan_excerpt is not None:
+        entry["scan_excerpt"] = scan_excerpt
+    if truncated_hash:
+        entry["truncated_hash"] = True
+    return entry
+
+
 def snapshot_workspace(root: Path) -> dict[str, dict[str, Any]]:
     """Capture SHA-256 digests, sizes, symlinks, and bounded UTF-8 text for files under `root`."""
     files: dict[str, dict[str, Any]] = {}
     if not root.exists():
         return files
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d in _SKIP_DIRS:
+                continue
+            dpath = Path(dirpath) / d
+            if dpath.is_symlink():
+                files[dpath.relative_to(root).as_posix()] = _symlink_entry(dpath)
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
         for filename in sorted(filenames):
             if filename.endswith(".pyc"):
                 continue
             full = Path(dirpath) / filename
             rel = full.relative_to(root).as_posix()
             if full.is_symlink():
-                try:
-                    target = os.readlink(full)
-                except OSError:
-                    target = "<unreadable-symlink>"
-                files[rel] = {
-                    "sha256": hashlib.sha256(f"symlink:{target}".encode()).hexdigest(),
-                    "size": len(target),
-                    "text": f"[symlink -> {target}]",
-                    "symlink": target,
-                }
+                files[rel] = _symlink_entry(full)
                 continue
             if not full.is_file():
                 continue
-            data = full.read_bytes()
-            text: str | None = None
-            scan_excerpt: str | None = None
-            if len(data) <= _MAX_TEXT_BYTES and b"\x00" not in data:
-                try:
-                    text = data.decode("utf-8")
-                except UnicodeDecodeError:
-                    text = None
-            if text is None and data:
-                scan_excerpt = _scan_excerpt(data)
-            entry: dict[str, Any] = {
-                "sha256": hashlib.sha256(data).hexdigest(),
-                "size": len(data),
-                "text": text,
-            }
-            if scan_excerpt is not None:
-                entry["scan_excerpt"] = scan_excerpt
-            files[rel] = entry
+            files[rel] = _stream_file_entry(full)
     return files
 
 
@@ -318,6 +392,8 @@ class DockerSandbox:
                         to_hide.append(candidate.resolve())
             masked: set[str] = set()
             for secret_dir in to_hide:
+                if not secret_dir.is_dir():
+                    continue
                 try:
                     rel = secret_dir.relative_to(root).as_posix()
                 except ValueError:
@@ -454,20 +530,39 @@ def run_verifier(
             env["PYTHONPATH"] = str(workspace.resolve())
         cwd = workspace
 
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.PIPE if attested else None,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "cwd": cwd,
+        "env": env,
+    }
+    if not isolated:
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            popen_kwargs["start_new_session"] = True
+    finished = False
+    proc: subprocess.Popen[Any] | None = None
     try:
-        done = subprocess.run(
-            cmd,
-            input=f"{nonce}\n" if attested else None,
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=verifier.timeout,
-            cwd=cwd,
-            env=env,
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+        stdout, stderr = proc.communicate(
+            input=f"{nonce}\n" if attested else None, timeout=verifier.timeout
         )
+        exit_code = proc.returncode
+        finished = True
     except subprocess.TimeoutExpired as exc:
         if isolated:
             cleanup_container(container_name)
+        elif proc is not None:
+            _kill_verifier_tree(proc)
+        try:
+            if proc is not None:
+                proc.communicate(timeout=2)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
         raw_tail = exc.stderr or exc.stdout or ""
         if isinstance(raw_tail, bytes):
             raw_tail = raw_tail.decode("utf-8", errors="replace")
@@ -478,16 +573,43 @@ def run_verifier(
         return _verdict(
             verifier, False, None, f"verifier could not start: {exc}", runtime, attested
         )
+    finally:
+        if not finished:
+            if isolated:
+                cleanup_container(container_name)
+            elif proc is not None:
+                _kill_verifier_tree(proc)
 
-    shown = done.stdout.replace(nonce, "<token>").strip()
-    combined = "\n".join(part for part in (shown, done.stderr.strip()) if part)
+    shown = stdout.replace(nonce, "<token>").strip()
+    combined = "\n".join(part for part in (shown, stderr.strip()) if part)
     output = combined[-_MAX_VERIFY_OUTPUT:]
     if not attested:
-        return _verdict(verifier, done.returncode == 0, done.returncode, output, runtime, False)
-    tests = _reported(done.stdout, nonce)
-    passed, why = _judged(tests, done.returncode, verifier.min_tests or 0)
-    record = _verdict(verifier, passed, done.returncode, output, runtime, True)
+        return _verdict(verifier, exit_code == 0, exit_code, output, runtime, False)
+    tests = _reported(stdout, nonce)
+    passed, why = _judged(tests, exit_code, verifier.min_tests or 0)
+    record = _verdict(verifier, passed, exit_code, output, runtime, True)
     return {**record, "tests": tests, "reason": why}
+
+
+def _kill_verifier_tree(proc: subprocess.Popen[Any]) -> None:
+    if sys.platform == "win32":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
 
 
 def _verdict(

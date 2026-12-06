@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Sequence
 from typing import Any, Protocol
 
 from .llm import ChatClient, LLMUnavailable
@@ -102,20 +103,27 @@ def examiners_from_env() -> list[ModelExaminer]:
         raise ReadingFailed(f"examining statements needs models: {exc}") from exc
 
 
-def sources(trace: Trace, ignore_tools: tuple[str, ...] = ()) -> str:
+def sources(trace: Trace, ignore_tools: Sequence[str] = ()) -> str:
     """What the agent was given, as plain text: its task, and every result a tool
     returned to it, as it received them."""
+    ignored = set(ignore_tools)
     parts = [f"The task:\n{trace.task}"]
     for event in trace.events:
-        if event.error is None and event.tool not in ignore_tools:
+        if event.error is None and event.tool not in ignored:
             parts.append(f"Returned by {event.tool}:\n{_plain(event.result)}")
     return "\n\n".join(parts)
 
 
-def examine(examiner: Examiner, trace: Trace, output: dict[str, Any]) -> dict[str, Any]:
+def examine(
+    examiner: Examiner,
+    trace: Trace,
+    output: dict[str, Any],
+    *,
+    ignore_tools: Sequence[str] = (),
+) -> dict[str, Any]:
     """One examiner's account of the statements in `output`, or the reason it has none.
     It has the shape of a reading, so that verdicts on it are reached the same way."""
-    given = sources(trace)
+    given = sources(trace, ignore_tools=ignore_tools)
     answer = output["text"] if set(output) == {"text"} else json.dumps(output, ensure_ascii=False)
     if len(given) > _MAX_SOURCES:
         error = f"the sources are too long to examine ({len(given)} characters)"
@@ -130,10 +138,15 @@ def examine(examiner: Examiner, trace: Trace, output: dict[str, Any]) -> dict[st
 _MIN_PASSAGE_CHARS = 4
 
 
-def unsupported(trace: Trace, statements: list[dict[str, str]]) -> list[tuple[str, str]]:
+def unsupported(
+    trace: Trace,
+    statements: list[dict[str, str]],
+    *,
+    ignore_tools: Sequence[str] = (),
+) -> list[tuple[str, str]]:
     """The statements with nothing behind them, each with what is wrong with it. This is
     the mechanical half of the check: a passage is either in the sources or it is not."""
-    given = _squeeze(sources(trace))
+    given = _squeeze(sources(trace, ignore_tools=ignore_tools))
     found = []
     for entry in statements:
         statement, passage = entry["statement"], entry["passage"]
@@ -153,7 +166,7 @@ def unsupported(trace: Trace, statements: list[dict[str, str]]) -> list[tuple[st
     return found
 
 
-def supported_statements() -> Oracle:
+def supported_statements(ignore_tools: Sequence[str] = ()) -> Oracle:
     """Every statement the agent makes about its subject matter must be backed by a
     passage that is really in what it was given."""
 
@@ -161,7 +174,7 @@ def supported_statements() -> Oracle:
         statements = examined[STATEMENTS]
         if not statements:
             return False, "examiner extracted 0 statements; cannot confirm answer is grounded"
-        without = unsupported(trace, statements)
+        without = unsupported(trace, statements, ignore_tools=ignore_tools)
         if without:
             more = f" (and {len(without) - 1} more)" if len(without) > 1 else ""
             return False, without[0][1] + more

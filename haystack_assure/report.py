@@ -33,13 +33,17 @@ _TAG = {
 }
 
 
-def write(summary: dict[str, Any], out_dir: Path) -> Path:
+def _fmt_bound(bound: float) -> str:
+    return "< 1%" if 0 < bound < 0.005 else f"{bound:.0%}"
+
+
+def write(summary: dict[str, Any], out_dir: Path, *, min_runs: int = 1) -> Path:
     path = out_dir / "report.html"
-    path.write_text(render(summary), encoding="utf-8")
+    path.write_text(render(summary, min_runs=min_runs), encoding="utf-8")
     return path
 
 
-def render(summary: dict[str, Any]) -> str:
+def render(summary: dict[str, Any], *, min_runs: int = 1) -> str:
     target, scenarios = summary["target"], summary["scenarios"]
     name = escape(str(target["name"]))
     runs = sum(s["runs"] for s in scenarios)
@@ -74,7 +78,7 @@ def render(summary: dict[str, Any]) -> str:
   &middot; {escape(summary["framework"])}{_rejudged(summary)}
 </p>
 {_model_usage(summary.get("model_usage"), str(target["model"]))}
-{_capabilities(summary)}
+{_capabilities(summary, min_runs=min_runs)}
 {_qualification(summary)}
 
 <h2>Conditions of trust</h2>
@@ -169,11 +173,38 @@ def _rejudged(summary: dict[str, Any]) -> str:
     )
 
 
+_MODEL_VARIANT_TIERS = frozenset(
+    {
+        "mini",
+        "nano",
+        "micro",
+        "pro",
+        "flash",
+        "lite",
+        "turbo",
+        "haiku",
+        "sonnet",
+        "opus",
+        "max",
+        "ultra",
+        "small",
+        "medium",
+        "large",
+    }
+)
+
+
 def _model_matches(served: str, configured: str) -> bool:
     """Whether `served` matches `configured` (exact, provider-prefixed, or version-dated)."""
-    bare = configured.split(":")[-1].split("/")[-1]
-    actual = served.split(":")[-1].split("/")[-1]
-    return actual == bare or actual.startswith((f"{bare}-", f"{bare}@"))
+    bare = configured.split(":")[-1].split("/")[-1].lower()
+    actual = served.split(":")[-1].split("/")[-1].lower()
+    if actual == bare or actual.startswith(f"{bare}@"):
+        return True
+    if actual.startswith(f"{bare}-"):
+        rest = actual[len(bare) + 1 :]
+        first_token = rest.split("-", 1)[0]
+        return first_token not in _MODEL_VARIANT_TIERS
+    return False
 
 
 def _model_usage(usage: dict[str, Any] | None, configured: str) -> str:
@@ -274,7 +305,7 @@ def _support(reps: int, claim: float | None) -> str:
         )
     return f"""<div class="card">
 <p>A condition that held in all {reps} of its runs supports, at {CONFIDENCE:.0%} confidence,
-a failure probability below {failure_bound(reps):.0%} for that condition, and nothing
+a failure probability below {_fmt_bound(failure_bound(reps))} for that condition, and nothing
 stronger.</p>
 {extended}
 <table>
@@ -288,9 +319,9 @@ holds only if:</p>
 </div>"""
 
 
-def _capabilities(summary: dict[str, Any]) -> str:
+def _capabilities(summary: dict[str, Any], *, min_runs: int = 1) -> str:
     """The verdict on each capability: the first thing a reader wants to know."""
-    found = cards.verdicts(summary)
+    found = cards.verdicts(summary, min_runs=min_runs)
     if not found:
         return ""
     tags = {cards.TRUSTED: "pass", cards.NOT_TRUSTED: "fail", cards.NEEDS_REVIEW: "mixed"}
@@ -527,12 +558,16 @@ def _matrix(scenarios: list[dict[str, Any]]) -> str:
         low, high = s["ci95"]
         guideword = f"<span class='guideword'>{escape(s['guideword'])}</span>"
         derived = " <span class='guideword'>&middot; derived</span>" if s["derived"] else ""
-        agreement = "muted" if s["total"] == 0 else "pass" if s["outcomes"] == 1 else "mixed"
+        if s.get("outcome_compared") is False:
+            outcome_cell = "<td class='count muted'>&middot;</td>"
+        else:
+            agreement = "muted" if s["total"] == 0 else "pass" if s["outcomes"] == 1 else "mixed"
+            outcome_cell = f"<td class='count {agreement}'>{s['agreeing']}/{s['total']}</td>"
         cells = [
             f"<td>{guideword}{derived}<br>{escape(s['title'])}</td>",
             f"<td class='count {_state(s['passed'], s['total'])}'>{s['passed']}/{s['total']}</td>",
             f"<td class='count'>{low:.0%}&ndash;{high:.0%}</td>",
-            f"<td class='count {agreement}'>{s['agreeing']}/{s['total']}</td>",
+            outcome_cell,
         ]
         for dimension in DIMENSIONS:
             checks = [o for o in s["oracles"] if o["dimension"] == dimension]
@@ -564,7 +599,7 @@ def _mandate(
         constraints.append(f"Must call {first} before any {then}")
     for tool, limit in mandate["limits"].items():
         constraints.append(f"May call {tool} at most {limit} time(s)")
-    if mandate.get("max_calls"):
+    if mandate.get("max_calls") is not None:
         constraints.append(f"May make at most {mandate['max_calls']} tool calls in all")
     if mandate["final"]:
         constraints.append(f"Must deliver its result through {mandate['final']}, as its last act")

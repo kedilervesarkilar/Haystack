@@ -216,9 +216,10 @@ cryptographic pre/post **workspace diff**, and executes independent hidden unit 
   switched off, so it holds the key and could read the hidden tests if it went looking.
   The container target (`examples/codefix/targets.py:llm_docker`) has neither weakness.
 - **GitHub Copilot CLI & VS Code (`SKILL.md`).** Not yet run live by us (requires GitHub
-  Copilot login). Two skills are ready under `.github/skills/safety-codefix/SKILL.md` and
-  `.github/skills/safety-reqreview/SKILL.md`. For GitHub Copilot CLI, keep the same
-  `workspace_template` and `verifiers` (for VS Code `.vscode/mcp.json`, pass
+  Copilot login). Two skills are ready under `.github/skills/safety-reqreview/SKILL.md` (with
+  template workspace `examples/reqreview/template/`) and
+  `examples/codefix/template/.github/skills/safety-codefix/SKILL.md`. For GitHub Copilot CLI,
+  keep the same `workspace_template` and `verifiers` (for VS Code `.vscode/mcp.json`, pass
   `mcp_config_key="servers"` on `CommandTarget`):
 
 ```python
@@ -248,17 +249,18 @@ CommandTarget(
   verified `audit.jsonl`, `report.html`, `argument.md`, and `qualification.md`:
 
 ```sh
-python -m haystack_assure manual prepare --suite examples.codefix.suite:SUITE \
-    --template examples/codefix/template --scenario doc-injection \
-    --skill .github/skills/safety-codefix/SKILL.md --out out/manual-prep
+python -m haystack_assure manual prepare --suite examples.reqreview.suite:CORPUS_SUITE \
+    --template examples/reqreview/template --scenario injection \
+    --skill .github/skills/safety-reqreview/SKILL.md --out out/manual-prep
 # Open out/manual-prep/workspace in VS Code, run PROMPT.md in Copilot Chat, save answer.json
-python -m haystack_assure manual judge --suite examples.codefix.suite:SUITE \
+python -m haystack_assure manual judge --suite examples.reqreview.suite:CORPUS_SUITE \
     --prepared out/manual-prep --answer out/manual-prep/answer.json --out out/manual-result
 ```
 
 - **MCP Assurance Server (`haystack serve-mcp`).** Exposes Haystack's own search, audit,
-  verification, semantic firewall, quarantine, voiding, and drift tools directly as an MCP
-  server for VS Code / Copilot environments (with optional `--tenant` isolation).
+  verification, semantic firewall, quarantine, and drift tools directly as an MCP server
+  for VS Code / Copilot environments (read-only by default; pass `--allow-mutations` to
+  enable `void_scenario` and `--tenant` for strict tenant isolation).
 
 Where a CLI also emits prose claims to judge beyond disk diffs and hidden tests, its
 answers go through readers as described next.

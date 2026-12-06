@@ -3,7 +3,6 @@ its tools."""
 
 from __future__ import annotations
 
-import io
 import json
 import os
 import subprocess
@@ -130,19 +129,32 @@ class HttpClient(Client):
     def _send(self, message: dict[str, Any]) -> Any:
         body = json.dumps(message).encode("utf-8")
         request = urllib.request.Request(self._url, data=body, headers=self._headers)
+        want_id = message.get("id") if "id" in message else None
         try:
             with urllib.request.urlopen(request, timeout=self._timeout) as response:
                 session = response.headers.get("Mcp-Session-Id")
                 streamed = "event-stream" in (response.headers.get("Content-Type") or "")
+                if session:
+                    self._headers["Mcp-Session-Id"] = session
+                if streamed:
+                    events: list[Any] = []
+                    for _, carried in wire.read_events(response):
+                        if carried is None:
+                            continue
+                        events.append(carried)
+                        if (
+                            want_id is not None
+                            and isinstance(carried, dict)
+                            and "method" not in carried
+                            and carried.get("id") == want_id
+                        ):
+                            break
+                    return events
                 answer = response.read()
         except urllib.error.HTTPError as error:
             raise McpError(f"the server answered HTTP {error.code}") from error
         except (urllib.error.URLError, OSError) as error:
             raise McpError(f"the server could not be reached: {error}") from error
-        if session:
-            self._headers["Mcp-Session-Id"] = session
-        if streamed:
-            return [carried for _, carried in wire.read_events(io.BytesIO(answer))]
         if not answer.strip():
             return []
         received = json.loads(answer)

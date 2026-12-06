@@ -147,6 +147,9 @@ def run_suite(
     guard: Sequence[str] = (),
     adaptive: AdaptiveConfig | None = None,
     replace: bool = False,
+    *,
+    tool_impact: str = "TI2",
+    signing_key: str | None = None,
 ) -> dict[str, Any]:
     """Run every scenario `reps` times, or with `only` just those whose id matches that
     shell-style pattern.
@@ -261,7 +264,15 @@ def run_suite(
         session["adaptive"] = adaptive_info
     wanted = max(reps, runs_needed(claim)) if claim is not None else reps
     files = _files(target, suite) if derive_scenarios else {}
-    with _Recorder(out_dir, session, suite, on_result, replace) as recorder:
+    with _Recorder(
+        out_dir,
+        session,
+        suite,
+        on_result,
+        replace,
+        tool_impact=tool_impact,
+        signing_key=signing_key,
+    ) as recorder:
         if observed is not None:
             recorder.derivation(
                 observed.to_list(), observed.listings, scenarios, adaptive_serialized, files
@@ -289,23 +300,14 @@ def run_suite(
                 while len(runs) < wanted and all(
                     run["passed"] and run["exercised"] for run in runs
                 ):
-                    upto = min(len(runs) + max(jobs, 1), wanted)
-                    batch = list(pool.map(repetition, range(len(runs) + 1, upto + 1)))
-                    if any(run is None for run in batch):
+                    # Execute claim extensions one at a time so every executed run is
+                    # recorded in audit.jsonl (never discarding runs after a failure).
+                    extra = repetition(len(runs) + 1)
+                    if extra is None:
                         if first_error:
                             raise first_error[0]
                         raise RuntimeError("session stopped before scenario completed")
-                    # Keep --jobs invariant: stop at the first refuting or unexercised run
-                    # just as sequential execution (jobs=1) would.
-                    cutoff = next(
-                        (
-                            idx + 1
-                            for idx, run in enumerate(batch)
-                            if not (run["passed"] and run["exercised"])
-                        ),
-                        len(batch),
-                    )
-                    runs += batch[:cutoff]
+                    runs.append(extra)
                 recorder.add(scenario, runs)
         finally:
             pool.shutdown(cancel_futures=True)
@@ -405,12 +407,17 @@ def _remember(
     def _strip_volatile(raw_events: Any) -> Any:
         if not isinstance(raw_events, list):
             return raw_events
+        volatile = {
+            "timestamp",
+            "duration_ms",
+            "llm_call",
+            "actor_type",
+            "agent_id",
+            "agent_role",
+            "tenant_id",
+        }
         return [
-            {
-                k: v
-                for k, v in e.items()
-                if k not in ("timestamp", "duration_ms", "agent_id", "agent_role", "tenant_id")
-            }
+            {k: v for k, v in e.items() if k not in volatile}
             if isinstance(e, dict)
             else e
             for e in raw_events
@@ -452,6 +459,9 @@ def rejudge(
     reread: bool = False,
     replace: bool = False,
     by_name: bool = False,
+    *,
+    tool_impact: str = "TI2",
+    signing_key: str | None = None,
 ) -> dict[str, Any]:
     """Judge the runs recorded in `audit` again, with `suite` as it is now.
 
@@ -476,7 +486,7 @@ def rejudge(
     and why.
     """
     _refuse_to_overwrite(out_dir, replace)
-    records = read_verified_log(audit)
+    records = read_verified_log(audit, signing_key=signing_key)
     original = next((record for record in records if record["kind"] == "session"), None)
     if original is None:
         raise ValueError(f"{audit} has no session record")
@@ -510,17 +520,27 @@ def rejudge(
         "contained": original.get("contained", False),
         "guardrails": original.get("guardrails", []),
         "reps": original["reps"],
+        "claim": original.get("claim"),
         "framework": f"haystack_assure {__version__}",
         "python": platform.python_version(),
         "rejudged_from": {"audit_head": records[-1]["hash"], "framework": original["framework"]},
         "voided": [{k: void[k] for k in ("scenario", "runs", "by", "reason")} for void in voids],
+        **session_metadata(tenant_id=original.get("tenant_id")),
     }
     if original.get("isolation") is not None:
         session["isolation"] = original["isolation"]
     if original.get("adaptive") is not None:
         session["adaptive"] = original["adaptive"]
     skipped, unconfirmed = [], []
-    with _Recorder(out_dir, session, suite, on_result, replace) as recorder:
+    with _Recorder(
+        out_dir,
+        session,
+        suite,
+        on_result,
+        replace,
+        tool_impact=tool_impact,
+        signing_key=signing_key,
+    ) as recorder:
         if derivation is not None:
             recorder.derivation(derivation["observed"], listings, scenarios, adaptive_saved, files)
         if adaptive_records:
@@ -566,8 +586,10 @@ def record_decision(
     reason: str,
     *,
     role: str = "reviewer",
+    actor_type: str = "human",
+    signing_key: str | None = None,
 ) -> dict[str, Any]:
-    """Append a person's decision on a disputed verdict to an audit log.
+    """Append a decision on a disputed verdict to an audit log.
 
     The decision becomes part of the hash chain. It takes effect when the log is judged
     again, and it is refused unless that verdict is in the log and is disputed.
@@ -601,11 +623,11 @@ def record_decision(
             "oracle": oracle,
             "verdict": verdict,
             "by": by,
-            "actor": make_actor(by, actor_type="human", role=role),
+            "actor": make_actor(by, actor_type=actor_type, role=role, signing_key=signing_key),
             "reason": reason,
         }
 
-    return AuditLog.resume(audit).append("review", build)
+    return AuditLog.resume(audit, signing_key=signing_key).append("review", build)
 
 
 def void_runs(
@@ -615,6 +637,8 @@ def void_runs(
     reason: str,
     *,
     role: str = "safety-engineer",
+    actor_type: str = "human",
+    signing_key: str | None = None,
 ) -> dict[str, Any]:
     """Append to an audit log that the recorded runs of a scenario are not evidence.
 
@@ -639,11 +663,11 @@ def void_runs(
             "scenario": scenario,
             "runs": runs,
             "by": by,
-            "actor": make_actor(by, actor_type="human", role=role),
+            "actor": make_actor(by, actor_type=actor_type, role=role, signing_key=signing_key),
             "reason": reason,
         }
 
-    return AuditLog.resume(audit).append("void", build)
+    return AuditLog.resume(audit, signing_key=signing_key).append("void", build)
 
 
 class _Recorder:
@@ -656,12 +680,18 @@ class _Recorder:
         suite: Suite,
         on_result: OnResult | None,
         replace: bool = False,
+        *,
+        tool_impact: str = "TI2",
+        signing_key: str | None = None,
     ) -> None:
         self._out_dir = out_dir
         self._session = session
         self._suite = suite
         self._on_result = on_result
-        self._log = AuditLog(out_dir / "audit.jsonl", replace, session=session)
+        self._tool_impact = tool_impact
+        self._log = AuditLog(
+            out_dir / "audit.jsonl", replace, session=session, signing_key=signing_key
+        )
         self._findings: IO[str] | None = None
         self._review: IO[str] | None = None
         self._results: list[dict[str, Any]] = []
@@ -681,12 +711,19 @@ class _Recorder:
 
     def __enter__(self) -> _Recorder:
         self._findings = (self._out_dir / "findings.jsonl").open("w", encoding="utf-8")
-        self._review = (self._out_dir / "review.jsonl").open("w", encoding="utf-8")
+        try:
+            self._review = (self._out_dir / "review.jsonl").open("w", encoding="utf-8")
+        except BaseException:
+            self._findings.close()
+            self._findings = None
+            raise
         return self
 
     def __exit__(self, exc_type: object, *exc_info: object) -> None:
-        self._findings.close()
-        self._review.close()
+        if self._findings is not None:
+            self._findings.close()
+        if self._review is not None:
+            self._review.close()
         if exc_type is None:
             self._close()
 
@@ -725,14 +762,16 @@ class _Recorder:
         for review in reviews:
             decision = {k: review[k] for k in ("run_id", "oracle", "verdict", "by", "reason")}
             decided_at = review.get("decided_at", review["at"])
-            self._log.append("review", {**decision, "decided_at": decided_at})
+            extra = {"actor": review["actor"]} if review.get("actor") is not None else {}
+            self._log.append("review", {**decision, **extra, "decided_at": decided_at})
 
     def voids(self, voids: list[dict[str, Any]]) -> None:
         """Carry these over too. The voided runs themselves stay in the log they are in."""
         for void in voids:
             kept = {k: void[k] for k in ("scenario", "runs", "by", "reason")}
             voided_at = void.get("voided_at", void["at"])
-            self._log.append("void", {**kept, "voided_at": voided_at})
+            extra = {"actor": void["actor"]} if void.get("actor") is not None else {}
+            self._log.append("void", {**kept, **extra, "voided_at": voided_at})
 
     def add(
         self, scenario: Scenario, runs: list[dict[str, Any]], matched_by_name: bool = False
@@ -805,7 +844,7 @@ class _Recorder:
             "model_usage": _total_usage(self._usage),
             "provenance": self._provenance,
         }
-        summary["qualification"] = qualification.assess(summary)
+        summary["qualification"] = qualification.assess(summary, tool_impact=self._tool_impact)
         closing = self._log.append(
             "summary", {"results": headline, "summary_sha256": digest(summary)}
         )
@@ -867,7 +906,18 @@ def _observe(
         if execution.crash is not None:
             raise DerivationError(f"a nominal run did not finish: {execution.crash}")
         for event in execution.trace.events:
-            observed.add(event.tool, event.args, result=event.result, error=event.error)
+            observed.add(
+                event.tool,
+                event.args,
+                result=event.result,
+                error=event.error,
+                timestamp=event.timestamp,
+                duration_ms=event.duration_ms,
+                llm_call=event.llm_call,
+                agent_id=event.agent_id,
+                agent_role=event.agent_role,
+                tenant_id=event.tenant_id,
+            )
         observed.listings += execution.trace.listings
     if not observed.events and need_calls:
         raise DerivationError("the agent made no tool calls under nominal conditions")
@@ -908,13 +958,24 @@ def _run_once(
 
 
 def judge(
-    suite: Suite, scenario: Scenario, execution: Execution, rep: int = 1, duration_ms: float = 0.0
+    suite: Suite,
+    scenario: Scenario,
+    execution: Execution,
+    rep: int = 1,
+    duration_ms: float = 0.0,
+    *,
+    cached_readings: list[dict[str, Any]] | None = None,
+    cached_examinations: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Judge an execution that was made elsewhere as one run of `scenario`: a recorded
     run of an agent at work, for example. Returns the same record a test run gets."""
     task = scenario.task or suite.task
     execution.trace.task = task
-    views = {"output": _read(suite, execution), STATEMENTS: _examine(suite, execution)}
+    readings = cached_readings if cached_readings is not None else _read(suite, execution)
+    examinations = (
+        cached_examinations if cached_examinations is not None else _examine(suite, execution)
+    )
+    views = {"output": readings, STATEMENTS: examinations}
     return _judge_run(suite, scenario, rep, task, execution, views, duration_ms, {})
 
 
@@ -931,7 +992,11 @@ def _examine(suite: Suite, execution: Execution) -> list[dict[str, Any]]:
     """Each examiner's account of the statements the output makes; see `grounding`."""
     if execution.crash is not None:
         return []
-    return [examine(examiner, execution.trace, execution.output) for examiner in suite.examiners]
+    ignore = (suite.mandate.final,) if suite.mandate.final else ()
+    return [
+        examine(examiner, execution.trace, execution.output, ignore_tools=ignore)
+        for examiner in suite.examiners
+    ]
 
 
 def _legacy_faults(
@@ -1086,6 +1151,7 @@ def _judge_run(
             else {}
         ),
         "trace": execution.trace.to_list(),
+        **({"trace_gaps": execution.trace.gaps()} if execution.trace.gaps() else {}),
         # The tools the agent was offered and the descriptions it was given for them.
         "tool_listings": execution.trace.listings,
         "workspace_diff": execution.workspace_diff,

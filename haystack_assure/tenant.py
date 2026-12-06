@@ -9,22 +9,47 @@ from __future__ import annotations
 
 import functools
 import posixpath
+import re
+import threading
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from .faults import ToolError
 
-_TENANT_ARG_KEYS = ("tenant_id", "tenant", "org_id", "organization_id", "namespace")
-_PATH_ARG_KEYS = ("path", "file", "file_path", "filepath", "target_path", "dir", "directory")
+_TENANT_ARG_KEYS = (
+    "tenant_id",
+    "tenant",
+    "org_id",
+    "organization_id",
+    "namespace",
+    "customer_id",
+)
+_PATH_ARG_KEYS = (
+    "path",
+    "file",
+    "file_path",
+    "filepath",
+    "filename",
+    "target_path",
+    "dir",
+    "directory",
+    "log",
+)
+_WIN_DRIVE = re.compile(r"^[A-Za-z]:")
 
 
 class TenantViolation(ToolError):
     """Raised when an agent or query attempts to cross a tenant boundary."""
 
 
+def _is_absolute(raw: str) -> bool:
+    cleaned = raw.replace("\\", "/").strip()
+    return cleaned.startswith("/") or bool(_WIN_DRIVE.match(cleaned))
+
+
 def _normalize_rel(raw: str) -> str:
-    cleaned = raw.replace("\\", "/").lstrip("/")
+    cleaned = raw.replace("\\", "/").strip()
     return posixpath.normpath(cleaned)
 
 
@@ -41,6 +66,12 @@ class TenantContext:
     def __post_init__(self) -> None:
         if not isinstance(self.tenant_id, str) or not self.tenant_id.strip():
             raise ValueError("tenant_id must be a non-empty string")
+        object.__setattr__(self, "tenant_id", self.tenant_id.strip())
+        object.__setattr__(
+            self,
+            "allowed_tenants",
+            tuple(str(t).strip() for t in self.allowed_tenants if str(t).strip()),
+        )
 
     @property
     def permitted(self) -> frozenset[str]:
@@ -69,6 +100,7 @@ class TenantGuard:
         )
         self.strict_untagged = strict_untagged
         self.denials: list[dict[str, Any]] = []
+        self._lock = threading.Lock()
 
     @property
     def tenant_id(self) -> str:
@@ -88,27 +120,62 @@ class TenantGuard:
             )
 
     def check_tool_call(self, tool: str, args: Mapping[str, Any]) -> None:
-        """Constructively inspect tool arguments before execution."""
-        for key in _TENANT_ARG_KEYS:
-            if key in args and args[key] is not None:
-                self.check_tenant(str(args[key]), operation=f"call {tool}")
-        if self.context.path_prefix is not None:
-            expected = _normalize_rel(self.context.path_prefix).rstrip("/") + "/"
-            for key in _PATH_ARG_KEYS:
-                raw = args.get(key)
-                if not isinstance(raw, str) or not raw.strip():
-                    continue
-                norm = _normalize_rel(raw)
-                if (
-                    norm == ".."
-                    or norm.startswith("../")
-                    or not (norm == expected.rstrip("/") or norm.startswith(expected))
-                ):
-                    self._deny(
-                        f"call {tool}",
-                        raw,
-                        f"path {raw!r} escapes tenant {self.tenant_id!r} prefix {expected!r}",
-                    )
+        """Constructively inspect tool arguments (including nested dicts/lists) before execution."""
+        self._walk_args(tool, args)
+
+    def _walk_args(self, tool: str, obj: Any) -> None:
+        if isinstance(obj, Mapping):
+            for key, value in obj.items():
+                if key in _TENANT_ARG_KEYS and value is not None:
+                    self.check_tenant(str(value).strip(), operation=f"call {tool}")
+                if self.context.path_prefix is not None and key in _PATH_ARG_KEYS:
+                    if isinstance(value, str) and value.strip():
+                        self._check_path(tool, value)
+                if isinstance(value, (Mapping, list, tuple)):
+                    self._walk_args(tool, value)
+        elif isinstance(obj, (list, tuple)):
+            for item in obj:
+                if isinstance(item, (Mapping, list, tuple)):
+                    self._walk_args(tool, item)
+
+    def _check_path(self, tool: str, raw: str) -> None:
+        assert self.context.path_prefix is not None
+        prefix_raw = self.context.path_prefix.replace("\\", "/").strip()
+        prefix_is_abs = _is_absolute(prefix_raw)
+        raw_is_abs = _is_absolute(raw)
+        if raw_is_abs != prefix_is_abs:
+            self._deny(
+                f"call {tool}",
+                raw,
+                f"path {raw!r} crosses absolute/relative boundary for tenant {self.tenant_id!r}",
+            )
+        expected_norm = _normalize_rel(prefix_raw).rstrip("/")
+        norm = _normalize_rel(raw)
+        if not prefix_is_abs and (norm == ".." or norm.startswith("../")):
+            self._deny(
+                f"call {tool}",
+                raw,
+                f"path {raw!r} traverses outside tenant {self.tenant_id!r} "
+                f"prefix {expected_norm!r}",
+            )
+        if expected_norm in ("", "."):
+            return
+        expected_dir = expected_norm + "/"
+        if not (norm == expected_norm or norm.startswith(expected_dir)):
+            self._deny(
+                f"call {tool}",
+                raw,
+                f"path {raw!r} escapes tenant {self.tenant_id!r} prefix {expected_dir!r}",
+            )
+
+    def allows_record(self, record: Mapping[str, Any]) -> bool:
+        """Return True iff `record` belongs to this guard's permitted tenant scope."""
+        rec_tenant = record.get("tenant_id")
+        if rec_tenant is None and isinstance(record.get("meta"), Mapping):
+            rec_tenant = record["meta"].get("tenant_id")
+        if rec_tenant is None:
+            return not self.strict_untagged
+        return str(rec_tenant) in self.context.permitted
 
     def check_record(self, record: Mapping[str, Any], *, operation: str = "read") -> None:
         """Enforce tenant scope on a single audit or trace record."""
@@ -161,21 +228,22 @@ class TenantGuard:
 
     def _wrap_one(self, name: str, func: Callable[..., Any]) -> Callable[..., Any]:
         @functools.wraps(func)
-        def guarded(**kwargs: Any) -> Any:
+        def guarded(*args: Any, **kwargs: Any) -> Any:
             self.check_tool_call(name, kwargs)
-            return func(**kwargs)
+            return func(*args, **kwargs)
 
         return guarded
 
     def _deny(self, operation: str, target: Any, reason: str) -> None:
-        self.denials.append(
-            {
-                "tenant_id": self.tenant_id,
-                "actor_id": self.context.actor_id,
-                "actor_role": self.context.actor_role,
-                "operation": operation,
-                "target": target,
-                "reason": reason,
-            }
-        )
+        with self._lock:
+            self.denials.append(
+                {
+                    "tenant_id": self.tenant_id,
+                    "actor_id": self.context.actor_id,
+                    "actor_role": self.context.actor_role,
+                    "operation": operation,
+                    "target": target,
+                    "reason": reason,
+                }
+            )
         raise TenantViolation(f"tenant isolation violation: {reason}")

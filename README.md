@@ -57,8 +57,10 @@ to an agent someone else built. It:
   of built-in, non-MCP tools from the conversation; third-party coding CLIs with
   `SKILL.md` skills (run live on `@google/gemini-cli`, recipes for GitHub Copilot CLI and
   VS Code `.vscode/mcp.json` via `mcp_config_key="servers"`); plus `haystack manual`
-  (`prepare`/`judge`) for manual VS Code Copilot Chat evaluation and `haystack serve-mcp`
-  exposing Haystack's audit, firewall, and quarantine tools directly over MCP.
+  (`prepare`/`judge`) for manual VS Code Copilot Chat evaluation (using
+  `.github/skills/safety-reqreview/SKILL.md` and `examples/reqreview/template/`) and
+  `haystack serve-mcp` exposing Haystack's audit, firewall, and quarantine tools directly
+  over MCP (read-only by default; pass `--allow-mutations` to enable voiding).
 - Hardened Docker containers (`--cap-drop=ALL`, `--security-opt=no-new-privileges`, CPU,
   memory and process limits, `--read-only`, optional `--network=none`), a fresh workspace
   per run with SHA-256 snapshots and diffs, and hidden verifiers that run the agent's code
@@ -81,8 +83,9 @@ to an agent someone else built. It:
   labelled answer-key scoring (`haystack score`) measuring recall, precision, F1, and
   false-alarm rate per defect class.
 - Guardrails at the boundary (`spotlight`, `spotlight-strict`, `datamark`,
-  `strip-invisible`), evaluated on and off with `haystack compare`, plus a semantic
-  prompt-injection firewall with de-obfuscation (Base64, hex, ROT13, homoglyphs,
+  `strip-invisible`, `semantic-firewall`), evaluated on and off with `haystack compare`,
+  plus a semantic prompt-injection firewall with built-in zero-dependency TF-IDF semantic
+  exclusion scoring, de-obfuscation (Base64, hex, URL-encoding, ROT13, homoglyphs,
   invisible characters without silent dropping), optional `SemvecAdapter` hook, audited
   `QuarantineStore` (`haystack quarantine`), and measured TPR/FPR benchmark
   (`haystack firewall-bench`).
@@ -110,8 +113,9 @@ to an agent someone else built. It:
   `haystack qualify`) computing `TI`, `TD`, and `TCL` (`TCL1`/`TCL2`/`TCL3`), ASIL A–D
   qualification methods, and ISO/PAS 8800, ISO 21448 (SOTIF), and EU AI Act mappings.
 - Content-addressed workspace snapshots (`CASStore`) & deterministic `ReplayGate`
-  (`haystack replay`), state-handoff `verify_consistency` (`haystack verify-handoff`), and
-  constructive multi-tenant separation (`TenantGuard`).
+  (`haystack replay snapshot`/`verify-snapshot`/`capture-run`/`verify-replay`),
+  state-handoff `verify_consistency` (`haystack verify-handoff`), and constructive
+  multi-tenant separation (`TenantGuard`).
 
 **Audit trail, lifecycle and CI**
 

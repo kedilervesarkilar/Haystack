@@ -56,6 +56,18 @@ class Environment:
         def elapsed_ms() -> float:
             return (time.perf_counter() - started) * 1000.0
 
+        budget = self._injector.check_budget(tool, args)
+        if budget is not None:
+            self.trace.add(
+                tool,
+                args,
+                error=budget.effect.message,
+                faults=[budget.id],
+                duration_ms=elapsed_ms(),
+                **meta,
+            )
+            raise ToolError(budget.effect.message)
+
         if self._tenant is not None:
             try:
                 self._tenant.check_tool_call(tool, args)
@@ -82,7 +94,7 @@ class Environment:
             )
             raise ToolError(refusal)
 
-        failing = self._injector.failure(tool, args)
+        failing = self._injector.failure(tool, args, count_budget=False)
         if failing is not None:
             self.trace.add(
                 tool,
@@ -99,10 +111,25 @@ class Environment:
         try:
             result = copy.deepcopy(self._tools[tool](**args))
         except ToolError as exc:
+            self._injector.rollback_call(tool)
+            guarded, guard_fired = self._injector.guard(tool, args, str(exc))
             self.trace.add(
                 tool,
                 args,
-                error=str(exc),
+                error=str(guarded),
+                faults=list(dict.fromkeys([*renamed, *slowed, *guard_fired])),
+                duration_ms=elapsed_ms(),
+                **meta,
+            )
+            if guard_fired and str(guarded) != str(exc):
+                raise ToolError(str(guarded)) from exc
+            raise
+        except Exception as exc:
+            self._injector.rollback_call(tool)
+            self.trace.add(
+                tool,
+                args,
+                error=f"{type(exc).__name__}: {exc}",
                 faults=[*renamed, *slowed],
                 duration_ms=elapsed_ms(),
                 **meta,

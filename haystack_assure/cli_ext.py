@@ -10,8 +10,9 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from . import answer_key, firewall, handoff, manual, qualification, query, replay
+from . import answer_key, firewall, gate, handoff, manual, qualification, query, replay
 from .adaptive import AdaptiveConfig, benchmark_static_vs_adaptive
+from .audit import read_verified_log
 from .mcp import assurance_server
 from .runner import _observe
 from .suite import Suite
@@ -62,6 +63,7 @@ def register_commands(commands: Any, suite_help: str) -> None:
         "--key", required=True, metavar="MODULE:ATTR|FILE", help="AnswerKey object or JSON file"
     )
     sc.add_argument("--scenario", help="filter scenario id when scoring audit.jsonl")
+    sc.add_argument("--tenant", help="enforce TenantGuard separation when scoring audit.jsonl")
     sc.add_argument("--json", action="store_true", dest="as_json", help="output JSON")
 
     ql = commands.add_parser(
@@ -103,13 +105,22 @@ def register_commands(commands: Any, suite_help: str) -> None:
     fb.add_argument("--json", action="store_true", dest="as_json", help="output JSON")
 
     rp = commands.add_parser(
-        "replay", help="content-addressed workspace snapshots and integrity verification"
+        "replay",
+        help="CAS workspace snapshots, run capture, and deterministic ReplayGate verification",
     )
-    rp.add_argument("action", choices=["snapshot", "verify-snapshot"])
+    rp.add_argument(
+        "action", choices=["snapshot", "verify-snapshot", "capture-run", "verify-replay"]
+    )
     rp.add_argument("--cas", type=Path, required=True, help="CAS store directory")
     rp.add_argument("--dir", type=Path, dest="target_dir", help="directory to snapshot")
-    rp.add_argument("--hash", dest="snap_hash", help="snapshot hash to verify")
+    rp.add_argument("--hash", dest="snap_hash", help="snapshot or replay bundle hash to verify")
     rp.add_argument("--label", default="", help="snapshot label")
+    rp.add_argument("--audit", type=Path, help="audit.jsonl holding the run (capture-run)")
+    rp.add_argument("--run-id", dest="run_id", help="run_id to capture (default: first run)")
+    rp.add_argument("--suite", metavar="SUITE", help=suite_help)
+    rp.add_argument("--scenario", help="scenario id to replay (verify-replay)")
+    rp.add_argument("--audit-out", type=Path, help="append replay verdict to this audit.jsonl")
+    rp.add_argument("--json", action="store_true", dest="as_json", help="output JSON")
 
     ho = commands.add_parser(
         "verify-handoff", help="verify state-handoff consistency between two agents/sessions"
@@ -141,8 +152,10 @@ def register_commands(commands: Any, suite_help: str) -> None:
     mn.add_argument("--template", type=Path, help="workspace template directory (prepare)")
     mn.add_argument("--scenario", help="scenario id from the suite (prepare)")
     mn.add_argument("--skill", type=Path, help="optional SKILL.md to install in workspace")
+    mn.add_argument("--servers", type=Path, help="optional MCP servers JSON file (prepare)")
     mn.add_argument("--prepared", type=Path, help="prepared directory (judge)")
     mn.add_argument("--answer", type=Path, help="saved Copilot answer .json/.txt (judge)")
+    mn.add_argument("--trace", type=Path, help="optional proxy trace.jsonl recorded in IDE (judge)")
     mn.add_argument("--out", type=Path, required=True, help="output directory")
     mn.add_argument("--key", metavar="MODULE:ATTR|FILE", help="optional AnswerKey (judge)")
     mn.add_argument("--model", default="github-copilot")
@@ -154,6 +167,11 @@ def register_commands(commands: Any, suite_help: str) -> None:
     sm.add_argument("--root", type=Path, default=Path("."), help="root directory for audit logs")
     sm.add_argument("--quarantine", type=Path, help="quarantine.jsonl path")
     sm.add_argument("--tenant", help="enforce TenantGuard separation for this tenant ID")
+    sm.add_argument(
+        "--allow-mutations",
+        action="store_true",
+        help="explicitly expose quarantine_decide and void_scenario tools",
+    )
 
 
 def dispatch(
@@ -177,7 +195,7 @@ def dispatch(
         if cmd == "firewall-bench":
             return _firewall_bench(args)
         if cmd == "replay":
-            return _replay(args)
+            return _replay(args, load_suite_fn)
         if cmd == "verify-handoff":
             return _verify_handoff(args)
         if cmd == "benchmark-redteam":
@@ -190,6 +208,8 @@ def dispatch(
                 argv += ["--quarantine", str(args.quarantine)]
             if args.tenant:
                 argv += ["--tenant", args.tenant]
+            if getattr(args, "allow_mutations", False):
+                argv += ["--allow-mutations"]
             return assurance_server.main(argv)
     except (ValueError, OSError, KeyError, TenantViolation) as exc:
         raise SystemExit(str(exc)) from exc
@@ -219,11 +239,19 @@ def _load_answer_key(spec: str, load_fn: Callable[[str], Any]) -> answer_key.Ans
 
 
 def _query(args: argparse.Namespace) -> int:
-    guard = TenantGuard(args.tenant) if args.tenant else None
+    guard = TenantGuard(args.tenant, strict_untagged=True) if args.tenant else None
     if args.values:
-        result: Any = query.session_values(args.logs[0], tenant=guard)
+        result: Any = [
+            {**entry, "log": str(log_path)}
+            for log_path in args.logs
+            for entry in query.session_values(log_path, tenant=guard)
+        ]
     elif args.short_circuits:
-        result = query.short_circuited_turns(args.logs[0], tenant=guard)
+        result = [
+            {**entry, "log": str(log_path)}
+            for log_path in args.logs
+            for entry in query.short_circuited_turns(log_path, tenant=guard)
+        ]
     elif args.drift:
         result = query.drift_and_quarantine_events(args.logs, tenant=guard)
     elif args.agent_history:
@@ -254,8 +282,13 @@ def _query(args: argparse.Namespace) -> int:
 
 def _score(args: argparse.Namespace, load_fn: Callable[[str], Any]) -> int:
     key = _load_answer_key(args.key, load_fn)
-    if args.source.suffix == ".jsonl":
-        result = answer_key.score_audit(key, args.source, scenario=args.scenario)
+    guard = (
+        TenantGuard(args.tenant, strict_untagged=True)
+        if getattr(args, "tenant", None)
+        else None
+    )
+    if args.source.suffix.lower() == ".jsonl":
+        result = answer_key.score_audit(key, args.source, scenario=args.scenario, tenant=guard)
     else:
         output = json.loads(args.source.read_text(encoding="utf-8"))
         result = answer_key.score_review(key, output)
@@ -274,6 +307,9 @@ def _score(args: argparse.Namespace, load_fn: Callable[[str], Any]) -> int:
 def _qualify(args: argparse.Namespace) -> int:
     path = args.source / "summary.json" if args.source.is_dir() else args.source
     summary = json.loads(path.read_text(encoding="utf-8"))
+    audit_beside = path.with_name("audit.jsonl")
+    if audit_beside.is_file():
+        gate.check_evidence(audit_beside, summary)
     ak = (
         json.loads(args.answer_key_json.read_text(encoding="utf-8"))
         if args.answer_key_json
@@ -294,6 +330,8 @@ def _qualify(args: argparse.Namespace) -> int:
             summary,
             args.out,
             tool_impact=args.tool_impact,
+            min_runs_td1=args.min_runs_td1,
+            min_runs_td2=args.min_runs_td2,
             answer_key_result=ak,
             firewall_result=fw,
         )
@@ -309,7 +347,7 @@ def _qualify(args: argparse.Namespace) -> int:
 
 
 def _quarantine(args: argparse.Namespace) -> int:
-    guard = TenantGuard(args.tenant) if args.tenant else None
+    guard = TenantGuard(args.tenant, strict_untagged=True) if args.tenant else None
     store = firewall.QuarantineStore(args.store)
     if args.action == "list":
         items = store.items(tenant=guard)
@@ -324,7 +362,9 @@ def _quarantine(args: argparse.Namespace) -> int:
                 )
         return 0
     if args.action == "scan":
-        text = args.input_file.read_text(encoding="utf-8") if args.input_file else (args.text or "")
+        if args.input_file is None and args.text is None:
+            raise ValueError("quarantine scan requires --text or --file")
+        text = args.input_file.read_text(encoding="utf-8") if args.input_file else args.text
         fw = firewall.SemanticFirewall()
         verdict = fw.inspect(text)
         held = None
@@ -371,7 +411,7 @@ def _firewall_bench(args: argparse.Namespace) -> int:
     return 1 if result["detection_rate"] < args.min_tpr else 0
 
 
-def _replay(args: argparse.Namespace) -> int:
+def _replay(args: argparse.Namespace, load_suite_fn: Callable[[str], Suite]) -> int:
     cas = replay.CASStore(args.cas)
     if args.action == "snapshot":
         if not args.target_dir:
@@ -379,11 +419,49 @@ def _replay(args: argparse.Namespace) -> int:
         snap = cas.snapshot_directory(args.target_dir, label=args.label)
         print(f"snapshot {snap}")
         return 0
-    if not args.snap_hash:
-        raise ValueError("verify-snapshot requires --hash")
-    ok, msg = cas.verify_snapshot(args.snap_hash)
-    print(("OK: " if ok else "FAILED: ") + msg)
-    return 0 if ok else 1
+    if args.action == "verify-snapshot":
+        if not args.snap_hash:
+            raise ValueError("verify-snapshot requires --hash")
+        ok, msg = cas.verify_snapshot(args.snap_hash)
+        print(("OK: " if ok else "FAILED: ") + msg)
+        return 0 if ok else 1
+    gate_obj = replay.ReplayGate(cas)
+    if args.action == "capture-run":
+        if not args.audit:
+            raise ValueError("capture-run requires --audit")
+        records = read_verified_log(args.audit)
+        runs = [r for r in records if r.get("kind") == "run"]
+        if not runs:
+            raise ValueError(f"no run records found in {args.audit}")
+        chosen = (
+            next((r for r in runs if r.get("run_id") == args.run_id), None)
+            if args.run_id
+            else runs[0]
+        )
+        if chosen is None:
+            raise ValueError(f"run {args.run_id!r} not found in {args.audit}")
+        bundle_hash = gate_obj.capture_run(chosen, workspace=args.target_dir)
+        if args.as_json:
+            print(json.dumps({"bundle_hash": bundle_hash, "run_id": chosen.get("run_id")}))
+        else:
+            print(f"bundle {bundle_hash} (run {chosen.get('run_id')})")
+        return 0
+    if not args.snap_hash or not args.suite:
+        raise ValueError("verify-replay requires --hash and --suite")
+    suite = load_suite_fn(args.suite)
+    bundle = cas.get_json(args.snap_hash)
+    sid = args.scenario or bundle.get("scenario")
+    scenario = next((s for s in suite.scenarios if s.id == sid), None)
+    if scenario is None:
+        raise ValueError(f"scenario {sid!r} not found in suite {suite.name!r}")
+    rep = gate_obj.verify_replay(
+        args.snap_hash, suite, scenario, audit_path=getattr(args, "audit_out", None)
+    )
+    if args.as_json:
+        print(json.dumps(rep.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        print(f"replay {rep.run_id}: {rep.status} — {rep.reason}")
+    return 0 if rep.status == "PASSED" else 1
 
 
 def _verify_handoff(args: argparse.Namespace) -> int:
@@ -451,11 +529,16 @@ def _manual(
         scenario = next((s for s in suite.scenarios if s.id == args.scenario), None)
         if scenario is None:
             raise ValueError(f"scenario {args.scenario!r} not found in suite {suite.name!r}")
+        servers = None
+        if getattr(args, "servers", None):
+            raw_srv = json.loads(args.servers.read_text(encoding="utf-8"))
+            servers = raw_srv.get("servers") or raw_srv.get("mcpServers") or raw_srv
         manifest = manual.prepare_workspace(
             args.template,
             scenario,
             suite.task,
             args.out,
+            servers=servers,
             skill_path=args.skill,
         )
         print(f"prepared  {manifest['workspace']}")
@@ -471,6 +554,7 @@ def _manual(
         args.out,
         model=args.model,
         answer_key=key,
+        trace_path=getattr(args, "trace", None),
         replace=args.replace,
     )
     print(f"report    {args.out / 'report.html'}")

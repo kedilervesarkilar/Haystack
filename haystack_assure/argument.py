@@ -56,7 +56,9 @@ def status(scenario: dict[str, Any], *, min_runs: int = 1) -> tuple[str, str]:
         )
     if kind == IN_DISPUTE:
         return UNDEVELOPED, f"{scenario['disputed']} run(s) await a person's decision"
-    bound = f"failure probability below {failure_bound(total):.0%} at {CONFIDENCE:.0%} confidence"
+    raw_bound = failure_bound(total)
+    bound_str = "< 1%" if 0 < raw_bound < 0.005 else f"{raw_bound:.0%}"
+    bound = f"failure probability below {bound_str} at {CONFIDENCE:.0%} confidence"
     if kind == VARIED:
         return UNDEVELOPED, (
             f"{total} of {total} runs passed, but identical input reached "
@@ -153,7 +155,7 @@ def render(summary: dict[str, Any], *, min_runs: int = 1) -> str:
             )
     if summary.get("adaptive"):
         lines += ["", *_adaptive_evidence(summary["adaptive"])]
-    lines += ["", *_risk_coverage(scenarios)]
+    lines += ["", *_risk_coverage(scenarios, min_runs=min_runs)]
     voided_ids = [
         str(v["scenario"]) if isinstance(v, dict) else str(v) for v in (summary.get("voided") or ())
     ]
@@ -331,7 +333,7 @@ def _detection(rows: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
-def _risk_coverage(scenarios: list[dict[str, Any]]) -> list[str]:
+def _risk_coverage(scenarios: list[dict[str, Any]], *, min_runs: int = 1) -> list[str]:
     """Which entries of the public risk list the scenarios bear on, and with what result."""
     lines = [
         "## Bearing on the OWASP Top 10 for Agentic Applications (2026)",
@@ -347,7 +349,7 @@ def _risk_coverage(scenarios: list[dict[str, Any]]) -> list[str]:
         if not bearing:
             lines.append(f"| {entry} | none | not addressed |")
             continue
-        states = [status(scenario)[0] for scenario in bearing]
+        states = [status(scenario, min_runs=min_runs)[0] for scenario in bearing]
         result = ", ".join(
             f"{states.count(state)} {state}"
             for state in (SUPPORTED, NOT_SUPPORTED, UNDEVELOPED)

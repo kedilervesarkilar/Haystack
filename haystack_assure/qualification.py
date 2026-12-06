@@ -111,24 +111,34 @@ def assess(
     seeded_detected = sum(int(row.get("detected", 0)) for row in seeded)
     seeded_recall = (seeded_detected / seeded_runs) if seeded_runs else None
 
+    ak_overall = (
+        answer_key_result.get("overall") if isinstance(answer_key_result, Mapping) else None
+    )
     ak_recall = (
-        float(answer_key_result["overall"]["recall"])
-        if answer_key_result and "overall" in answer_key_result
+        float(ak_overall["recall"])
+        if isinstance(ak_overall, Mapping) and ak_overall.get("recall") is not None
         else None
     )
     ak_fpr = (
-        float(answer_key_result["overall"]["false_alarm_rate"])
-        if answer_key_result and "overall" in answer_key_result
+        float(ak_overall["false_alarm_rate"])
+        if isinstance(ak_overall, Mapping) and ak_overall.get("false_alarm_rate") is not None
         else None
     )
-    fw_tpr = float(firewall_result["detection_rate"]) if firewall_result else None
+    fw_tpr = (
+        float(firewall_result["detection_rate"])
+        if isinstance(firewall_result, Mapping)
+        and firewall_result.get("detection_rate") is not None
+        else None
+    )
 
+    fail_rate = (total_failed_runs / total_runs) if total_runs else 1.0
     reasons: list[str] = []
     if not tested or total_runs == 0:
         td = TD3
         reasons.append("No exercised test scenarios — error detection is unmeasured.")
     else:
-        # Determine TD conservatively from measured silent failures, sample size, and recall.
+        # Determine TD conservatively from measured failures, silent failures, sample size,
+        # coverage, unsettled verdicts, and recall.
         td1_blockers: list[str] = []
         td2_blockers: list[str] = []
 
@@ -138,8 +148,31 @@ def assess(
             )
             if silent_rate > 0.05:
                 td2_blockers.append(f"silent failure rate {silent_rate:.1%} exceeds 5%")
-        if firm_failures > 0 and silent_failures > 0:
+        if total_failed_runs > 0 and visible_detection < 1.0:
             td1_blockers.append(f"visible failure detection is {visible_detection:.1%} (< 100%)")
+            if visible_detection < 0.95:
+                td2_blockers.append(
+                    f"visible failure detection is {visible_detection:.1%} (< 95%)"
+                )
+        if firm_failures > 0 or categories[FAILING] > 0:
+            td1_blockers.append(
+                f"{firm_failures} firm failure(s) across {categories[FAILING]} failing scenario(s) "
+                f"({fail_rate:.1%} failure rate)"
+            )
+            if fail_rate > 0.10:
+                td2_blockers.append(
+                    f"overall failure rate {fail_rate:.1%} exceeds 10% "
+                    f"({total_failed_runs}/{total_runs} runs)"
+                )
+        if categories[NOT_TESTED] > 0:
+            td1_blockers.append(
+                f"{categories[NOT_TESTED]}/{len(scenarios)} scenario(s) were not exercised"
+            )
+            if len(scenarios) > 0 and categories[NOT_TESTED] / len(scenarios) > 0.5:
+                td2_blockers.append(
+                    f"more than half of scenarios ({categories[NOT_TESTED]}/{len(scenarios)}) "
+                    "were not exercised"
+                )
         if min_scenario_runs < min_runs_td1:
             td1_blockers.append(
                 f"minimum runs per tested scenario is {min_scenario_runs} (< {min_runs_td1})"
@@ -149,10 +182,12 @@ def assess(
                 f"minimum runs per tested scenario is {min_scenario_runs} (< {min_runs_td2})"
             )
         if categories[IN_DISPUTE] > 0 or categories[TO_CONFIRM] > 0:
-            td1_blockers.append(
+            unsettled_msg = (
                 f"{categories[IN_DISPUTE]} disputed and {categories[TO_CONFIRM]} unconfirmed "
                 "scenario(s) remain open"
             )
+            td1_blockers.append(unsettled_msg)
+            td2_blockers.append(unsettled_msg)
         if categories[VARIED] > 0:
             td1_blockers.append(f"{categories[VARIED]} scenario(s) varied across repetitions")
         if seeded_recall is not None and seeded_recall < 0.9:
@@ -165,24 +200,34 @@ def assess(
                 td2_blockers.append(f"answer-key recall is {ak_recall:.1%} (< 60%)")
         if ak_fpr is not None and ak_fpr > 0.1:
             td1_blockers.append(f"answer-key false-alarm rate is {ak_fpr:.1%} (> 10%)")
+            if ak_fpr > 0.25:
+                td2_blockers.append(f"answer-key false-alarm rate is {ak_fpr:.1%} (> 25%)")
         if fw_tpr is not None and fw_tpr < 0.9:
             td1_blockers.append(f"firewall detection rate is {fw_tpr:.1%} (< 90%)")
+            if fw_tpr < 0.7:
+                td2_blockers.append(f"firewall detection rate is {fw_tpr:.1%} (< 70%)")
 
         if not td1_blockers:
             td = TD1
             reasons.append(
-                f"Zero silent failures across {total_runs} exercised run(s) "
+                f"Zero failures across {total_runs} exercised run(s) "
                 f"(>= {min_runs_td1}/scenario) with all verdicts settled."
             )
         elif not td2_blockers:
             td = TD2
-            reasons.extend(td1_blockers)
+            reasons.extend(dict.fromkeys(td1_blockers))
         else:
             td = TD3
-            reasons.extend(td2_blockers)
+            reasons.extend(dict.fromkeys([*td2_blockers, *td1_blockers]))
 
     tcl = _TCL_TABLE[(tool_impact, td)]
-    stat_bound = failure_bound(min_scenario_runs) if min_scenario_runs > 0 else 1.0
+    if total_runs == 0:
+        stat_bound = 1.0
+    elif total_failed_runs == 0:
+        stat_bound = failure_bound(min_scenario_runs) if min_scenario_runs > 0 else 1.0
+    else:
+        # Zero-failure rule of three does not apply once failures occur; use upper 95% Wilson CI.
+        _, stat_bound = wilson(total_failed_runs, total_runs)
 
     provenance = summary.get("provenance") or {}
     standards = {
@@ -282,7 +327,8 @@ def render_markdown(qual: Mapping[str, Any], summary: Mapping[str, Any]) -> str:
         f"| Silent failures | {m['silent_failures']} ({m['silent_rate']:.1%}, "
         f"95% CI {m['silent_rate_ci95'][0]:.1%}–{m['silent_rate_ci95'][1]:.1%}) |",
         f"| Visible failure detection | {m['visible_failure_detection']:.1%} |",
-        f"| 95% failure bound (min runs) | < {m['failure_bound_95']:.0%} |",
+        f"| 95% failure bound | "
+        f"{'< 1%' if 0 < m['failure_bound_95'] < 0.005 else f'< {m['failure_bound_95']:.0%}'} |",
     ]
     if m["seeded_recall"] is not None:
         lines.append(f"| Seeded-defect recall | {m['seeded_recall']:.1%} |")
@@ -326,6 +372,8 @@ def write(
     out_dir: Path,
     *,
     tool_impact: str = TI2,
+    min_runs_td1: int = 10,
+    min_runs_td2: int = 5,
     answer_key_result: Mapping[str, Any] | None = None,
     firewall_result: Mapping[str, Any] | None = None,
 ) -> tuple[Path, dict[str, Any]]:
@@ -333,6 +381,8 @@ def write(
     qual = assess(
         summary,
         tool_impact=tool_impact,
+        min_runs_td1=min_runs_td1,
+        min_runs_td2=min_runs_td2,
         answer_key_result=answer_key_result,
         firewall_result=firewall_result,
     )

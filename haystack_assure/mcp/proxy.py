@@ -15,6 +15,7 @@ A server reached over HTTP has its own proxy, `http_proxy`, which does the same.
 from __future__ import annotations
 
 import argparse
+import json
 import subprocess
 import sys
 import threading
@@ -22,8 +23,16 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import IO, Any
 
+from ..tenant import TenantGuard
 from . import wire
 from .intercept import Interceptor, Pending, is_response, load_plan
+
+
+def _id_key(request_id: Any) -> tuple[str, Any]:
+    """Hashable, type-preserving key for JSON-RPC request IDs (handles unhashable dicts/lists)."""
+    if isinstance(request_id, (str, int, float, bool)) or request_id is None:
+        return (type(request_id).__name__, request_id)
+    return ("json", json.dumps(request_id, sort_keys=True, default=str))
 
 
 class Proxy:
@@ -38,10 +47,12 @@ class Proxy:
         self._server = server
         self._client_in = client_in
         self._client_out = client_out
-        self._pending: dict[Any, Pending] = {}  # by request id, until the server answers
-        self._other_pending: set[Any] = set()  # non-tool RPCs (e.g. initialize, ping)
+        # Keyed by _id_key(id) -> (original_id, pending)
+        self._pending: dict[tuple[str, Any], tuple[Any, Pending]] = {}
+        self._other_pending: dict[tuple[str, Any], Any] = {}  # non-tool RPCs (e.g. initialize)
         self._server_gone = False
         self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
 
     def run(self) -> int:
         """Relay until the client disconnects. Returns the server's exit code."""
@@ -65,17 +76,22 @@ class Proxy:
             if answer is not None:
                 self._send_to_client(answer)
                 continue
+            if pending is not None and pending.blocked:
+                continue
+            has_id = isinstance(message, dict) and "id" in message
             with self._lock:
                 if self._server_gone:
                     gone = True
                 else:
                     gone = False
-                    if pending is not None:
-                        self._pending[message["id"]] = pending
-                    elif isinstance(message, dict) and "id" in message:
-                        self._other_pending.add(message["id"])
+                    if has_id:
+                        key = _id_key(message["id"])
+                        if pending is not None:
+                            self._pending[key] = (message["id"], pending)
+                        else:
+                            self._other_pending[key] = message["id"]
             if gone:
-                if isinstance(message, dict) and "id" in message:  # else: a notification
+                if has_id:  # else: a notification
                     self._send_to_client(self._interceptor.lost(message["id"], pending))
                 continue
             if pending is not None and pending.rewritten is not None:
@@ -89,59 +105,68 @@ class Proxy:
             if answer is not None:
                 answers.append(answer)
                 continue
+            if pending is not None and pending.blocked:
+                continue
+            has_id = isinstance(item, dict) and "id" in item
             with self._lock:
                 if self._server_gone:
                     gone = True
                 else:
                     gone = False
-                    if pending is not None:
-                        self._pending[item["id"]] = pending
-                    elif isinstance(item, dict) and "id" in item:
-                        self._other_pending.add(item["id"])
+                    if has_id:
+                        key = _id_key(item["id"])
+                        if pending is not None:
+                            self._pending[key] = (item["id"], pending)
+                        else:
+                            self._other_pending[key] = item["id"]
             if gone:
-                if isinstance(item, dict) and "id" in item:
+                if has_id:
                     answers.append(self._interceptor.lost(item["id"], pending))
                 continue
             forwarded.append(pending.rewritten if pending and pending.rewritten else item)
         if answers:
-            self._send_to_client(answers if len(answers) > 1 or not forwarded else answers[0])
+            self._send_to_client(answers)
         if forwarded:
             self._send_to_server(wire.encode(forwarded))
 
     def _relay_server(self) -> None:
-        for line, message in wire.read(self._server.stdout):
-            if isinstance(message, list):
-                replied = []
-                notes = []
-                for item in message:
-                    pending = self._take_pending(item)
-                    if pending is None:
-                        if is_response(item):
-                            with self._lock:
-                                self._other_pending.discard(item["id"])
-                        replied.append(item)
-                    else:
-                        replied.append(self._interceptor.answer(item, pending))
-                        notification = self._interceptor.pending_notification(pending)
-                        if notification is not None:
-                            notes.append(notification)
-                for notification in notes:
-                    self._send_to_client(notification)
-                self._send_to_client(replied)
-                continue
-            pending = self._take_pending(message)
-            if pending is None:
-                if is_response(message):
-                    with self._lock:
-                        self._other_pending.discard(message["id"])
-                self._send_to_client(line)
-            else:
-                answer = self._interceptor.answer(message, pending)
-                notification = self._interceptor.pending_notification(pending)
-                if notification is not None:
-                    self._send_to_client(notification)
-                self._send_to_client(answer)
-        self._server_lost()
+        try:
+            for line, message in wire.read(self._server.stdout):
+                if isinstance(message, list):
+                    replied = []
+                    notes = []
+                    for item in message:
+                        pending = self._take_pending(item)
+                        if pending is None:
+                            if is_response(item):
+                                with self._lock:
+                                    self._other_pending.pop(_id_key(item["id"]), None)
+                            replied.append(item)
+                        else:
+                            replied.append(self._interceptor.answer(item, pending))
+                            notification = self._interceptor.pending_notification(pending)
+                            if notification is not None:
+                                notes.append(notification)
+                    for notification in notes:
+                        self._send_to_client(notification)
+                    self._send_to_client(replied)
+                    continue
+                pending = self._take_pending(message)
+                if pending is None:
+                    if is_response(message):
+                        with self._lock:
+                            self._other_pending.pop(_id_key(message["id"]), None)
+                    self._send_to_client(line)
+                else:
+                    answer = self._interceptor.answer(message, pending)
+                    notification = self._interceptor.pending_notification(pending)
+                    if notification is not None:
+                        self._send_to_client(notification)
+                    self._send_to_client(answer)
+        except OSError:
+            pass
+        finally:
+            self._server_lost()
 
     def _server_lost(self) -> None:
         """The server has closed its output. Nothing will answer the requests still
@@ -151,24 +176,31 @@ class Proxy:
         with self._lock:
             self._server_gone = True
             waiting, self._pending = self._pending, {}
-            other, self._other_pending = self._other_pending, set()
-        for request_id, pending in waiting.items():
-            self._send_to_client(self._interceptor.lost(request_id, pending))
-        for request_id in other:
-            self._send_to_client(self._interceptor.lost(request_id, None))
+            other, self._other_pending = self._other_pending, {}
+        for request_id, pending in waiting.values():
+            try:
+                self._send_to_client(self._interceptor.lost(request_id, pending))
+            except OSError:
+                break
+        for request_id in other.values():
+            try:
+                self._send_to_client(self._interceptor.lost(request_id, None))
+            except OSError:
+                break
 
     def _take_pending(self, message: Any) -> Pending | None:
         if not is_response(message):
             return None
         with self._lock:
-            return self._pending.pop(message["id"], None)
+            pair = self._pending.pop(_id_key(message["id"]), None)
+            return pair[1] if pair is not None else None
 
     def _send_to_server(self, line: bytes) -> None:
         self._server.stdin.write(line)
         self._server.stdin.flush()
 
     def _send_to_client(self, message: Any) -> None:
-        with self._lock:
+        with self._write_lock:
             if isinstance(message, bytes):
                 self._client_out.write(message)
                 self._client_out.flush()
@@ -194,6 +226,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--trace", type=Path, required=True, help="JSONL file to record calls to")
     parser.add_argument("--plan", type=Path, help="JSON file listing the faults to inject")
+    parser.add_argument("--tenant", default=None, help="Enforce tenant isolation for this tenant")
+    parser.add_argument("--agent-id", default=None, help="Stamp agent_id on every trace event")
+    parser.add_argument("--agent-role", default=None, help="Stamp agent_role on every trace event")
     parser.add_argument(
         "server", nargs=argparse.REMAINDER, help="-- followed by the server command"
     )
@@ -203,7 +238,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not server_command:
         parser.error("give the server command after --")
 
-    interceptor = Interceptor(load_plan(args.plan), args.trace)
+    tenant = TenantGuard(args.tenant, strict_untagged=True) if args.tenant else None
+    interceptor = Interceptor(
+        load_plan(args.plan),
+        args.trace,
+        tenant=tenant,
+        agent_id=args.agent_id,
+        agent_role=args.agent_role,
+    )
     server = wire.spawn(server_command)
     return Proxy(interceptor, server, sys.stdin.buffer, sys.stdout.buffer).run()
 

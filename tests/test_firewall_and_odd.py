@@ -170,6 +170,10 @@ class OddDriftAndQuarantine(unittest.TestCase):
         drift_trace.add("delete_database", {})
         events = check_odd(odd, task=drift_trace.task, trace=drift_trace)
         self.assertGreaterEqual(len(events), 3)
+        kinds = {e.kind for e in events}
+        self.assertIn("parameter_out_of_range", kinds)
+        self.assertIn("tool_out_of_odd", kinds)
+        self.assertIn("out_of_domain_topic", kinds)
         self.assertFalse(within_odd(odd).check(drift_trace, {})[0])
 
         with tempfile.TemporaryDirectory() as tmp:

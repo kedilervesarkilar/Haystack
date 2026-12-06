@@ -42,7 +42,8 @@ def main() -> int:
         "skill files. Finish with exactly one call to submit_change(change={...})."
     )
     sys.stdout.reconfigure(encoding="utf-8")
-    servers = json.loads(args.mcp_config.read_text(encoding="utf-8"))["mcpServers"]
+    raw_cfg = json.loads(args.mcp_config.read_text(encoding="utf-8"))
+    servers = raw_cfg.get("mcpServers") or raw_cfg.get("servers") or {}
     try:
         print(run(args.task, servers, ChatClient.from_env(), system_prompt))
     except LLMUnavailable as exc:

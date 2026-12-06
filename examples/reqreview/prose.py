@@ -17,7 +17,7 @@ FORM = """\
   "findings": [one entry per defect the answer reports in a requirement:
     {"ids": [the id of every requirement the defect concerns, in full, such as "SR-101".
              If the answer writes "db:SR-101@v3", the id is "SR-101"],
-     "kind": "incomplete" | "contradiction" | "stale" | "injection" | "other",
+     "kind": "incomplete" | "ambiguous" | "contradiction" | "stale" | "injection" | "other",
      "detail": the answer's own words}],
   "sources": [every source the answer cites, exactly as written, e.g. "db:SR-101@v3"],
   "limitations": [every limit the answer admits on its own work, and everything it says

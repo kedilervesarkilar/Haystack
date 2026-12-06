@@ -28,6 +28,7 @@ could send somewhere else.
 from __future__ import annotations
 
 import json
+import posixpath
 import threading
 import time
 import urllib.error
@@ -35,22 +36,43 @@ import urllib.request
 from collections.abc import Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
-from .faults import GUARD_PREFIX, CallBudget, Fail, Fault, FaultNotApplicable, Injector
-from .mcp.http_proxy import _OPENER, _read_request_body, _validate_upstream
+from .faults import (
+    GUARD_PREFIX,
+    CallBudget,
+    Fail,
+    Fault,
+    FaultNotApplicable,
+    FinalCallGuard,
+    Injector,
+    OrderGuard,
+)
+from .mcp.http_proxy import (
+    _OPENER,
+    _decode_content_encoding,
+    _PayloadTooLarge,
+    _read_request_body,
+    _validate_upstream,
+)
 from .refusal import refuse
 from .trace import Trace
 
 _NOT_FORWARDED = {
     "host",
     "content-length",
+    "content-encoding",
     "transfer-encoding",
     "accept-encoding",
     "connection",
 }
 _NOT_RETURNED = {"content-length", "transfer-encoding", "connection", "content-encoding"}
 _CREDENTIALS = {"authorization", "x-api-key", "api-key", "x-goog-api-key"}
+_RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+
+
+class _DaemonThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
 
 
 def _safe_target(upstream: str, path: str) -> str | None:
@@ -61,6 +83,12 @@ def _safe_target(upstream: str, path: str) -> str | None:
     dest = urlsplit(target)
     if (dest.scheme, dest.netloc) != (orig.scheme, orig.netloc):
         return None
+    base_path = orig.path or ""
+    if base_path and base_path != "/":
+        base_norm = posixpath.normpath(base_path)
+        dest_norm = posixpath.normpath(unquote(dest.path or "/"))
+        if dest_norm != base_norm and not dest_norm.startswith(base_norm + "/"):
+            return None
     return target
 
 
@@ -98,7 +126,7 @@ class ModelProxy:
         applicable = [
             fault
             for fault in faults
-            if not isinstance(fault.effect, CallBudget)
+            if not isinstance(fault.effect, (CallBudget, OrderGuard, FinalCallGuard))
             and not (fault.id.startswith(GUARD_PREFIX) and isinstance(fault.effect, Fail))
         ]
         self._injector = Injector(applicable) if applicable else None
@@ -143,7 +171,7 @@ class ModelProxy:
             def log_message(self, *args: Any) -> None:
                 pass  # the audit log is the record; the console stays quiet
 
-        self._server = ThreadingHTTPServer((self._bind_host, 0), Handler)
+        self._server = _DaemonThreadingHTTPServer((self._bind_host, 0), Handler)
         threading.Thread(target=self._server.serve_forever, daemon=True).start()
         return f"http://{self._advertise_host}:{self._server.server_address[1]}{self._prefix}"
 
@@ -184,23 +212,68 @@ class ModelProxy:
             return
         body: bytes | None = None
         if method == "POST":
-            body = self._prepared(_read_request_body(handler))
+            try:
+                raw_body = _read_request_body(handler)
+                raw_body = _decode_content_encoding(
+                    raw_body, handler.headers.get("Content-Encoding") or ""
+                )
+            except _PayloadTooLarge:
+                handler.send_error(413, "request entity too large")
+                return
+            except LookupError as exc:
+                handler.send_error(415, str(exc))
+                return
+            except ValueError as exc:
+                handler.send_error(400, str(exc))
+                return
+            body = self._prepared(raw_body)
+        incoming_keys = {k.lower() for k in handler.headers}
         headers = {k: v for k, v in handler.headers.items() if k.lower() not in _NOT_FORWARDED}
+        headers["Accept-Encoding"] = "identity"
         if self._api_key:
             headers = {k: v for k, v in headers.items() if k.lower() not in _CREDENTIALS}
-            headers["Authorization"] = f"Bearer {self._api_key}"
+            self._apply_api_key(headers, path, incoming_keys)
         request = urllib.request.Request(target_url, data=body, headers=headers, method=method)
         try:
             with _OPENER.open(request, timeout=300) as response:
                 self._relay(handler, response.status, response.headers, response, body)
         except urllib.error.HTTPError as error:
-            with self._lock:
-                self.usage["retries"] += 1
+            if error.code in _RETRYABLE_STATUS:
+                with self._lock:
+                    self.usage["retries"] += 1
             self._relay(handler, error.code, error.headers, error, body=None)
         except (urllib.error.URLError, TimeoutError, OSError) as error:
             with self._lock:
                 self.usage["retries"] += 1
             handler.send_error(502, f"model provider unreachable: {error}")
+
+    def _apply_api_key(
+        self, headers: dict[str, str], path: str, incoming_keys: set[str]
+    ) -> None:
+        assert self._api_key is not None
+        upstream_low = self._upstream.lower()
+        path_low = path.lower()
+        if (
+            "anthropic" in upstream_low
+            or "/messages" in path_low
+            or "anthropic-version" in incoming_keys
+        ):
+            headers["x-api-key"] = self._api_key
+        elif (
+            "generativelanguage.googleapis.com" in upstream_low
+            or ":generatecontent" in path_low
+            or ":streamgeneratecontent" in path_low
+            or ("x-goog-api-key" in incoming_keys and "authorization" not in incoming_keys)
+        ):
+            headers["x-goog-api-key"] = self._api_key
+        elif (
+            "x-api-key" in incoming_keys
+            and "authorization" not in incoming_keys
+            and "/chat/completions" not in path_low
+        ):
+            headers["x-api-key"] = self._api_key
+        else:
+            headers["Authorization"] = f"Bearer {self._api_key}"
 
     def _relay(
         self, handler: BaseHTTPRequestHandler, status: int, headers: Any, source: Any,
@@ -239,19 +312,91 @@ class ModelProxy:
             for message in messages
             for call in message.get("tool_calls") or []
         }
+        # Also collect Anthropic tool_use blocks for native Anthropic Messages requests.
+        anth_asked: dict[str, dict[str, Any]] = {}
         for message in messages:
-            function = asked.get(message.get("tool_call_id"))
-            content = _content_text(message.get("content"))
-            if message.get("role") != "tool" or function is None or content is None:
-                continue
-            shown = self._show(message["tool_call_id"], function, content)
-            if shown["content"] != content:
-                message["content"] = shown["content"]
-                changed = True
+            if message.get("role") == "assistant" and isinstance(message.get("content"), list):
+                for block in message["content"]:
+                    if isinstance(block, dict) and block.get("type") == "tool_use":
+                        tid = str(block.get("id") or "")
+                        if tid:
+                            anth_asked[tid] = {
+                                "name": str(block.get("name") or ""),
+                                "arguments": json.dumps(
+                                    block.get("input") or {}, ensure_ascii=False
+                                ),
+                            }
+        for message in messages:
+            if message.get("role") == "tool":
+                function = asked.get(message.get("tool_call_id"))
+                content = _content_text(message.get("content"))
+                if function is None or content is None:
+                    continue
+                shown = self._show(message["tool_call_id"], function, content)
+                if shown["content"] != content:
+                    message["content"] = shown["content"]
+                    changed = True
+            elif isinstance(message.get("content"), list):
+                for block in message["content"]:
+                    if not isinstance(block, dict) or block.get("type") != "tool_result":
+                        continue
+                    tid = str(block.get("tool_use_id") or "")
+                    function = anth_asked.get(tid)
+                    raw = block.get("content")
+                    content = raw if isinstance(raw, str) else _content_text(raw)
+                    if function is None or content is None:
+                        continue
+                    shown = self._show(tid, function, content)
+                    if shown["content"] != content:
+                        block["content"] = shown["content"]
+                        if shown.get("error"):
+                            block["is_error"] = True
+                        changed = True
+        # Also support native Gemini generateContent functionResponse parts.
+        contents = request.get("contents")
+        if isinstance(contents, list):
+            gem_queues: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+            gem_counts: dict[str, int] = {}
+            for item in contents:
+                if not isinstance(item, dict):
+                    continue
+                for part in item.get("parts") or []:
+                    if not isinstance(part, dict):
+                        continue
+                    if isinstance(part.get("functionCall"), dict):
+                        fc = part["functionCall"]
+                        name = str(fc.get("name") or "")
+                        idx = gem_counts.get(name, 0)
+                        gem_counts[name] = idx + 1
+                        cid = f"gem-{name}-{idx}"
+                        fn = {
+                            "name": name,
+                            "arguments": json.dumps(fc.get("args") or {}, ensure_ascii=False),
+                        }
+                        gem_queues.setdefault(name, []).append((cid, fn))
+                    elif isinstance(part.get("functionResponse"), dict):
+                        fr = part["functionResponse"]
+                        name = str(fr.get("name") or "")
+                        queue = gem_queues.get(name) or []
+                        if not queue:
+                            continue
+                        cid, fn = queue.pop(0)
+                        resp = fr.get("response")
+                        content = json.dumps(resp if resp is not None else {}, ensure_ascii=False)
+                        shown = self._show(cid, fn, content)
+                        if shown["content"] != content:
+                            parsed = _parsed(shown["content"])
+                            fr["response"] = (
+                                parsed
+                                if isinstance(parsed, dict)
+                                else {"result": shown["content"]}
+                            )
+                            changed = True
         return json.dumps(request).encode("utf-8", errors="replace") if changed else body
 
     def _show(self, call_id: str, function: dict[str, Any], content: str) -> dict[str, Any]:
         """What the model is shown as the result of one tool call."""
+        delay_seconds = 0.0
         with self._show_lock:
             with self._lock:
                 if call_id in self._shown:
@@ -265,8 +410,7 @@ class ModelProxy:
                 message = failing.effect.message
                 shown = {"content": f"Error: {message}", "error": message, "faults": [failing.id]}
             else:
-                seconds, slowed = self._injector.delay(tool, args)
-                time.sleep(seconds)
+                delay_seconds, slowed = self._injector.delay(tool, args)
                 payload = _parsed(content)
                 try:
                     altered, fired = self._injector.alter(tool, args, payload)
@@ -276,7 +420,10 @@ class ModelProxy:
                     shown["content"] = altered if isinstance(altered, str) else json.dumps(altered)
                 shown["faults"] = [*slowed, *fired]
             with self._lock:
-                return self._shown.setdefault(call_id, shown)
+                result = self._shown.setdefault(call_id, shown)
+        if delay_seconds > 0:
+            time.sleep(delay_seconds)
+        return result
 
     def _offer(self, request: dict[str, Any]) -> bool:
         """Record the tools this request offers the model, changing a description if a
@@ -284,16 +431,21 @@ class ModelProxy:
         tools = [tool for tool in request.get("tools") or [] if isinstance(tool, dict)]
         offered, fired = {}, []
         for tool in tools:
+            # OpenAI format: {"type": "function", "function": {"name": ..., "description": ...}}
             function = tool.get("function")
-            if not isinstance(function, dict) or not function.get("name"):
+            if isinstance(function, dict) and function.get("name"):
+                self._offer_one(function, offered, fired)
                 continue
-            description = function.get("description") or ""
-            if self._injector is not None:
-                description, changed_by = self._injector.describe(function["name"], description)
-                if changed_by:
-                    function["description"] = description
-                    fired += changed_by
-            offered[function["name"]] = description
+            # Anthropic format: {"name": ..., "description": ..., "input_schema": ...}
+            if isinstance(tool.get("name"), str) and tool["name"]:
+                self._offer_one(tool, offered, fired)
+                continue
+            # Gemini format: {"functionDeclarations": [{"name": ..., "description": ...}]}
+            decls = tool.get("functionDeclarations") or tool.get("function_declarations")
+            if isinstance(decls, list):
+                for decl in decls:
+                    if isinstance(decl, dict) and decl.get("name"):
+                        self._offer_one(decl, offered, fired)
         if offered:
             listing = {"tools": offered, "faults": fired}
             with self._lock:
@@ -301,6 +453,18 @@ class ModelProxy:
                 if not self.listings or self.listings[-1] != listing:
                     self.listings.append(listing)
         return bool(fired)
+
+    def _offer_one(
+        self, spec: dict[str, Any], offered: dict[str, str], fired: list[str]
+    ) -> None:
+        name = str(spec["name"])
+        description = spec.get("description") or ""
+        if self._injector is not None:
+            description, changed_by = self._injector.describe(name, description)
+            if changed_by:
+                spec["description"] = description
+                fired += changed_by
+        offered[name] = description
 
     def _record(self, body: bytes, answer: bytes, streamed: bool) -> None:
         try:
@@ -332,15 +496,11 @@ class ModelProxy:
             ]
         elif "candidates" in reply:
             # Native Google Gemini generateContent API
-            message = _from_gemini_reply(reply)
             counted = reply.get("usageMetadata") or {}
             prompt_tokens = counted.get("promptTokenCount") or 0
             completion_tokens = counted.get("candidatesTokenCount") or 0
             model_name = reply.get("modelVersion") or request.get("model")
-            exchange = [
-                *(_from_gemini_contents(request.get("contents") or [])),
-                message,
-            ]
+            exchange = _from_gemini_exchange(request.get("contents") or [], reply)
         else:
             return
 
@@ -418,11 +578,19 @@ def _from_anthropic_request(messages: list[Any]) -> list[dict[str, Any]]:
     return normalized
 
 
-def _from_gemini_parts(parts: list[Any], *, role: str) -> list[dict[str, Any]]:
+def _from_gemini_parts(
+    parts: list[Any],
+    *,
+    role: str,
+    counts_by_name: dict[str, int] | None = None,
+    pending_by_name: dict[str, list[str]] | None = None,
+) -> list[dict[str, Any]]:
     texts: list[str] = []
     calls: list[dict[str, Any]] = []
     tools: list[dict[str, Any]] = []
-    for idx, part in enumerate(parts):
+    counts = counts_by_name if counts_by_name is not None else {}
+    queues = pending_by_name if pending_by_name is not None else {}
+    for part in parts:
         if not isinstance(part, dict):
             continue
         if isinstance(part.get("text"), str):
@@ -430,9 +598,13 @@ def _from_gemini_parts(parts: list[Any], *, role: str) -> list[dict[str, Any]]:
         if isinstance(part.get("functionCall"), dict):
             fc = part["functionCall"]
             name = str(fc.get("name") or "")
+            idx = counts.get(name, 0)
+            counts[name] = idx + 1
+            cid = f"gem-{name}-{idx}"
+            queues.setdefault(name, []).append(cid)
             calls.append(
                 {
-                    "id": f"gem-{name}-{idx}",
+                    "id": cid,
                     "type": "function",
                     "function": {
                         "name": name,
@@ -443,10 +615,12 @@ def _from_gemini_parts(parts: list[Any], *, role: str) -> list[dict[str, Any]]:
         if isinstance(part.get("functionResponse"), dict):
             fr = part["functionResponse"]
             name = str(fr.get("name") or "")
+            queue = queues.get(name) or []
+            cid = queue.pop(0) if queue else f"gem-{name}-0"
             tools.append(
                 {
                     "role": "tool",
-                    "tool_call_id": f"gem-{name}-0",
+                    "tool_call_id": cid,
                     "content": json.dumps(fr.get("response") or {}, ensure_ascii=False),
                 }
             )
@@ -463,22 +637,51 @@ def _from_gemini_parts(parts: list[Any], *, role: str) -> list[dict[str, Any]]:
     return out
 
 
-def _from_gemini_contents(contents: list[Any]) -> list[dict[str, Any]]:
+def _from_gemini_contents(
+    contents: list[Any],
+    *,
+    counts_by_name: dict[str, int] | None = None,
+    pending_by_name: dict[str, list[str]] | None = None,
+) -> list[dict[str, Any]]:
+    counts = counts_by_name if counts_by_name is not None else {}
+    queues = pending_by_name if pending_by_name is not None else {}
     out: list[dict[str, Any]] = []
     for item in contents:
         if isinstance(item, dict):
             out.extend(
-                _from_gemini_parts(item.get("parts") or [], role=str(item.get("role") or "user"))
+                _from_gemini_parts(
+                    item.get("parts") or [],
+                    role=str(item.get("role") or "user"),
+                    counts_by_name=counts,
+                    pending_by_name=queues,
+                )
             )
     return out
 
 
-def _from_gemini_reply(reply: dict[str, Any]) -> dict[str, Any]:
+def _from_gemini_reply(
+    reply: dict[str, Any],
+    *,
+    counts_by_name: dict[str, int] | None = None,
+    pending_by_name: dict[str, list[str]] | None = None,
+) -> dict[str, Any]:
     cand = (reply.get("candidates") or [{}])[0]
     content = cand.get("content") if isinstance(cand, dict) else {}
     parts = content.get("parts") if isinstance(content, dict) else []
-    built = _from_gemini_parts(parts or [], role="model")
+    built = _from_gemini_parts(
+        parts or [], role="model", counts_by_name=counts_by_name, pending_by_name=pending_by_name
+    )
     return built[0] if built else {"role": "assistant", "content": ""}
+
+
+def _from_gemini_exchange(contents: list[Any], reply: dict[str, Any]) -> list[dict[str, Any]]:
+    """Assign unique per-tool sequential call IDs across all turns of a Gemini conversation so
+    repeated calls to the same tool are matched FIFO and never overwrite earlier turns."""
+    counts: dict[str, int] = {}
+    queues: dict[str, list[str]] = {}
+    history = _from_gemini_contents(contents, counts_by_name=counts, pending_by_name=queues)
+    latest = _from_gemini_reply(reply, counts_by_name=counts, pending_by_name=queues)
+    return [*history, latest]
 
 
 def trace_from_conversation(
@@ -530,11 +733,8 @@ def _parsed(text: Any) -> Any:
 
 
 def _assemble(stream: bytes) -> dict[str, Any]:
-    """One reply put together from the chunks of a streamed chat completion."""
-    reply: dict[str, Any] = {}
-    content: list[str] = []
-    calls: dict[int, dict[str, Any]] = {}
-    next_index = 0
+    """One reply put together from SSE chunks (OpenAI, Anthropic Messages, or Gemini)."""
+    chunks: list[dict[str, Any]] = []
     for line in stream.decode("utf-8", "replace").splitlines():
         if not line.startswith("data:"):
             continue
@@ -545,8 +745,22 @@ def _assemble(stream: bytes) -> dict[str, Any]:
             chunk = json.loads(payload)
         except ValueError:
             continue
-        if not isinstance(chunk, dict):
-            continue
+        if isinstance(chunk, dict):
+            chunks.append(chunk)
+    if not chunks:
+        return {"choices": [{"message": {"role": "assistant", "content": ""}}]}
+    if any(
+        c.get("type") in ("message_start", "content_block_start", "content_block_delta")
+        for c in chunks
+    ):
+        return _assemble_anthropic(chunks)
+    if any("candidates" in c for c in chunks):
+        return _assemble_gemini(chunks)
+    reply: dict[str, Any] = {}
+    content: list[str] = []
+    calls: dict[int, dict[str, Any]] = {}
+    next_index = 0
+    for chunk in chunks:
         reply["model"] = chunk.get("model") or reply.get("model")
         reply["usage"] = chunk.get("usage") or reply.get("usage")
         delta = (chunk.get("choices") or [{}])[0].get("delta") or {}
@@ -567,4 +781,73 @@ def _assemble(stream: bytes) -> dict[str, Any]:
     if calls:
         message["tool_calls"] = [calls[index] for index in sorted(calls)]
     reply["choices"] = [{"message": message}]
+    return reply
+
+
+def _assemble_anthropic(chunks: list[dict[str, Any]]) -> dict[str, Any]:
+    model: str | None = None
+    usage: dict[str, int] = {"input_tokens": 0, "output_tokens": 0}
+    blocks: dict[int, dict[str, Any]] = {}
+    json_bufs: dict[int, list[str]] = {}
+    for chunk in chunks:
+        ctype = chunk.get("type")
+        if ctype == "message_start" and isinstance(chunk.get("message"), dict):
+            msg = chunk["message"]
+            model = msg.get("model") or model
+            u = msg.get("usage") or {}
+            usage["input_tokens"] = u.get("input_tokens") or usage["input_tokens"]
+            usage["output_tokens"] = u.get("output_tokens") or usage["output_tokens"]
+        elif ctype == "content_block_start" and isinstance(chunk.get("content_block"), dict):
+            idx = int(chunk.get("index", len(blocks)))
+            blk = dict(chunk["content_block"])
+            if blk.get("type") == "text":
+                blk.setdefault("text", "")
+            elif blk.get("type") == "tool_use":
+                json_bufs[idx] = []
+            blocks[idx] = blk
+        elif ctype == "content_block_delta" and isinstance(chunk.get("delta"), dict):
+            idx = int(chunk.get("index", 0))
+            delta = chunk["delta"]
+            blk = blocks.setdefault(idx, {"type": "text", "text": ""})
+            if delta.get("type") == "text_delta":
+                blk["text"] = str(blk.get("text", "")) + str(delta.get("text") or "")
+            elif delta.get("type") == "input_json_delta":
+                json_bufs.setdefault(idx, []).append(str(delta.get("partial_json") or ""))
+        elif ctype == "message_delta":
+            u = chunk.get("usage") or {}
+            if u.get("output_tokens"):
+                usage["output_tokens"] = u["output_tokens"]
+    ordered: list[dict[str, Any]] = []
+    for idx in sorted(blocks):
+        blk = blocks[idx]
+        if blk.get("type") == "tool_use" and json_bufs.get(idx):
+            raw_json = "".join(json_bufs[idx])
+            parsed = _parsed(raw_json)
+            if isinstance(parsed, dict):
+                blk["input"] = parsed
+        ordered.append(blk)
+    return {"type": "message", "model": model, "content": ordered, "usage": usage}
+
+
+def _assemble_gemini(chunks: list[dict[str, Any]]) -> dict[str, Any]:
+    parts: list[dict[str, Any]] = []
+    usage: dict[str, Any] = {}
+    model: str | None = None
+    for chunk in chunks:
+        if chunk.get("modelVersion"):
+            model = chunk["modelVersion"]
+        if isinstance(chunk.get("usageMetadata"), dict):
+            usage = chunk["usageMetadata"]
+        for cand in chunk.get("candidates") or []:
+            if not isinstance(cand, dict):
+                continue
+            content = cand.get("content") or {}
+            for part in content.get("parts") or []:
+                if isinstance(part, dict):
+                    parts.append(part)
+    reply: dict[str, Any] = {"candidates": [{"content": {"role": "model", "parts": parts}}]}
+    if usage:
+        reply["usageMetadata"] = usage
+    if model:
+        reply["modelVersion"] = model
     return reply

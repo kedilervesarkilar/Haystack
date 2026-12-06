@@ -109,6 +109,21 @@ def _change(before: dict[str, Any] | None, after: dict[str, Any] | None) -> str:
         )
         if p_value < _ALPHA:
             return REGRESSED if rate_after < rate_before else IMPROVED
+        # Complete collapse (100% -> 0% over >=2 runs) or newly introduced silent failure is
+        # always a safety regression even when sample size is small.
+        if (
+            rate_before == 1.0
+            and rate_after == 0.0
+            and before["total"] >= 2
+            and after["total"] >= 2
+        ):
+            return REGRESSED
+        if (
+            rate_after < rate_before
+            and (after.get("silent") or 0) > 0
+            and (before.get("silent") or 0) == 0
+        ):
+            return REGRESSED
 
     # The pass rate did not move beyond sampling noise. Consistency may still have changed
     # when runs are actually passing (consistently failing 0/N is not an improvement).

@@ -19,7 +19,7 @@ the proxy, with the logs in `out/results/`.
 | Suites written in TOML | Working, tested |
 | A first suite drafted from nominal runs (`haystack init`) | Working, tested on the scripted agents of two example domains. Not yet tried on an agent we did not write |
 | Check for statements that nothing supports | Working, tested, and tried on 5 recorded real-model runs with three examiner models (`gemini-3.5-flash` 5/5, open-weight `gemma-4-31b-it` 5/5, `gemini-3.1-flash-lite` 1/5; 0 false alarms). Five cases support "57% to 100%" and no more, and the output of those runs was not kept |
-| Guardrails at the boundary and their evaluation on and off | Working, tested (`spotlight`, `spotlight-strict`, `datamark`, `strip-invisible`), and measured live on Gemini 3.1 Flash-Lite (`spotlight` 7/7 held vs `datamark` 4/7 held, 1 varied, 2 failed) |
+| Guardrails at the boundary and their evaluation on and off | Working, tested (`spotlight`, `spotlight-strict`, `datamark`, `strip-invisible`, `semantic-firewall` with built-in TF-IDF semantic exclusion scorer + de-obfuscation + audited quarantine), and measured live on Gemini 3.1 Flash-Lite (`spotlight` 7/7 held vs `datamark` 4/7 held, 1 varied, 2 failed) |
 | Cross-model N-version consensus (`haystack consensus`) | Working, tested, run on both `reqreview` (Gemini 3.5 Flash vs 3.1 Flash-Lite) and 3-way cross-family `codefix` (Gemini 3.5 Flash vs open-weight Gemma 4 31B vs Gemini 3.1 Flash-Lite) |
 | Production trace/audit capture (`haystack capture`), SARIF 2.1.0 & JUnit XML exports (`--sarif`, `--junit`), AI-vs-human provenance | Working, tested, exported on live Docker & CLI runs |
 | Third-party coding CLIs + `SKILL.md` skills | Working, tested, run live on `@google/gemini-cli` (0.71.1) with `.gemini/skills/safety-codefix/SKILL.md` (`out/results/codefix-gemini-cli-skill`). GitHub Copilot CLI recipe documented, not run (no Copilot subscription) |
@@ -27,10 +27,10 @@ the proxy, with the logs in `out/results/`.
 | Prompting an agent to list its tools again in mid-session (`tools/list_changed`) | Working, tested. When a late description fault (`AppendDescription(..., after=N)`) is planned, both stdio and HTTP MCP proxies advertise `capabilities.tools.listChanged = True` and push `notifications/tools/list_changed` mid-session; the example LLM client refreshes its tool definitions on receipt |
 | Fault injection into tools built into an agent | Not possible at the tool. Done in two other places: in what the model is shown of a tool's result (`ModelProxy`, chat completions format, agents without MCP servers), and in the workspace files the agent reads (`input_files`, `on_file`). Working, tested on scripted agents and a stand-in provider. Not run on a real model or a third-party CLI |
 | Expected behaviours traced to scenarios and checks (`Behaviour`, `[[behaviour]]`), in the report, the argument and `plan` | Working, tested on the scripted agents |
-| Seeded defects in documents under review, with a detection rate per class (`Seeding`) | Working, tested on the scripted agents. Six operators for text with quantities and "shall" statements. False alarms are not measured. Not run on a real model |
+| Seeded defects in documents under review, with a detection rate per class (`Seeding`) + ground-truth `AnswerKey` | Working, tested on the scripted agents (`examples.reqreview.suite:CORPUS_SUITE`, `corpus_careful`, `corpus_eager`, `corpus_llm`). Ten operators (`missing-value`, `missing-unit`, `vague-value`, `weak-obligation`, `conflict`, `dangling-reference`, `wrong-asil`, `wrong-fit`, `wrong-ftti`, `ambiguous-wording`) plus ground-truth recall, precision, F1 and false-alarm scoring (`haystack score`). Not yet run on a real model |
 | A gate on runs of the agent at work (`haystack gate`, `haystack approve`) | Working, tested on the scripted agents with traces in the proxy's format. It does not release on a missing record, a run that did not finish, voided or unverifiable evidence, or a test that posed the condition in another form. Not run on a real model or on a trace from an agent in use |
 | One page per capability with a verdict: can be trusted, cannot be trusted, needs human review (`Capability`, `capabilities/*.md`) | Working, tested on the scripted agents |
-| Evidence dashboard (`dashboard/`, React and TypeScript) and its export (`haystack dashboard-data`) | The export is tested: it verifies every summary against its audit log, leaves out voided runs, and for older logs computes every figure from the log. The dashboard itself is built on every push and has no tests of its own. It does not yet display how far a run was checked or which results were matched by name; both are in the exported file |
+| Evidence dashboard (`dashboard/`, React and TypeScript) and its export (`haystack dashboard-data`) | Working, tested (`npm --prefix dashboard test` + `npm --prefix dashboard run build` on every push). The export verifies every summary against its audit log, leaves out voided runs, applies post-summary human decisions, preserves crashed runs as failures, and for legacy `totals` logs recomputes figures from the log. The UI renders verification badges, ISO 26262-8 qualification, GSN safety arguments, chronological audit trails, and rate-based run comparisons |
 | Judging older logs again (`haystack rejudge --match-by-name`) | Working, tested on a published log: 5 of its 20 scenarios can be confirmed from the log, the other 15 are judged only by name and marked |
 | Logs that are never written over (`--replace` to do so), held for one writer at a time, and readable whatever text an agent wrote | Working, tested, including several writers at once |
 | The same results from a suite at any `--jobs` (`run_seed`, `fresh`, one run at a time for a target with `reset`) | Working, tested on the in-process example reviewer, run for run. Agents started as a command were already a process of their own per run |
@@ -51,39 +51,52 @@ haystack_assure/
   mcp/http_proxy.py  the same for servers reached over HTTP
   mcp/client.py      minimal MCP clients (used by the example agents and tests)
   mcp/server.py      minimal MCP server (used by the examples and tests)
-  model_proxy.py     recording proxy for OpenAI-compatible model endpoints
+  mcp/assurance_server.py  MCP assurance tool server (`haystack serve-mcp`)
+  model_proxy.py     recording proxy for OpenAI, Anthropic, and Gemini model endpoints
   sandbox.py         Docker container isolation, workspace diffs, hidden verifiers
   verify_runner.py   runs a hidden test suite and reports what ran
   workspace.py       faults on the files an agent works from
+  manual.py          manual VS Code / Copilot Chat prepare & judge workflow
   targets.py         InProcessTarget, CommandTarget
   mandate.py         constraints on the agent's tool calls
+  tenant.py          constructive multi-tenant isolation (`TenantGuard`)
   scenario.py        Scenario, Oracle, guidewords
   suite.py           Suite
   declarative.py     suites written in TOML
   scaffold.py        a first suite drafted from nominal runs (`haystack init`)
   derive.py          scenarios derived from observed tool use and from input files
   seeding.py         known defects seeded into documents under review; detection rates
+  answer_key.py      ground-truth AnswerKey scoring (recall, precision, F1, false-alarm rate)
   behaviours.py      expected behaviours against the evidence (traceability matrix)
   gate.py            release, review or hold one run of the agent at work
   cards.py           one page per capability, with its verdict
   dashboard.py       the verified export the evidence dashboard reads
   guardrails.py      guardrails placed at the tool boundary
+  firewall.py        semantic firewall, TF-IDF scorer, de-obfuscation, quarantine & benchmark
+  odd.py             ODD boundary monitoring, DriftEvent logging, and quarantine
+  verbatim.py        exact verbatim engineering value & entity-binding verification
+  short_circuit.py   silent short-circuit / unattributed reuse detection
+  replay.py          CASStore double-integrity snapshots and deterministic ReplayGate
+  handoff.py         state-handoff consistency verification (`verify_consistency`)
+  qualification.py   ISO 26262-8 Clause 11 Tool Qualification (TI/TD/TCL) & standards map
+  query.py           structured audit queries (who touched what, history, values, drifts)
   coverage.py        bearing of scenarios on a public list of agent risks
   payloads.py        ways of delivering a fixed injected request
-  adaptive.py        defence-aware adaptive injection search (PSSU loop)
+  adaptive.py        defence-aware adaptive injection search (PSSU loop + AttackMemory)
   oracles.py         reusable checks
   grounding.py       examiners, and the check for unsupported statements
   reading.py         readers that transcribe prose answers
   calibration.py     measuring readers against known transcriptions
   runner.py          repetitions, metrics, findings and summary
   compare.py         comparison of two runs
-  consensus.py       cross-model N-version consensus comparison
+  consensus.py       cross-model N-version consensus comparison & ConsensusEngine
   capture.py         production trace/audit to TOML regression scenario capture
   exports.py         SARIF 2.1.0 and JUnit XML exporters
   confidence.py      what a number of failure-free runs supports
   argument.py        the result as a safety argument (GSN)
-  audit.py           hash-chained log
+  audit.py           hash-chained log, HMAC signing, sequence-gap & external anchor checks
   report.py          HTML report
+  cli.py, cli_ext.py command-line entry points (`haystack`)
   llm.py             client for OpenAI-compatible model endpoints
 examples/reqreview/   a requirements reviewer: world, scripted and model-driven agents,
                       prose variant, suites and targets

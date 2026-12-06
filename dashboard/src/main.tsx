@@ -173,9 +173,9 @@ function App() {
               {view.id === "qualification" && <QualificationView run={run} />}
               {view.id === "scenarios" && <Scenarios key={run.auditHead} scenarios={run.scenarios} />}
               {view.id === "capabilities" && <Capabilities capabilities={run.capabilities} verified={run.verified} />}
-              {view.id === "argument" && <SafetyArgument run={run} />}
-              {view.id === "audit" && <AuditTrailView run={run} />}
-              {view.id === "compare" && <CompareView runs={runs} current={run} />}
+              {view.id === "argument" && <SafetyArgument key={run.auditHead} run={run} />}
+              {view.id === "audit" && <AuditTrailView key={run.auditHead} run={run} />}
+              {view.id === "compare" && <CompareView key={run.auditHead} runs={runs} current={run} />}
               <footer className="evidence-footer">
                 <span>Suite hash <code title={run.suiteHash}>{run.suiteHash.slice(0, 12)}</code></span>
                 <span>Results describe the conditions covered by this run.</span>

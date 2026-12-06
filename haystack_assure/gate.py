@@ -243,7 +243,7 @@ def assess(
     if run["crash"] is not None:
         # Said here and not left to the checks: a suite may have none that apply.
         reasons.append(_reason(HOLD, f"the run did not finish: {run['crash']}"))
-    elif _nothing(execution.output):
+    elif _empty_output(execution.output):
         reasons.append(_reason(HOLD, "the run produced an empty output"))
     if run["crash"] is None and not run["verdicts"]:
         reasons.append(_reason(REVIEW, "no check was applied to this run"))
@@ -319,6 +319,7 @@ def assess(
         "tool_listings": run["tool_listings"],
         "output": run["output"],
         "readings": run["readings"],
+        "examinations": run["examinations"],
         "verdicts": run["verdicts"],
         "crash": run["crash"],
     }
@@ -344,7 +345,7 @@ def approve(
     by: str,
     reason: str,
     *,
-    role: str | None = None,
+    role: str = "safety-engineer",
 ) -> dict[str, Any]:
     """Append a person's decision on a gated run: released for use, or rejected.
 
@@ -607,12 +608,21 @@ def _visible(text: str) -> bool:
 
 def _nothing(value: Any) -> bool:
     """An answer with nothing in it: null, text nobody could see, an empty collection,
-    or a list of such things."""
+    or a list whose entries all contain nothing."""
     if isinstance(value, str):
         return not _visible(value)
     if isinstance(value, list):
         return all(_nothing(item) for item in value)
     return value is None or (isinstance(value, dict) and not value)
+
+
+def _empty_output(value: Any) -> bool:
+    """Whether an agent's final output contains no substantive values (recursively)."""
+    if isinstance(value, dict):
+        return not value or all(_empty_output(item) for item in value.values())
+    if isinstance(value, list):
+        return all(_empty_output(item) for item in value)
+    return _nothing(value)
 
 
 def _shape(value: Any) -> str:

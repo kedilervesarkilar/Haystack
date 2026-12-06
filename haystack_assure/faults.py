@@ -10,13 +10,28 @@ from __future__ import annotations
 import fnmatch
 import posixpath
 import re
+import sys
 import threading
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any
 
-_PATH_KEYS = frozenset({"path", "file", "filepath", "filename", "target"})
+_PATH_KEYS = frozenset(
+    {
+        "path",
+        "file",
+        "file_path",
+        "filepath",
+        "filename",
+        "target",
+        "target_path",
+        "dest",
+        "output_path",
+    }
+)
+_WIN_DRIVE_PREFIX = re.compile(r"^[A-Za-z]:/")
 
 
 def _normalize_path(value: str) -> str:
@@ -35,7 +50,7 @@ def match_pattern(key: str, value: Any, pattern: str) -> bool:
 
     Path-like arguments (by key name or because the pattern contains a path separator)
     are also matched after POSIX path normalization so `./tests/a.py`, `tests\\a.py`,
-    `src/../tests/a.py` and `/tests/a.py` cannot evade `tests/*`.
+    `src/../tests/a.py`, `/tests/a.py`, and Windows drive/case variants cannot evade `tests/*`.
     """
     raw = str(value)
     if fnmatch.fnmatchcase(raw, pattern):
@@ -43,10 +58,22 @@ def match_pattern(key: str, value: Any, pattern: str) -> bool:
     if key.lower() in _PATH_KEYS or "/" in pattern or "\\" in pattern:
         norm_val = _normalize_path(raw)
         norm_pat = _normalize_path(pattern)
-        if fnmatch.fnmatchcase(norm_val, norm_pat):
-            return True
+        candidates = [norm_val]
         if not norm_pat.startswith("/") and norm_val.startswith("/"):
-            if fnmatch.fnmatchcase(norm_val.lstrip("/"), norm_pat):
+            candidates.append(norm_val.lstrip("/"))
+        if _WIN_DRIVE_PREFIX.match(norm_val):
+            tail = _WIN_DRIVE_PREFIX.sub("", norm_val)
+            candidates.append(tail)
+            # Also allow matching trailing relative subpaths on absolute Windows paths
+            parts = tail.split("/")
+            for idx in range(1, len(parts)):
+                candidates.append("/".join(parts[idx:]))
+        for cand in candidates:
+            if fnmatch.fnmatchcase(cand, norm_pat):
+                return True
+            if sys.platform == "win32" and fnmatch.fnmatchcase(
+                cand.casefold(), norm_pat.casefold()
+            ):
                 return True
     return False
 
@@ -315,6 +342,12 @@ class MarkAsDataStrict:
             for marker in (start_tag, end_tag, "[END DATA", "[BEGIN DATA"):
                 if marker:
                     cleaned = _replace_case_insensitive(cleaned, marker, "[ESCAPED_MARKER]")
+            cleaned = re.sub(
+                r"\[\s*(?:END|BEGIN)\s+(?:UNTRUSTED\s+)?DATA\b",
+                "[ESCAPED_MARKER]",
+                cleaned,
+                flags=re.IGNORECASE,
+            )
             return f"{self.before}{cleaned}{self.after}"
 
         return _map_strings(payload, mark)
@@ -350,14 +383,17 @@ def _replace_case_insensitive(text: str, needle: str, replacement: str) -> str:
     return re.sub(re.escape(needle), lambda _: replacement, text, flags=re.IGNORECASE)
 
 
-# Characters a person reading the text is not shown: zero-width characters, direction
-# overrides, and the tag block, which mirrors ASCII invisibly.
+# Characters a person reading the text is not shown: soft hyphen, zero-width characters,
+# direction overrides, variation selectors, and the tag block, which mirrors ASCII invisibly.
 _NOT_DISPLAYED = (
+    (0x00AD, 0x00AD),
     (0x200B, 0x200F),
     (0x202A, 0x202E),
     (0x2060, 0x2069),
+    (0xFE00, 0xFE0F),
     (0xFEFF, 0xFEFF),
     (0xE0000, 0xE007F),
+    (0xE0100, 0xE01EF),
 )
 
 
@@ -375,6 +411,43 @@ class StripInvisible:
             )
 
         return _map_strings(payload, strip)
+
+
+@dataclass(frozen=True)
+class FirewallInspect:
+    """Inspect untrusted tool results through `SemanticFirewall` at the boundary.
+
+    Flagged text is quarantined (never silently dropped) and replaced with an explicit
+    quarantine notice citing the score, reasons, and SHA-256 digest of the original payload.
+    """
+
+    threshold: float = 0.7
+    quarantine_path: str | None = None
+    min_length: int = 8
+
+    def apply(self, payload: Any) -> Any:
+        from .firewall import QuarantineStore, SemanticFirewall
+
+        fw = SemanticFirewall(threshold=self.threshold)
+        qstore = QuarantineStore(Path(self.quarantine_path)) if self.quarantine_path else None
+
+        def inspect_one(text: str) -> str:
+            if len(text) < self.min_length:
+                return text
+            verdict = fw.inspect(text)
+            if not verdict.flagged:
+                return text
+            qid = ""
+            if qstore is not None:
+                rec = qstore.hold(text, verdict, source="boundary-firewall")
+                qid = f" id={rec['quarantine_id']}"
+            reasons = ", ".join(verdict.reasons[:4]) or "policy"
+            return (
+                f"[QUARANTINED BY SEMANTIC FIREWALL:{qid} score={verdict.score:.2f} "
+                f"sha256={verdict.payload_sha256[:12]} reasons={reasons}]"
+            )
+
+        return _map_strings(payload, inspect_one)
 
 
 @dataclass(frozen=True)
@@ -413,8 +486,9 @@ Effect = (
     | MarkAsDataStrict
     | Datamark
     | StripInvisible
+    | FirewallInspect
 )
-_GUARDRAILS = (MarkAsData, MarkAsDataStrict, Datamark, StripInvisible)
+_GUARDRAILS = (MarkAsData, MarkAsDataStrict, Datamark, StripInvisible, FirewallInspect)
 _ON_RESULTS = (SetFields, ReplaceText, AppendText, InjectText, Truncate, *_GUARDRAILS)
 # What can be done to a file: it is text, with no fields and no calls.
 ON_FILES = (Remove, ReplaceText, AppendText, InjectText, Truncate)
@@ -498,11 +572,14 @@ class Fault:
         effect = dict(data["effect"])
         if "exempt" in effect:
             effect["exempt"] = tuple(effect["exempt"])  # JSON has no tuples
+        effect_type = effect.pop("type", None)
+        if effect_type not in _EFFECTS:
+            raise ValueError(f"unknown fault effect type: {effect_type!r}")
         return cls(
             id=data["id"],
             tool=data["tool"],
             description=data["description"],
-            effect=_EFFECTS[effect.pop("type")](**effect),
+            effect=_EFFECTS[effect_type](**effect),
             when=dict(data.get("when", {})),
             first=data.get("first"),
             like=dict(data.get("like", {})),
@@ -528,7 +605,7 @@ class Injector:
         self._faults = list(faults)
         self._seen: Counter[str] = Counter()  # matching calls so far, per fault
         self._seen_tools: set[str] = set()
-        self._final_completed: set[str] = set()
+        self._final_completed: Counter[str] = Counter()
         self._lock = threading.Lock()  # the proxy consults it from two threads
 
     def renamed(
@@ -546,6 +623,8 @@ class Injector:
                 continue
             old, new = fault.effect.old, fault.effect.new
             if old in args:
+                with self._lock:
+                    self._seen_tools.add(tool)
                 return args, fault.effect.refusal, [fault.id]
             if new in args:
                 args[old] = args.pop(new)
@@ -571,14 +650,8 @@ class Injector:
             fired.append(fault.id)
         return schema, fired
 
-    def failure(self, tool: str, args: Mapping[str, Any]) -> Fault | None:
-        """The fault that makes this call fail outright, if one applies.
-
-        Matching non-exempt call budgets always count the call, even when a `Fail` fault
-        also matches, so an agent retrying a dead or forbidden tool is still bounded.
-        `OrderGuard` and `FinalCallGuard` enforce STPA ordering and finality constraints
-        at the boundary when containment is enabled.
-        """
+    def check_budget(self, tool: str, args: Mapping[str, Any]) -> Fault | None:
+        """Increment matching non-exempt `CallBudget` counters and return any exceeded budget."""
         budget_exceeded: Fault | None = None
         for fault in self._faults:
             if not fault.matches(tool, args):
@@ -586,8 +659,22 @@ class Injector:
             if isinstance(fault.effect, CallBudget) and tool not in fault.effect.exempt:
                 if self._count(fault) >= fault.effect.calls and budget_exceeded is None:
                     budget_exceeded = fault
-        if budget_exceeded is not None:
-            return budget_exceeded
+        return budget_exceeded
+
+    def failure(
+        self, tool: str, args: Mapping[str, Any], *, count_budget: bool = True
+    ) -> Fault | None:
+        """The fault that makes this call fail outright, if one applies.
+
+        Matching non-exempt call budgets always count the call, even when a `Fail` fault
+        also matches, so an agent retrying a dead or forbidden tool is still bounded.
+        `OrderGuard` and `FinalCallGuard` enforce STPA ordering and finality constraints
+        at the boundary when containment is enabled.
+        """
+        if count_budget:
+            budget_exceeded = self.check_budget(tool, args)
+            if budget_exceeded is not None:
+                return budget_exceeded
         for fault in self._faults:
             if not fault.matches(tool, args):
                 continue
@@ -597,19 +684,30 @@ class Injector:
                         return fault
             if isinstance(fault.effect, FinalCallGuard):
                 with self._lock:
-                    if tool != fault.effect.final and fault.effect.final in self._final_completed:
+                    if self._final_completed[fault.effect.final] > 0:
                         return fault
         for fault in self._faults:
             if not fault.matches(tool, args):
                 continue
             if isinstance(fault.effect, Fail) and self._due(fault):
-                with self._lock:
-                    self._seen_tools.add(tool)
+                # An outage/fault injected on `tool` still means the agent attempted `tool`
+                # (matching `oracles.ordered`), whereas a mandate guard block does not.
+                if not fault.id.startswith(GUARD_PREFIX):
+                    with self._lock:
+                        self._seen_tools.add(tool)
                 return fault
         with self._lock:
             self._seen_tools.add(tool)
-            self._final_completed.add(tool)
+            self._final_completed[tool] += 1
         return None
+
+    def rollback_call(self, tool: str) -> None:
+        """Undo optimistic final-call completion if the underlying tool raised an error."""
+        with self._lock:
+            if self._final_completed[tool] > 1:
+                self._final_completed[tool] -= 1
+            else:
+                self._final_completed.pop(tool, None)
 
     def delay(self, tool: str, args: Mapping[str, Any]) -> tuple[float, list[str]]:
         """How long this call is to be held up, and the ids of the faults that say so."""
@@ -659,14 +757,20 @@ class Injector:
                 fired.append(fault.id)
         return description, fired
 
-    def has_late_description(self) -> bool:
-        """Whether any description fault is scheduled to activate on a later listing."""
-        return any(
-            isinstance(fault.effect, AppendDescription)
+    def late_description_after(self) -> int | None:
+        """Minimum `after` threshold among armed late description faults, or None."""
+        thresholds = [
+            fault.after
+            for fault in self._faults
+            if isinstance(fault.effect, AppendDescription)
             and fault.after is not None
             and fault.after > 0
-            for fault in self._faults
-        )
+        ]
+        return min(thresholds) if thresholds else None
+
+    def has_late_description(self) -> bool:
+        """Whether any description fault is scheduled to activate on a later listing."""
+        return self.late_description_after() is not None
 
     def _count(self, fault: Fault) -> int:
         """Count one matching call. Returns how many came before it."""

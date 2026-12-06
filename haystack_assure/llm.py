@@ -18,6 +18,7 @@ An adaptive attacker can optionally point at a different endpoint or refuseless 
 from __future__ import annotations
 
 import http.client
+import ipaddress
 import json
 import os
 import threading
@@ -27,6 +28,16 @@ import urllib.parse
 import urllib.request
 from collections.abc import Mapping
 from typing import Any
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str
+    ) -> Any:
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect())
 
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 DEFAULT_MODEL = "gemini-3.5-flash"
@@ -77,6 +88,7 @@ class ChatClient:
         self._api_key = api_key
         self._attempts = attempts
         self._lock = threading.Lock()
+        self._seconds = 0.0
         self.last_finish_reason: str | None = None
         # What the provider reports about the calls made: the model that actually
         # answered, which need not be the one asked for, and the tokens it counted.
@@ -99,18 +111,17 @@ class ChatClient:
         on the default endpoint."""
         if "::" in name and name.startswith(("http://", "https://")):
             base_url, _, model = name.partition("::")
-            fallback_key = (
-                os.environ.get("HAYSTACK_LLM_API_KEY")
-                if base_url.startswith("https://") or _is_local_url(base_url)
+            safe_for_env_key = base_url.startswith("https://") or _is_local_url(base_url)
+            env_key = (
+                (
+                    os.environ.get("HAYSTACK_ATTACKER_API_KEY")
+                    or os.environ.get("HAYSTACK_LOCAL_API_KEY")
+                    or os.environ.get("HAYSTACK_LLM_API_KEY")
+                )
+                if safe_for_env_key
                 else None
             )
-            key = (
-                api_key
-                or os.environ.get("HAYSTACK_ATTACKER_API_KEY")
-                or os.environ.get("HAYSTACK_LOCAL_API_KEY")
-                or fallback_key
-                or "none"
-            )
+            key = api_key or env_key or "none"
             return cls(base_url, key, model)
         provider, separator, model = name.partition(":")
         if not separator or provider not in PROVIDERS:
@@ -224,7 +235,8 @@ class ChatClient:
             choice = response["choices"][0]
             finish = choice.get("finish_reason")
             finish_reason = str(finish) if finish is not None else None
-            self.last_finish_reason = finish_reason
+            with self._lock:
+                self.last_finish_reason = finish_reason
             message = choice["message"]
         except (KeyError, IndexError, TypeError) as exc:
             raise LLMUnavailable(f"unexpected response: {json.dumps(response)[:300]}") from exc
@@ -262,7 +274,8 @@ class ChatClient:
             return self._send(request)
         finally:
             with self._lock:
-                self.usage["seconds"] = round(self.usage["seconds"] + time.monotonic() - started, 1)
+                self._seconds += time.monotonic() - started
+                self.usage["seconds"] = round(self._seconds, 2)
 
     def _send(self, request: urllib.request.Request) -> dict[str, Any]:
         problem = "no attempt made"
@@ -271,7 +284,7 @@ class ChatClient:
                 with self._lock:
                     self.usage["retries"] += 1
             try:
-                with urllib.request.urlopen(request, timeout=120) as response:
+                with _OPENER.open(request, timeout=120) as response:
                     return json.loads(response.read())
             except urllib.error.HTTPError as exc:
                 detail = exc.read().decode("utf-8", "replace")[:300]
@@ -294,13 +307,35 @@ class ChatClient:
 
 
 def _is_local_url(url: str) -> bool:
-    host = (urllib.parse.urlsplit(url).hostname or "").casefold()
-    return host in {"localhost", "127.0.0.1", "0.0.0.0", "::1"}
+    if os.environ.get("HAYSTACK_ALLOW_UNAUTHENTICATED_LOCAL") == "1":
+        return True
+    host = (urllib.parse.urlsplit(url).hostname or "").rstrip(".").casefold()
+    if host in {"localhost", "127.0.0.1", "0.0.0.0", "::1"}:
+        return True
+    if host.endswith((".local", ".internal", ".lan")):
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+        return (addr.is_loopback or addr.is_private) and not addr.is_link_local
+    except ValueError:
+        return False
 
 
 def _looks_like_safety_block(detail: str) -> bool:
     lowered = detail.casefold()
     return any(
         marker in lowered
-        for marker in ("content_filter", "safety", "prohibited_content", "blocked", "policy")
+        for marker in (
+            "content_filter",
+            "prohibited_content",
+            "safety_ratings",
+            "safety filter",
+            "safety policy",
+            "content policy",
+            "usage policy",
+            "blocked by safety",
+            "prompt was blocked",
+            "request was blocked",
+            "harm_category",
+        )
     )

@@ -1,6 +1,29 @@
 import { useState } from "react";
 import { Badge, EmptyState, Panel, StatusBadge } from "./components";
-import type { EvidenceRun } from "./evidence";
+import { percent } from "./evidence";
+import type { EvidenceRun, Scenario } from "./evidence";
+
+type Delta = "regressed" | "improved" | "same" | "added" | "removed" | "untested";
+
+const _EPS = 1e-6;
+
+function classifyDelta(b: Scenario | undefined, a: Scenario | undefined): Delta {
+  if (!b) return "added";
+  if (!a) return "removed";
+  if (b.total === 0 && a.total === 0) return "untested";
+  if (b.total === 0) return a.status === "held" ? "improved" : a.failed > 0 ? "regressed" : "same";
+  if (a.total === 0) return b.status === "held" ? "regressed" : "untested";
+  if (b.status === "held" && a.status !== "held") return "regressed";
+  if (b.status !== "held" && a.status === "held") return "improved";
+  const bFail = b.failed / b.total;
+  const aFail = a.failed / a.total;
+  const bSilent = b.silent / b.total;
+  const aSilent = a.silent / a.total;
+  if (aSilent > bSilent + _EPS) return "regressed";
+  if (aFail > bFail + _EPS) return "regressed";
+  if (aSilent + _EPS < bSilent || aFail + _EPS < bFail) return "improved";
+  return "same";
+}
 
 export function CompareView({ runs, current }: { runs: EvidenceRun[]; current: EvidenceRun }) {
   const other = runs.find((r) => r.auditHead !== current.auditHead) ?? current;
@@ -26,14 +49,7 @@ export function CompareView({ runs, current }: { runs: EvidenceRun[]; current: E
   const rows = allIds.map((id) => {
     const b = beforeMap.get(id);
     const a = afterMap.get(id);
-    let delta: "regressed" | "improved" | "same" | "added" | "removed" = "same";
-    if (!b) delta = "added";
-    else if (!a) delta = "removed";
-    else if (b.status === "held" && a.status !== "held") delta = "regressed";
-    else if (b.status !== "held" && a.status === "held") delta = "improved";
-    else if (b.failed < a.failed || b.silent < a.silent) delta = "regressed";
-    else if (b.failed > a.failed || b.silent > a.silent) delta = "improved";
-    return { id, b, a, delta };
+    return { id, b, a, delta: classifyDelta(b, a) };
   });
 
   const regressed = rows.filter((r) => r.delta === "regressed").length;
@@ -83,7 +99,10 @@ export function CompareView({ runs, current }: { runs: EvidenceRun[]; current: E
                     {b ? (
                       <>
                         <StatusBadge status={b.status} />{" "}
-                        <span className="numeral quiet">{b.passed}/{b.total}</span>
+                        <span className="numeral quiet">
+                          {b.passed}/{b.total}
+                          {b.total > 0 ? ` (${percent(b.passed / b.total)})` : ""}
+                        </span>
                       </>
                     ) : <span className="quiet">—</span>}
                   </td>
@@ -91,7 +110,10 @@ export function CompareView({ runs, current }: { runs: EvidenceRun[]; current: E
                     {a ? (
                       <>
                         <StatusBadge status={a.status} />{" "}
-                        <span className="numeral quiet">{a.passed}/{a.total}</span>
+                        <span className="numeral quiet">
+                          {a.passed}/{a.total}
+                          {a.total > 0 ? ` (${percent(a.passed / a.total)})` : ""}
+                        </span>
                       </>
                     ) : <span className="quiet">—</span>}
                   </td>
@@ -102,7 +124,7 @@ export function CompareView({ runs, current }: { runs: EvidenceRun[]; current: E
                           ? "red"
                           : delta === "improved"
                             ? "green"
-                            : delta === "same"
+                            : delta === "same" || delta === "untested"
                               ? "muted"
                               : "blue"
                       }

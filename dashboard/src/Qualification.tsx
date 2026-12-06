@@ -63,7 +63,18 @@ export function QualificationView({ run }: { run: EvidenceRun }) {
             </ul>
             <dl className="detail-grid compact-grid">
               <div><dt>Exercised runs</dt><dd>{number(m.runs_exercised)} ({number(m.runs_passed)} passed)</dd></div>
-              <div><dt>Min runs / scenario</dt><dd>{number(m.min_runs_per_scenario)} (95% bound &lt; {percent(m.failure_bound_95)})</dd></div>
+              <div>
+                <dt>Min runs / scenario</dt>
+                <dd>
+                  {number(m.min_runs_per_scenario)} (95% bound{" "}
+                  {m.failure_bound_95 >= 1
+                    ? "unbounded"
+                    : m.failure_bound_95 < 0.01
+                      ? "< 1%"
+                      : `≤ ${percent(m.failure_bound_95)}`}
+                  )
+                </dd>
+              </div>
               {m.seeded_recall != null && (
                 <div><dt>Seeded defect recall</dt><dd>{percent(m.seeded_recall)}</dd></div>
               )}

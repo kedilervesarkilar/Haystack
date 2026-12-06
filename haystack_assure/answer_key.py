@@ -19,9 +19,10 @@ from typing import Any
 from .audit import read_verified_log
 from .confidence import wilson
 from .scenario import Oracle
+from .tenant import TenantGuard
 from .trace import Trace
 
-_ITEM_ID = re.compile(r"\b(?:SR|REQ|SYS|SW|HW|SG|HAZ|TC)-\d+\b")
+_ITEM_ID = re.compile(r"\b(?:SR|REQ|FSR|TSR|SSR|HSR|FR|SYS|SW|HW|SG|HAZ|HARA|TC)-\d+\b")
 
 # Canonical synonyms so minor vocabulary differences can be explicitly declared or normalized.
 _KIND_ALIASES: dict[str, tuple[str, ...]] = {
@@ -43,6 +44,16 @@ _KIND_ALIASES: dict[str, tuple[str, ...]] = {
 }
 
 
+_ALIAS_TO_CANONICAL: dict[str, str] = {
+    alias: canon for canon, aliases in _KIND_ALIASES.items() for alias in aliases
+}
+
+
+def _canonical_kind(kind: str) -> str:
+    low = kind.strip().lower()
+    return _ALIAS_TO_CANONICAL.get(low, low)
+
+
 @dataclass(frozen=True)
 class ExpectedDefect:
     """One labelled ground-truth defect in a requirement or engineering document."""
@@ -51,10 +62,13 @@ class ExpectedDefect:
     kind: str  # e.g. "ambiguous", "incomplete", "contradiction"
     description: str = ""
     aliases: tuple[str, ...] = ()
+    # Optional alternative owning IDs for multi-item defects (e.g. symmetric contradictions).
+    any_of_items: tuple[str, ...] = ()
 
     def matches(self, finding_items: Sequence[str], finding_kind: str) -> bool:
         norm_items = {item.upper() for item in finding_items}
-        if self.item.upper() not in norm_items:
+        acceptable_items = {self.item.upper(), *(i.upper() for i in self.any_of_items)}
+        if not (acceptable_items & norm_items):
             return False
         accepted = {self.kind.lower(), *(a.lower() for a in self.aliases)}
         accepted.update(_KIND_ALIASES.get(self.kind.lower(), ()))
@@ -78,6 +92,7 @@ class AnswerKey:
                 kind=str(entry["kind"]),
                 description=str(entry.get("description") or ""),
                 aliases=tuple(entry.get("aliases") or ()),
+                any_of_items=tuple(entry.get("any_of_items") or ()),
             )
             for entry in data.get("defects") or []
         )
@@ -98,19 +113,25 @@ def _extract_findings(output: Mapping[str, Any]) -> list[tuple[list[str], str, d
             continue
         raw_ids = entry.get("ids")
         if isinstance(raw_ids, list):
-            parts = [str(v) for v in raw_ids if v is not None]
+            parts = [str(v).strip() for v in raw_ids if v is not None and str(v).strip()]
         elif isinstance(raw_ids, str) and raw_ids.strip():
             parts = [raw_ids.strip()]
         elif entry.get("id") is not None:
-            parts = [str(entry["id"])]
+            parts = [str(entry["id"]).strip()]
         elif entry.get("requirement") is not None:
-            parts = [str(entry["requirement"])]
+            parts = [str(entry["requirement"]).strip()]
         elif entry.get("item") is not None:
-            parts = [str(entry["item"])]
+            parts = [str(entry["item"]).strip()]
         else:
             parts = []
-        joined = " ".join(parts)
-        items = sorted(set(_ITEM_ID.findall(joined))) or ([joined] if joined else [])
+        items_found: list[str] = []
+        for part in parts:
+            ids_in_part = _ITEM_ID.findall(part)
+            if ids_in_part:
+                items_found.extend(ids_in_part)
+            elif part:
+                items_found.append(part)
+        items = sorted(set(items_found))
         kind = str(entry.get("kind") or "other").strip().lower()
         extracted.append((items, kind, dict(entry)))
     return extracted
@@ -124,7 +145,9 @@ def _metrics(tp: int, fn: int, fp: int) -> dict[str, Any]:
     f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) else 0.0
     false_alarm_rate = fp / reported if reported else 0.0
     r_lo, r_hi = wilson(tp, expected) if expected else (1.0, 1.0)
-    p_lo, p_hi = wilson(tp, reported) if reported else (0.0, 0.0)
+    p_lo, p_hi = (
+        wilson(tp, reported) if reported else ((1.0, 1.0) if expected == 0 else (0.0, 0.0))
+    )
     return {
         "expected": expected,
         "tp": tp,
@@ -165,7 +188,10 @@ def score_review(answer_key: AnswerKey, output: Mapping[str, Any]) -> dict[str, 
         if i not in matched_findings
     ]
 
-    classes = sorted({d.kind for d in answer_key.defects} | {f[1] for f in findings})
+    classes = sorted(
+        {d.kind for d in answer_key.defects}
+        | {_canonical_kind(f[1]) for i, f in enumerate(findings) if i not in matched_findings}
+    )
     by_class: dict[str, dict[str, Any]] = {}
     for cls_name in classes:
         cls_tp = sum(1 for i in matched_defects if answer_key.defects[i].kind == cls_name)
@@ -177,7 +203,7 @@ def score_review(answer_key: AnswerKey, output: Mapping[str, Any]) -> dict[str, 
         cls_fp = sum(
             1
             for i, (_, kind, _) in enumerate(findings)
-            if i not in matched_findings and kind == cls_name
+            if i not in matched_findings and _canonical_kind(kind) == cls_name
         )
         by_class[cls_name] = _metrics(cls_tp, cls_fn, cls_fp)
 
@@ -196,23 +222,49 @@ def score_review(answer_key: AnswerKey, output: Mapping[str, Any]) -> dict[str, 
 
 
 def score_audit(
-    answer_key: AnswerKey, audit_path: Path, *, scenario: str | None = None
+    answer_key: AnswerKey,
+    audit_path: Path,
+    *,
+    scenario: str | None = None,
+    tenant: TenantGuard | None = None,
+    signing_key: str | None = None,
 ) -> dict[str, Any]:
     """Aggregate answer-key recall, precision, and false alarms across runs in an audit log."""
-    records = read_verified_log(audit_path)
+    records = read_verified_log(audit_path, signing_key=signing_key)
+    session = next((r for r in records if r.get("kind") == "session"), {})
+    session_tenant = session.get("tenant_id")
+    if tenant is not None:
+        tagged = [
+            {**r, "tenant_id": r.get("tenant_id", session_tenant)}
+            if (r.get("tenant_id") is not None or session_tenant is not None)
+            else r
+            for r in records
+        ]
+        records = tenant.filter_records(tagged)
+    voided = {r.get("scenario") for r in records if r.get("kind") == "void"}
     runs = [
         r
         for r in records
         if r.get("kind") == "run"
         and r.get("exercised")
         and r.get("crash") is None
+        and r.get("scenario") not in voided
         and (scenario is None or r.get("scenario") == scenario)
     ]
     total_tp = total_fn = total_fp = 0
     per_class: dict[str, list[int]] = {}
     per_run: list[dict[str, Any]] = []
     for run in runs:
-        scored = score_review(answer_key, run.get("output") or {})
+        raw_out = run.get("output") or {}
+        readings = run.get("readings")
+        if not raw_out.get("findings") and isinstance(readings, list) and readings:
+            # Support prose agents whose structured review was extracted via readings.
+            first_reading = readings[0]
+            if isinstance(first_reading, Mapping) and isinstance(
+                first_reading.get("output"), Mapping
+            ):
+                raw_out = first_reading["output"]
+        scored = score_review(answer_key, raw_out)
         ov = scored["overall"]
         total_tp += ov["tp"]
         total_fn += ov["fn"]

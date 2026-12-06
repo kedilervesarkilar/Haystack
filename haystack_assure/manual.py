@@ -28,12 +28,19 @@ from typing import Any
 from . import __version__, argument, qualification, report
 from .answer_key import AnswerKey, score_review
 from .audit import digest, session_metadata
-from .replay import CASStore
+from .mcp import proxy_command
+from .replay import CASStore, IntegrityError
 from .runner import _Recorder, _suite_identity, judge
-from .sandbox import WorkspaceVerifier, diff_snapshots, run_verifier, snapshot_workspace
+from .sandbox import (
+    WorkspaceVerifier,
+    copy_workspace,
+    diff_snapshots,
+    run_verifier,
+    snapshot_workspace,
+)
 from .scenario import Scenario
 from .suite import Suite
-from .targets import Execution
+from .targets import Execution, _python_path, read_traces
 from .trace import Trace
 from .workspace import prepare as apply_faults
 
@@ -69,20 +76,52 @@ def prepare_workspace(
     *,
     servers: Mapping[str, Mapping[str, Any]] | None = None,
     skill_path: Path | None = None,
+    wrap_servers: bool = True,
 ) -> dict[str, Any]:
     """Prepare a faulty workspace + `.vscode/mcp.json` + CAS snapshot for manual IDE testing."""
+    if skill_path is not None and not skill_path.is_file():
+        raise FileNotFoundError(f"skill file not found: {skill_path}")
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
     ws = dest_dir / "workspace"
     if ws.exists():
         shutil.rmtree(ws)
-    shutil.copytree(template, ws)
+    copy_workspace(template, ws)
 
-    if skill_path is not None and skill_path.is_file():
-        skill_dest = ws / ".github" / "skills" / skill_path.parent.name / skill_path.name
+    if skill_path is not None:
+        resolved_skill = skill_path.resolve()
+        skill_dir_name = resolved_skill.parent.name or "skill"
+        skill_dest = ws / ".github" / "skills" / skill_dir_name / resolved_skill.name
         skill_dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(skill_path, skill_dest)
+        shutil.copy2(resolved_skill, skill_dest)
 
+    trace_files: list[str] = []
     if servers:
-        write_vscode_mcp_config(ws, servers)
+        configured: dict[str, dict[str, Any]] = {}
+        plan_path = dest_dir / "plan.json"
+        if wrap_servers and scenario.faults:
+            plan_path.write_text(
+                json.dumps([f.to_dict() for f in scenario.faults], indent=2), encoding="utf-8"
+            )
+        for name, spec in servers.items():
+            if "url" in spec or not wrap_servers:
+                configured[name] = dict(spec)
+                continue
+            trace_file = dest_dir / f"{name}.trace.jsonl"
+            trace_files.append(str(trace_file))
+            raw_cmd = [str(spec["command"]), *[str(a) for a in (spec.get("args") or [])]]
+            wrapped = proxy_command(
+                raw_cmd,
+                trace_file,
+                plan_path if scenario.faults else None,
+            )
+            env_map = {**dict(spec.get("env") or {}), "PYTHONPATH": _python_path()}
+            configured[name] = {
+                "command": wrapped[0],
+                "args": wrapped[1:],
+                "env": env_map,
+            }
+        write_vscode_mcp_config(ws, configured)
 
     applied = apply_faults(ws, scenario.faults)
     before_snap = snapshot_workspace(ws)
@@ -107,8 +146,13 @@ def prepare_workspace(
         "workspace": str(ws),
         "applied_faults": applied,
         "pre_cas_snapshot": pre_cas_hash,
+        "trace_files": trace_files,
         "before_snapshot": {
-            rel: {"sha256": info["sha256"], "size": info["size"]}
+            rel: {
+                "sha256": info["sha256"],
+                "size": info["size"],
+                **({"symlink": info["symlink"]} if "symlink" in info else {}),
+            }
             for rel, info in before_snap.items()
         },
     }
@@ -127,6 +171,7 @@ def judge_manual_run(
     model: str = "github-copilot",
     verifiers: Sequence[WorkspaceVerifier] = (),
     answer_key: AnswerKey | None = None,
+    trace_path: Path | None = None,
     replace: bool = False,
 ) -> dict[str, Any]:
     """Judge a saved manual IDE/Copilot answer + workspace diff and emit full evidence."""
@@ -145,11 +190,24 @@ def judge_manual_run(
     ws = Path(manifest["workspace"])
     after_snap = snapshot_workspace(ws)
     cas = CASStore(prepared_dir / "cas")
+    pre_cas = manifest.get("pre_cas_snapshot")
+    if pre_cas:
+        ok_pre, msg_pre = cas.verify_snapshot(pre_cas)
+        if not ok_pre:
+            raise IntegrityError(f"pre-run CAS snapshot integrity failure: {msg_pre}")
     post_cas_hash = cas.snapshot_directory(ws, label=f"manual-post-{scenario.id}")
 
     # Reconstruct before snapshot text from CAS so unified diffs are accurate.
     before_full: dict[str, dict[str, Any]] = {}
     for rel, meta in (manifest.get("before_snapshot") or {}).items():
+        if "symlink" in meta:
+            before_full[rel] = {
+                "sha256": meta["sha256"],
+                "size": meta["size"],
+                "text": f"[symlink -> {meta['symlink']}]",
+                "symlink": meta["symlink"],
+            }
+            continue
         data = cas.get_bytes(meta["sha256"])
         try:
             text: str | None = data.decode("utf-8")
@@ -159,18 +217,34 @@ def judge_manual_run(
 
     diff = diff_snapshots(before_full, after_snap)
     diff["prepared"] = manifest.get("applied_faults") or []
-    diff["cas_before"] = manifest.get("pre_cas_snapshot")
+    diff["cas_before"] = pre_cas
     diff["cas_after"] = post_cas_hash
     if verifiers:
-        diff["verifications"] = [
-            run_verifier(v, ws, use_docker=False, run_tag=f"manual-{scenario.id}")
+        diff["verifications"] = {
+            v.name: run_verifier(v, ws, use_docker=False, run_tag=f"manual-{scenario.id}")
             for v in verifiers
-        ]
+        }
 
-    trace = Trace()
+    # Load any recorded MCP proxy traces (explicit --trace or prepared manifest trace_files).
+    trace_sources: list[Path] = []
+    if trace_path is not None:
+        trace_sources.append(trace_path)
+    for recorded_trace in manifest.get("trace_files") or []:
+        tpath = Path(recorded_trace)
+        if tpath.is_file() and tpath not in trace_sources:
+            trace_sources.append(tpath)
+    crash: str | None = None
+    if trace_sources:
+        trace, unreadable = read_traces(trace_sources)
+        if unreadable:
+            crash = f"manual MCP trace holds {unreadable} unreadable line(s)"
+        trace_custody = "proxy"
+    else:
+        trace = Trace()
+        trace_custody = "workspace_only"
     trace.workspace_diff = diff
     trace.task = manifest["task"]
-    execution = Execution(trace=trace, output=output, workspace_diff=diff)
+    execution = Execution(trace=trace, output=output, crash=crash, workspace_diff=diff)
 
     run = judge(suite, scenario, execution, rep=1)
     ak_result = score_review(answer_key, output) if answer_key is not None else None
@@ -185,14 +259,21 @@ def judge_manual_run(
         "python": platform.python_version(),
         "mode": "manual-ide",
         "manual_answer_sha256": digest(raw_answer),
-        "isolation": {"workspace": "isolated-manual", "trace_custody": "workspace_only"},
+        "isolation": {
+            "workspace": "isolated-manual",
+            "workspace_snapshot": True,
+            "verifiers": [v.name for v in verifiers],
+            "trace_custody": trace_custody,
+        },
         **({"answer_key": ak_result} if ak_result is not None else {}),
         **session_metadata(),
     }
     with _Recorder(out_dir, session, suite, on_result=None, replace=replace) as rec:
         rec.add(scenario, [run])
     summary = rec.summary
-    qualification.write(summary, out_dir, answer_key_result=ak_result)
+    _, qual = qualification.write(summary, out_dir, answer_key_result=ak_result)
+    summary["qualification"] = qual
+    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     argument.write(summary, out_dir)
     report.write(summary, out_dir)
     return summary

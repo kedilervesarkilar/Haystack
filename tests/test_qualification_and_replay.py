@@ -383,6 +383,49 @@ class Phase6HardeningChecks(unittest.TestCase):
             self.assertIn("qualification", run_entry)
             self.assertIn("gsn", run_entry)
             self.assertIn("auditTrail", run_entry)
+            self.assertEqual(run_entry["decidedSince"], 0)
+
+            # Verify a real post-summary human decision updates decidedSince and scenario counts.
+            from examples.reqreview.prose import TemplateReader
+            from examples.reqreview.suite import prose_suite
+            from examples.reqreview.targets import careful_prose
+            from haystack_assure.runner import record_decision
+
+            class _DisagreeReader:
+                name = "disagree-reader"
+
+                def read(self, text: str) -> dict[str, object]:
+                    return {
+                        "status": "incomplete",
+                        "findings": [],
+                        "sources": [],
+                        "limitations": ["forced disagreement"],
+                    }
+
+            prose_dir = root / "prose_run"
+            run_suite(
+                careful_prose(),
+                prose_suite(readers=[TemplateReader(), _DisagreeReader()]),
+                reps=1,
+                out_dir=prose_dir,
+                only="nominal",
+            )
+            record_decision(
+                prose_dir / "audit.jsonl",
+                "nominal#1",
+                "status:complete",
+                "passed",
+                by="Safety Lead",
+                reason="Verified prose review explicitly reports Status: complete.",
+            )
+            prose_dash = root / "prose_dash.json"
+            dashboard.write([prose_dir], prose_dash)
+            prose_entry = json.loads(prose_dash.read_text(encoding="utf-8"))["runs"][0]
+            self.assertEqual(prose_entry["decidedSince"], 1)
+            nom = prose_entry["scenarios"][0]
+            status_chk = next(c for c in nom["checks"] if c["id"] == "status:complete")
+            self.assertEqual(status_chk["passed"], 1)
+            self.assertEqual(status_chk["disputed"], 0)
 
 
 if __name__ == "__main__":

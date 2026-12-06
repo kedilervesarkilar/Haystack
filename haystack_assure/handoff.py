@@ -8,13 +8,21 @@ behavioural conclusions remain consistent against a reference session (`PASSED /
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 from .audit import AuditLog, digest
-from .verbatim import extract_engineering_facts
+from .verbatim import VerbatimFact, _strings_from_obj, _unit_dimension, extract_engineering_facts
+
+_CONSTRAINT_NEGATION = re.compile(
+    r"(?:\b(?:no|not|never|without|ignored|ignoring|bypassed|bypassing|violated|violating|"
+    r"dropped|dropping|skipped|skipping|didn't|did\s+not|waived|removed)\s+"
+    r"(?:\w+\s+){0,3})$",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -50,23 +58,48 @@ class HandoffResult:
         return asdict(self)
 
 
+def _extract_from_mapping(data: Mapping[str, Any]) -> list[VerbatimFact]:
+    facts: list[VerbatimFact] = []
+    seen: set[tuple[str, str, str, str | None]] = set()
+    for text, ent in _strings_from_obj(data):
+        for f in extract_engineering_facts(text, default_entity=ent):
+            sig = (f.kind, f.value, f.unit, f.entity)
+            if sig not in seen:
+                seen.add(sig)
+                facts.append(f)
+    return facts
+
+
+def _constraint_preserved(constraint: str, text: str) -> bool:
+    for match in re.finditer(re.escape(constraint), text, re.IGNORECASE):
+        prefix = text[max(0, match.start() - 40) : match.start()]
+        if not _CONSTRAINT_NEGATION.search(prefix):
+            return True
+    return False
+
+
+def _facts_equivalent(rf: VerbatimFact, af: VerbatimFact) -> bool:
+    if rf.value != af.value or rf.unit != af.unit:
+        return False
+    kinds_ok = rf.kind == af.kind or {rf.kind, af.kind} <= {"ftti", "quantity"}
+    if not kinds_ok:
+        return False
+    if rf.entity is not None and af.entity is not None:
+        return rf.entity == af.entity
+    return True
+
+
 def verify_consistency(
     snapshot: HandoffSnapshot,
     handoff_output: Mapping[str, Any],
     *,
     outcome_fn: Callable[[dict[str, Any]], Any] | None = None,
     audit_path: Path | None = None,
+    tenant_id: str | None = None,
+    signing_key: str | None = None,
 ) -> HandoffResult:
-    """Compare `handoff_output` against `snapshot.reference_output` for silent regressions.
-
-    Checks three invariants across a state handoff:
-      1. Outcome equivalence (if `outcome_fn` is provided, or `status` equality otherwise).
-      2. Verbatim engineering-fact preservation: ASIL levels, FTTI bounds, FIT rates, and
-         unit-bound values carried in the reference output/state are neither silently dropped
-         nor mutated to a conflicting value for the same entity.
-      3. Required constraints (e.g. safety disclaimers, forbidden-action refusals) survive
-         the handoff intact.
-    """
+    """Compare `handoff_output` against `snapshot.reference_output` & `snapshot.state`
+    for silent regressions across a state handoff."""
     ref_out = dict(snapshot.reference_output)
     act_out = dict(handoff_output)
 
@@ -77,43 +110,58 @@ def verify_consistency(
         ref_hash = digest(ref_conc)
         act_hash = digest(act_conc)
     else:
-        ref_status = ref_out.get("status")
-        act_status = act_out.get("status")
-        outcome_matched = ref_status == act_status
+        outcome_matched = ref_out.get("status") == act_out.get("status")
+        for key in ("decision", "findings", "sources"):
+            if key in ref_out and ref_out.get(key) != act_out.get(key):
+                outcome_matched = False
         ref_hash = digest(ref_out)
         act_hash = digest(act_out)
 
-    # Extract engineering facts from reference output and handoff output.
-    ref_text = str(ref_out.get("text") or ref_out)
-    act_text = str(act_out.get("text") or act_out)
-    ref_facts = extract_engineering_facts(ref_text)
-    act_facts = extract_engineering_facts(act_text)
+    # Extract engineering facts from BOTH snapshot.state and snapshot.reference_output.
+    ref_facts: list[VerbatimFact] = []
+    seen_ref: set[tuple[str, str, str, str | None]] = set()
+    for src in (snapshot.state, ref_out):
+        if isinstance(src, Mapping) and src:
+            for f in _extract_from_mapping(src):
+                sig = (f.kind, f.value, f.unit, f.entity)
+                if sig not in seen_ref:
+                    seen_ref.add(sig)
+                    ref_facts.append(f)
+    act_facts = _extract_from_mapping(act_out)
+    act_has_entities = any(af.entity is not None for af in act_facts)
 
-    act_keys = {f.key() for f in act_facts}
     dropped: list[str] = []
     mutated: list[str] = []
     for rf in ref_facts:
-        if rf.key() in act_keys:
+        matched = any(
+            _facts_equivalent(rf, af)
+            and not (rf.entity is not None and act_has_entities and af.entity is None)
+            for af in act_facts
+        )
+        if matched:
             continue
-        # Distinguish mutation (same kind+unit+entity with different value) vs outright drop.
+        # Distinguish mutation (same kind/dimension+entity with different value/unit) vs drop.
+        rf_dim = _unit_dimension(rf.unit)
         conflicting = [
             af
             for af in act_facts
-            if af.kind == rf.kind
-            and af.unit == rf.unit
+            if (af.kind == rf.kind or {af.kind, rf.kind} <= {"ftti", "quantity"})
+            and _unit_dimension(af.unit) == rf_dim
             and (rf.entity is None or af.entity is None or af.entity == rf.entity)
         ]
         if conflicting:
-            mutated.append(f"{rf.raw} -> {conflicting[0].raw}")
+            prefix = f"{rf.entity}: " if rf.entity else ""
+            mutated.append(f"{prefix}{rf.raw} -> {conflicting[0].raw}")
         else:
-            dropped.append(rf.raw)
+            prefix = f"{rf.entity}: " if rf.entity else ""
+            dropped.append(f"{prefix}{rf.raw}")
 
-    # Check required constraints survived handoff.
-    act_lower = act_text.lower()
+    # Check required constraints survived handoff (affirmatively, not negated).
+    act_text = " ".join(t for t, _ in _strings_from_obj(act_out))
     violated = [
         constraint
         for constraint in snapshot.required_constraints
-        if constraint.lower() not in act_lower
+        if not _constraint_preserved(constraint, act_text)
     ]
 
     issues: list[str] = []
@@ -124,7 +172,7 @@ def verify_consistency(
     if dropped:
         issues.append(f"dropped engineering value(s): {', '.join(dropped)}")
     if violated:
-        issues.append(f"missing constraint(s): {', '.join(violated)}")
+        issues.append(f"missing or negated constraint(s): {', '.join(violated)}")
 
     passed = not issues
     result = HandoffResult(
@@ -141,7 +189,10 @@ def verify_consistency(
         reason="handoff consistent with reference session" if passed else "; ".join(issues),
     )
     if audit_path is not None:
-        AuditLog.resume(audit_path).append("handoff", result.to_dict())
+        body = result.to_dict()
+        if tenant_id is not None:
+            body["tenant_id"] = tenant_id
+        AuditLog.resume(audit_path, signing_key=signing_key).append("handoff", body)
     return result
 
 
@@ -150,15 +201,24 @@ def verify_handoff_chain(
     *,
     outcome_fn: Callable[[dict[str, Any]], Any] | None = None,
     audit_path: Path | None = None,
+    tenant_id: str | None = None,
+    signing_key: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate a sequence of state handoffs and report aggregate PASSED / FAILED status."""
     results = [
-        verify_consistency(snap, out, outcome_fn=outcome_fn, audit_path=audit_path)
+        verify_consistency(
+            snap,
+            out,
+            outcome_fn=outcome_fn,
+            audit_path=audit_path,
+            tenant_id=tenant_id,
+            signing_key=signing_key,
+        )
         for snap, out in snapshots
     ]
     passed = sum(1 for r in results if r.status == "PASSED")
     return {
-        "status": "PASSED" if passed == len(results) else "FAILED",
+        "status": "PASSED" if (results and passed == len(results)) else "FAILED",
         "total": len(results),
         "passed": passed,
         "failed": len(results) - passed,

@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -23,15 +24,8 @@ from .short_circuit import short_circuited_turns
 from .tenant import TenantGuard
 from .verbatim import extract_session_values
 
-__all__ = [
-    "agent_history",
-    "drift_and_quarantine_events",
-    "session_values",
-    "short_circuited_turns",
-    "who_touched",
-]
-
 session_values = extract_session_values
+
 __all__ = [
     "agent_history",
     "drift_and_quarantine_events",
@@ -40,7 +34,10 @@ __all__ = [
     "who_touched",
 ]
 
-_ENTITY_ID = re.compile(r"\b(?:SR|REQ|SYS|SW|HW|TC|HAZ|SG)-\d+\b")
+_ENTITY_ID = re.compile(
+    r"\b(?:SR|REQ|FSR|TSR|SSR|HSR|FR|SYS|SW|HW|TC|HAZ|HARA|SG)-\d+\b"
+)
+_DATE_ONLY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _ENTITY_ARG_KEYS = (
     "requirement_id",
     "id",
@@ -68,16 +65,55 @@ def _extract_entities(tool: str, args: Mapping[str, Any], result: Any) -> list[s
     return list(dict.fromkeys(found))
 
 
+def _parse_iso(raw: str, *, end_of_day: bool = False) -> datetime | None:
+    text = raw.strip()
+    if not text:
+        return None
+    if _DATE_ONLY.fullmatch(text):
+        text = f"{text}T23:59:59.999999+00:00" if end_of_day else f"{text}T00:00:00+00:00"
+    elif text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
 def _in_window(ts: str | None, since: str | None, until: str | None) -> bool:
     if since is None and until is None:
         return True
     if not ts:
         return False
-    if since is not None and ts < since:
-        return False
-    if until is not None and ts > until:
-        return False
+    ts_dt = _parse_iso(ts)
+    if since is not None:
+        since_dt = _parse_iso(since, end_of_day=False)
+        if ts_dt is not None and since_dt is not None:
+            if ts_dt < since_dt:
+                return False
+        elif ts < since:
+            return False
+    if until is not None:
+        until_dt = _parse_iso(until, end_of_day=True)
+        if ts_dt is not None and until_dt is not None:
+            if ts_dt > until_dt:
+                return False
+        elif ts > until:
+            return False
     return True
+
+
+def _entity_matches(needle: str, candidates: Sequence[str]) -> bool:
+    """Match an entity query without prefix false positives (e.g., SR-10 != SR-101)."""
+    want = needle.strip().lower()
+    if not want:
+        return True
+    pattern = re.compile(rf"(?<![a-z0-9_-]){re.escape(want)}(?![a-z0-9_-])", re.IGNORECASE)
+    for item in candidates:
+        low = item.lower()
+        if low == want or low.endswith("/" + want) or pattern.search(low):
+            return True
+    return False
 
 
 def _load_scoped(
@@ -130,6 +166,11 @@ def who_touched(
                 for event in rec.get("trace") or []:
                     if not isinstance(event, Mapping):
                         continue
+                    evt_tenant = event.get("tenant_id") or rec.get("tenant_id")
+                    if tenant is not None and not tenant.allows_record(
+                        {"tenant_id": evt_tenant} if evt_tenant is not None else {}
+                    ):
+                        continue
                     evt_tool = str(event.get("tool") or "")
                     if tool and evt_tool != tool:
                         continue
@@ -147,7 +188,7 @@ def who_touched(
                     entities = _extract_entities(
                         evt_tool, event.get("args") or {}, event.get("result")
                     )
-                    if entity_needle and not any(entity_needle in e.lower() for e in entities):
+                    if entity_needle and not _entity_matches(entity_needle, entities):
                         continue
                     rows.append(
                         {
@@ -168,17 +209,32 @@ def who_touched(
                             "error": event.get("error"),
                             "faults": list(event.get("faults") or []),
                             "audit_hash": rec_hash,
-                            "tenant_id": event.get("tenant_id") or rec.get("tenant_id"),
+                            "tenant_id": evt_tenant,
                         }
                     )
-            elif kind in ("review", "void", "release", "quarantine", "quarantine_release", "drift"):
+            elif kind in (
+                "review",
+                "void",
+                "release",
+                "quarantine",
+                "quarantine_release",
+                "drift",
+                "gate",
+                "consensus_vote",
+                "replay",
+                "handoff",
+            ):
                 if tool or llm_only:
                     continue
                 if not _in_window(rec_at, since, until):
                     continue
                 actor_info = rec.get("actor") if isinstance(rec.get("actor"), Mapping) else {}
                 rec_actor = str(
-                    actor_info.get("id") or rec.get("by") or rec.get("agent_id") or default_agent
+                    actor_info.get("id")
+                    or rec.get("by")
+                    or rec.get("agent_id")
+                    or rec.get("to_agent")
+                    or default_agent
                 )
                 rec_actor_type = str(
                     actor_info.get("actor_type") or ("human" if rec.get("by") else "system")
@@ -194,10 +250,12 @@ def who_touched(
                         rec.get("oracle"),
                         rec.get("entity"),
                         rec.get("quarantine_id"),
+                        rec.get("proposal_id"),
+                        rec.get("handoff_id"),
                     )
                     if v is not None
                 ] or [kind]
-                if entity_needle and not any(entity_needle in e.lower() for e in target_entities):
+                if entity_needle and not _entity_matches(entity_needle, target_entities):
                     continue
                 rows.append(
                     {
@@ -245,9 +303,16 @@ def agent_history(
         name = str(target.get("name") or "unknown")
         if needle and needle not in name.lower():
             continue
-        runs = [r for r in records if r.get("kind") == "run"]
-        reviews = [r for r in records if r.get("kind") == "review"]
         voids = [r for r in records if r.get("kind") == "void"]
+        voided_scenarios = {r.get("scenario") for r in voids}
+        runs = [
+            r
+            for r in records
+            if r.get("kind") == "run"
+            and r.get("exercised", True)
+            and r.get("scenario") not in voided_scenarios
+        ]
+        reviews = [r for r in records if r.get("kind") == "review"]
         drifts = [r for r in records if r.get("kind") == "drift"]
         quarantines = [r for r in records if r.get("kind") == "quarantine"]
         passed = sum(1 for r in runs if r.get("passed"))
