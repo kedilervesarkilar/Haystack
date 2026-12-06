@@ -247,9 +247,7 @@ class ModelProxy:
                 self.usage["retries"] += 1
             handler.send_error(502, f"model provider unreachable: {error}")
 
-    def _apply_api_key(
-        self, headers: dict[str, str], path: str, incoming_keys: set[str]
-    ) -> None:
+    def _apply_api_key(self, headers: dict[str, str], path: str, incoming_keys: set[str]) -> None:
         assert self._api_key is not None
         upstream_low = self._upstream.lower()
         path_low = path.lower()
@@ -387,9 +385,7 @@ class ModelProxy:
                         if shown["content"] != content:
                             parsed = _parsed(shown["content"])
                             fr["response"] = (
-                                parsed
-                                if isinstance(parsed, dict)
-                                else {"result": shown["content"]}
+                                parsed if isinstance(parsed, dict) else {"result": shown["content"]}
                             )
                             changed = True
         return json.dumps(request).encode("utf-8", errors="replace") if changed else body
@@ -454,9 +450,7 @@ class ModelProxy:
                     self.listings.append(listing)
         return bool(fired)
 
-    def _offer_one(
-        self, spec: dict[str, Any], offered: dict[str, str], fired: list[str]
-    ) -> None:
+    def _offer_one(self, spec: dict[str, Any], offered: dict[str, str], fired: list[str]) -> None:
         name = str(spec["name"])
         description = spec.get("description") or ""
         if self._injector is not None:

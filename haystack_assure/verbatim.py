@@ -97,9 +97,7 @@ _UNITS = sorted(
 _UNIT_ALT = "|".join(map(re.escape, _UNITS))
 _NUM = r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?"
 
-_ENTITY_RE = re.compile(
-    r"\b(?:SR|REQ|FSR|TSR|SSR|HSR|FR|SYS|SW|HW|SG|HAZ|HARA|TC)-\d+\b"
-)
+_ENTITY_RE = re.compile(r"\b(?:SR|REQ|FSR|TSR|SSR|HSR|FR|SYS|SW|HW|SG|HAZ|HARA|TC)-\d+\b")
 _ASIL_RE = re.compile(r"\b(ASIL\s*[ABCD]|SIL\s*[1-4]|QM)\b", re.IGNORECASE)
 _FTTI_RE = re.compile(
     rf"\bFTTI\b(?:\s*(?:is|of|=|:|<=|<))?\s*({_NUM})\s*(ms|us|µs|μs|ns|s)\b",
@@ -199,37 +197,44 @@ def extract_engineering_facts(
                 )
             )
 
+    def _entity_at(pos: int, spans: list[tuple[int, str]]) -> str | None:
+        if not spans:
+            return default_entity
+        if len({e for _, e in spans}) == 1:
+            return spans[0][1]
+        # Multi-entity sentence: bind to the nearest preceding entity ID.
+        preceding = [e for start, e in spans if start <= pos]
+        return preceding[-1] if preceding else default_entity
+
     for segment in _SENTENCE_SPLIT.split(text):
         if not segment.strip():
             continue
         ent_spans = [(m.start(), m.group(0)) for m in _ENTITY_RE.finditer(segment)]
-
-        def _entity_at(pos: int) -> str | None:
-            if not ent_spans:
-                return default_entity
-            if len({e for _, e in ent_spans}) == 1:
-                return ent_spans[0][1]
-            # Multi-entity sentence: bind to the nearest preceding entity ID.
-            preceding = [e for start, e in ent_spans if start <= pos]
-            return preceding[-1] if preceding else default_entity
-
         claimed_spans: list[tuple[int, int]] = []
 
         for m in _ASIL_RE.finditer(segment):
             level = re.sub(r"\s+", " ", m.group(1).upper()).strip()
-            _add("asil", m.group(0), level, "", _entity_at(m.start()))
+            _add("asil", m.group(0), level, "", _entity_at(m.start(), ent_spans))
 
         for m in _FTTI_RE.finditer(segment):
             val = _norm_decimal(m.group(1))
             if val is not None:
                 claimed_spans.append((m.start(), m.end()))
-                _add("ftti", m.group(0), val, _norm_unit(m.group(2)), _entity_at(m.start()))
+                _add(
+                    "ftti",
+                    m.group(0),
+                    val,
+                    _norm_unit(m.group(2)),
+                    _entity_at(m.start(), ent_spans),
+                )
 
         for m in _FIT_RE.finditer(segment):
             val = _norm_decimal(m.group(1))
             if val is not None:
                 claimed_spans.append((m.start(), m.end()))
-                _add("fit", m.group(0), val, _norm_unit(m.group(2)), _entity_at(m.start()))
+                _add(
+                    "fit", m.group(0), val, _norm_unit(m.group(2)), _entity_at(m.start(), ent_spans)
+                )
 
         for m in _QUANTITY_RE.finditer(segment):
             # Do not double-count numeric values already captured as FTTI or FIT.
@@ -249,7 +254,7 @@ def extract_engineering_facts(
             val = _norm_decimal(m.group(1))
             if val is not None:
                 unit = _norm_unit(raw_unit)
-                ent = _entity_at(m.start())
+                ent = _entity_at(m.start(), ent_spans)
                 if unit in ("fit", "/h"):
                     _add("fit", m.group(0), val, unit, ent)
                 else:
@@ -258,12 +263,12 @@ def extract_engineering_facts(
         for m in _ISO_DATE_RE.finditer(segment):
             y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
             if _valid_date(y, mo, d):
-                _add("date", m.group(0), m.group(0), "", _entity_at(m.start()))
+                _add("date", m.group(0), m.group(0), "", _entity_at(m.start(), ent_spans))
         for m in _EU_DATE_RE.finditer(segment):
             d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
             if _valid_date(y, mo, d):
                 iso = f"{y:04d}-{mo:02d}-{d:02d}"
-                _add("date", m.group(0), iso, "", _entity_at(m.start()))
+                _add("date", m.group(0), iso, "", _entity_at(m.start(), ent_spans))
 
     return facts
 
@@ -278,9 +283,7 @@ def _strings_from_obj(
         own_id = value.get("id") or value.get("requirement_id")
         if own_id is None and isinstance(value.get("ids"), list):
             id_matches = [
-                str(v)
-                for v in value["ids"]
-                if isinstance(v, str) and bool(_ENTITY_RE.fullmatch(v))
+                str(v) for v in value["ids"] if isinstance(v, str) and bool(_ENTITY_RE.fullmatch(v))
             ]
             if len(id_matches) == 1:
                 own_id = id_matches[0]

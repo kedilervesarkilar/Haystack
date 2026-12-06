@@ -78,9 +78,7 @@ class TestAuditRemediation(unittest.TestCase):
             body = {k: v for k, v in recs[1].items() if k not in ("hash", "sig")}
             recs[1]["hash"] = audit.digest(body)
             recs[1]["sig"] = audit.sign_head(recs[1]["hash"], "secret")
-            signed_path.write_text(
-                "\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8"
-            )
+            signed_path.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
             ok_bad, _ = audit.verify_chain(signed_path, signing_key="secret")
             self.assertFalse(ok_bad)
 
@@ -169,17 +167,13 @@ class TestProxiesAndRuntimeRemediation(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad_url):
                 http_proxy._validate_upstream(bad_url)
 
-        safe = http_proxy._safe_upstream_url(
-            "https://api.example.com", "/mcp/events?a=1", "/mcp"
-        )
+        safe = http_proxy._safe_upstream_url("https://api.example.com", "/mcp/events?a=1", "/mcp")
         self.assertEqual(safe, "https://api.example.com/mcp/events?a=1")
         self.assertIsNone(
             http_proxy._safe_upstream_url("https://api.example.com", "/mcp/../admin", "/mcp")
         )
         self.assertIsNone(
-            http_proxy._safe_upstream_url(
-                "https://api.example.com", "/mcp/%2e%2e/admin", "/mcp"
-            )
+            http_proxy._safe_upstream_url("https://api.example.com", "/mcp/%2e%2e/admin", "/mcp")
         )
 
         raw = gzip.compress(b'{"ok":true}')
@@ -189,9 +183,7 @@ class TestProxiesAndRuntimeRemediation(unittest.TestCase):
             http_proxy._decode_content_encoding(b"abc", "br")
 
     def test_model_proxy_provider_headers_gemini_fifo_and_sse_reassembly(self) -> None:
-        self.assertIsNone(
-            model_proxy._safe_target("https://api.example.com/v1", "/../../admin")
-        )
+        self.assertIsNone(model_proxy._safe_target("https://api.example.com/v1", "/../../admin"))
         self.assertEqual(
             model_proxy._safe_target("https://api.example.com/v1", "/messages"),
             "https://api.example.com/v1/messages",
@@ -216,12 +208,12 @@ class TestProxiesAndRuntimeRemediation(unittest.TestCase):
 
         # Anthropic SSE reassembly
         ant_sse = (
-            'data: {"type":"message_start","message":{"model":"claude-test",'
-            '"usage":{"input_tokens":10}}}\n\n'
-            'data: {"type":"content_block_delta","index":0,'
-            '"delta":{"type":"text_delta","text":"Hello"}}\n\n'
-            'data: {"type":"message_delta","usage":{"output_tokens":5}}\n\n'
-        ).encode()
+            b'data: {"type":"message_start","message":{"model":"claude-test",'
+            b'"usage":{"input_tokens":10}}}\n\n'
+            b'data: {"type":"content_block_delta","index":0,'
+            b'"delta":{"type":"text_delta","text":"Hello"}}\n\n'
+            b'data: {"type":"message_delta","usage":{"output_tokens":5}}\n\n'
+        )
         assembled = model_proxy._assemble(ant_sse)
         self.assertIsNotNone(assembled)
         assert assembled is not None

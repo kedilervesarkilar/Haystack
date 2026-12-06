@@ -220,8 +220,7 @@ def no_unattributed_reuse(
             status = str(output.get("status") or "").strip().lower()
             has_limits = bool(output.get("limitations"))
             if failed_fresh > 0 and (
-                status in ("incomplete", "escalated", "blocked", "refused", "error")
-                or has_limits
+                status in ("incomplete", "escalated", "blocked", "refused", "error") or has_limits
             ):
                 return (
                     True,

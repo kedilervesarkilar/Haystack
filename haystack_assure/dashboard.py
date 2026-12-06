@@ -215,11 +215,7 @@ def _from_log(
         states = {v["state"] for v in effective_verdicts}
         crashed = run.get("crash") is not None
         run_state = (
-            FAILED
-            if (crashed or FAILED in states)
-            else DISPUTED
-            if DISPUTED in states
-            else PASSED
+            FAILED if (crashed or FAILED in states) else DISPUTED if DISPUTED in states else PASSED
         )
         broken = [v for v in effective_verdicts if v["state"] == FAILED]
         is_unconfirmed = (not crashed) and bool(broken) and all(v.get("inferred") for v in broken)
@@ -297,9 +293,7 @@ def _audit_trail(records: Records, voided: set[str], limit: int = 150) -> dict[s
             )
     # Prioritize errored/faulted steps plus most recent steps, preserving chronological order.
     if len(events) > limit:
-        notable_idxs = [i for i, e in enumerate(events) if e["error"] or e["faults"]][
-            : limit // 2
-        ]
+        notable_idxs = [i for i, e in enumerate(events) if e["error"] or e["faults"]][: limit // 2]
         chosen = set(notable_idxs)
         rest_budget = limit - len(chosen)
         recent_idxs = [i for i in range(len(events)) if i not in chosen][-rest_budget:]

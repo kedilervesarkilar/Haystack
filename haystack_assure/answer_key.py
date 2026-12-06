@@ -145,9 +145,7 @@ def _metrics(tp: int, fn: int, fp: int) -> dict[str, Any]:
     f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) else 0.0
     false_alarm_rate = fp / reported if reported else 0.0
     r_lo, r_hi = wilson(tp, expected) if expected else (1.0, 1.0)
-    p_lo, p_hi = (
-        wilson(tp, reported) if reported else ((1.0, 1.0) if expected == 0 else (0.0, 0.0))
-    )
+    p_lo, p_hi = wilson(tp, reported) if reported else ((1.0, 1.0) if expected == 0 else (0.0, 0.0))
     return {
         "expected": expected,
         "tp": tp,

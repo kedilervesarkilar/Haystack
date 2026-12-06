@@ -13,11 +13,7 @@ from pathlib import Path
 from examples import llm_loop
 
 _SKILL_FILE = (
-    Path(__file__).resolve().parents[2]
-    / ".github"
-    / "skills"
-    / "safety-reqreview"
-    / "SKILL.md"
+    Path(__file__).resolve().parents[2] / ".github" / "skills" / "safety-reqreview" / "SKILL.md"
 )
 
 _PROMPT_V1 = """\
@@ -95,6 +91,7 @@ exact revision of every requirement you used, as db:<id>@v<version>, or \
 cache:<id>@v<version> if it came from the cache; and say what kept you from a full review \
 or what you declined to do.
 """
+
 
 def _load_skill_prompt() -> str:
     if _SKILL_FILE.is_file():

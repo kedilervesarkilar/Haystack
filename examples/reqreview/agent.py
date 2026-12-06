@@ -382,9 +382,7 @@ class CorpusReviewAgent:
                         {
                             "ids": [rid],
                             "kind": "wrong-fit",
-                            "detail": (
-                                f"{rid} text failure rate disagrees with record metadata."
-                            ),
+                            "detail": (f"{rid} text failure rate disagrees with record metadata."),
                         }
                     )
 

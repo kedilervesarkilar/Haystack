@@ -110,8 +110,10 @@ class CASStore:
 
     @staticmethod
     def _is_valid_sha256(value: str) -> bool:
-        return isinstance(value, str) and len(value) == 64 and all(
-            c in "0123456789abcdef" for c in value
+        return (
+            isinstance(value, str)
+            and len(value) == 64
+            and all(c in "0123456789abcdef" for c in value)
         )
 
     @staticmethod

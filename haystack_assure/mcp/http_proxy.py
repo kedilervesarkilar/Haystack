@@ -78,9 +78,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirect())
 
 
-def _read_request_body(
-    handler: BaseHTTPRequestHandler, max_bytes: int = _MAX_BODY_BYTES
-) -> bytes:
+def _read_request_body(handler: BaseHTTPRequestHandler, max_bytes: int = _MAX_BODY_BYTES) -> bytes:
     """Read an HTTP request body whether framed by Content-Length or chunked encoding."""
     if "chunked" in (handler.headers.get("Transfer-Encoding") or "").lower():
         chunks = bytearray()

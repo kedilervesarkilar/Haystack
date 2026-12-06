@@ -417,9 +417,7 @@ def _remember(
             "tenant_id",
         }
         return [
-            {k: v for k, v in e.items() if k not in volatile}
-            if isinstance(e, dict)
-            else e
+            {k: v for k, v in e.items() if k not in volatile} if isinstance(e, dict) else e
             for e in raw_events
         ]
 

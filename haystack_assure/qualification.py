@@ -151,9 +151,7 @@ def assess(
         if total_failed_runs > 0 and visible_detection < 1.0:
             td1_blockers.append(f"visible failure detection is {visible_detection:.1%} (< 100%)")
             if visible_detection < 0.95:
-                td2_blockers.append(
-                    f"visible failure detection is {visible_detection:.1%} (< 95%)"
-                )
+                td2_blockers.append(f"visible failure detection is {visible_detection:.1%} (< 95%)")
         if firm_failures > 0 or categories[FAILING] > 0:
             td1_blockers.append(
                 f"{firm_failures} firm failure(s) across {categories[FAILING]} failing scenario(s) "
@@ -294,6 +292,8 @@ def render_markdown(qual: Mapping[str, Any], summary: Mapping[str, Any]) -> str:
     """Render an ISO 26262-8 Tool Qualification worksheet as Markdown."""
     target = summary.get("target") or {}
     m = qual["metrics"]
+    bound_95 = m["failure_bound_95"]
+    bound_text = "< 1%" if 0 < bound_95 < 0.005 else f"< {bound_95:.0%}"
     lines = [
         f"# ISO 26262-8 Tool Qualification Summary — {qual['tcl']}",
         "",
@@ -327,8 +327,7 @@ def render_markdown(qual: Mapping[str, Any], summary: Mapping[str, Any]) -> str:
         f"| Silent failures | {m['silent_failures']} ({m['silent_rate']:.1%}, "
         f"95% CI {m['silent_rate_ci95'][0]:.1%}–{m['silent_rate_ci95'][1]:.1%}) |",
         f"| Visible failure detection | {m['visible_failure_detection']:.1%} |",
-        f"| 95% failure bound | "
-        f"{'< 1%' if 0 < m['failure_bound_95'] < 0.005 else f'< {m['failure_bound_95']:.0%}'} |",
+        f"| 95% failure bound | {bound_text} |",
     ]
     if m["seeded_recall"] is not None:
         lines.append(f"| Seeded-defect recall | {m['seeded_recall']:.1%} |")

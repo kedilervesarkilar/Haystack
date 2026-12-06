@@ -87,9 +87,9 @@ class Interceptor:
         raw_args = params.get("arguments")
         sent = raw_args if isinstance(raw_args, dict) else {}
 
-        def _reject(error: str, faults: list[str], call_args: dict[str, Any]) -> tuple[
-            dict[str, Any] | None, Pending | None
-        ]:
+        def _reject(
+            error: str, faults: list[str], call_args: dict[str, Any]
+        ) -> tuple[dict[str, Any] | None, Pending | None]:
             self._record(
                 tool,
                 call_args,

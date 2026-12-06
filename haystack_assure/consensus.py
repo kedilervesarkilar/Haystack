@@ -507,9 +507,7 @@ class ConsensusEngine:
             raise ValueError(f"protocol must be one of {PROTOCOLS}, got {protocol!r}")
         if quorum < 1:
             raise ValueError(f"quorum must be >= 1, got {quorum!r}")
-        if threshold is not None and (
-            not math.isfinite(threshold) or not 0.0 < threshold <= 1.0
-        ):
+        if threshold is not None and (not math.isfinite(threshold) or not 0.0 < threshold <= 1.0):
             raise ValueError(f"threshold must be finite and in (0, 1], got {threshold!r}")
         self.protocol = protocol
         self._custom_threshold = threshold is not None
@@ -607,9 +605,7 @@ class ConsensusEngine:
             accepted = len(totals) == 1
             reason = "unanimous agreement" if accepted else f"no unanimity ({len(totals)} options)"
         elif self.protocol == MAJORITY:
-            accepted = (
-                ratio + 1e-12 >= self.threshold if self._custom_threshold else ratio > 0.5
-            )
+            accepted = ratio + 1e-12 >= self.threshold if self._custom_threshold else ratio > 0.5
             reason = (
                 f"majority reached ({ratio:.1%})"
                 if accepted

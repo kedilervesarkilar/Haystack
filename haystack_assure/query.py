@@ -34,9 +34,7 @@ __all__ = [
     "who_touched",
 ]
 
-_ENTITY_ID = re.compile(
-    r"\b(?:SR|REQ|FSR|TSR|SSR|HSR|FR|SYS|SW|HW|TC|HAZ|HARA|SG)-\d+\b"
-)
+_ENTITY_ID = re.compile(r"\b(?:SR|REQ|FSR|TSR|SSR|HSR|FR|SYS|SW|HW|TC|HAZ|HARA|SG)-\d+\b")
 _DATE_ONLY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _ENTITY_ARG_KEYS = (
     "requirement_id",

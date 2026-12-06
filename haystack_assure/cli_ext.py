@@ -283,9 +283,7 @@ def _query(args: argparse.Namespace) -> int:
 def _score(args: argparse.Namespace, load_fn: Callable[[str], Any]) -> int:
     key = _load_answer_key(args.key, load_fn)
     guard = (
-        TenantGuard(args.tenant, strict_untagged=True)
-        if getattr(args, "tenant", None)
-        else None
+        TenantGuard(args.tenant, strict_untagged=True) if getattr(args, "tenant", None) else None
     )
     if args.source.suffix.lower() == ".jsonl":
         result = answer_key.score_audit(key, args.source, scenario=args.scenario, tenant=guard)
