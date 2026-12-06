@@ -8,7 +8,8 @@ blocked):
      `.vscode/mcp.json` using VS Code's `"servers"` schema, applies scenario workspace
      faults, captures a CAS pre-run snapshot, and writes `PROMPT.md` + `manifest.json`.
   2. The engineer opens the prepared workspace in VS Code, runs the skill in Copilot Chat,
-     and saves the agent's answer to `answer.json` (or `answer.txt` for prose).
+     and saves the agent's answer to `answer.json` (or `answer.txt` for prose, which only
+     a suite with readers can judge).
   3. `judge_manual_run(...)` computes the post-run workspace diff, runs independent
      verifiers (if configured), judges the saved answer against the suite (and optional
      `AnswerKey`), and writes verified `audit.jsonl`, `summary.json`, `report.html`,
@@ -17,9 +18,12 @@ blocked):
 
 from __future__ import annotations
 
+import hashlib
 import json
 import platform
+import re
 import shutil
+import sys
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -28,6 +32,7 @@ from typing import Any
 from . import __version__, argument, qualification, report
 from .answer_key import AnswerKey, score_review
 from .audit import digest, session_metadata
+from .faults import WORKSPACE
 from .mcp import proxy_command
 from .replay import CASStore, IntegrityError
 from .runner import _Recorder, _suite_identity, judge
@@ -68,6 +73,28 @@ def write_vscode_mcp_config(
     return config_path
 
 
+# Stands for the Python running Haystack in a servers file's command or arguments, so that
+# the server VS Code starts runs where Haystack and the examples can be imported.
+PYTHON_PLACEHOLDER = "{python}"
+_FENCED_JSON = re.compile(r"```(?:json)?[ \t]*\n(.*?)\n[ \t]*```", re.DOTALL | re.IGNORECASE)
+
+
+def tools_needed(suite: Suite, scenario: Scenario) -> list[str]:
+    """The MCP tools a run of `scenario` is judged on: those its faults are aimed at and
+    those the mandate requires, orders or ends with. Empty when the run is judged on the
+    workspace and the answer alone."""
+    mandate = suite.mandate
+    tools = {fault.tool for fault in scenario.faults if fault.tool != WORKSPACE}
+    tools |= set(mandate.required) | {tool for pair in mandate.order for tool in pair}
+    if mandate.final:
+        tools.add(mandate.final)
+    return sorted(tools)
+
+
+def _with_python(value: Any) -> str:
+    return str(value).replace(PYTHON_PLACEHOLDER, sys.executable)
+
+
 def prepare_workspace(
     template: Path,
     scenario: Scenario,
@@ -77,11 +104,26 @@ def prepare_workspace(
     servers: Mapping[str, Mapping[str, Any]] | None = None,
     skill_path: Path | None = None,
     wrap_servers: bool = True,
+    suite: Suite | None = None,
 ) -> dict[str, Any]:
-    """Prepare a faulty workspace + `.vscode/mcp.json` + CAS snapshot for manual IDE testing."""
+    """Prepare a faulty workspace + `.vscode/mcp.json` + CAS snapshot for manual IDE testing.
+
+    Given the `suite`, a scenario judged on tool calls is refused unless a stdio server is
+    given for the proxy to record them. Every trace file starts empty.
+    """
     if skill_path is not None and not skill_path.is_file():
         raise FileNotFoundError(f"skill file not found: {skill_path}")
+    needed = tools_needed(suite, scenario) if suite is not None else []
+    recorded = wrap_servers and any("url" not in spec for spec in (servers or {}).values())
+    if needed and not recorded:
+        raise ValueError(
+            f"scenario {scenario.id!r} is judged on calls to MCP tools ({', '.join(needed)}), "
+            "and they are recorded only through a stdio server given with --servers, which "
+            "the proxy wraps. Give one, for example examples/reqreview/manual_servers.json, "
+            "or use a suite judged on files, such as examples.reqreview.suite:COPILOT_SUITE."
+        )
 
+    dest_dir = dest_dir.resolve()  # VS Code starts the servers from the workspace folder
     dest_dir.mkdir(parents=True, exist_ok=True)
     ws = dest_dir / "workspace"
     if ws.exists():
@@ -103,13 +145,16 @@ def prepare_workspace(
             plan_path.write_text(
                 json.dumps([f.to_dict() for f in scenario.faults], indent=2), encoding="utf-8"
             )
+        else:
+            plan_path.unlink(missing_ok=True)  # a plan left by an earlier preparation
         for name, spec in servers.items():
             if "url" in spec or not wrap_servers:
                 configured[name] = dict(spec)
                 continue
             trace_file = dest_dir / f"{name}.trace.jsonl"
+            trace_file.write_bytes(b"")  # this run's calls only, never an earlier run's
             trace_files.append(str(trace_file))
-            raw_cmd = [str(spec["command"]), *[str(a) for a in (spec.get("args") or [])]]
+            raw_cmd = [_with_python(spec["command"]), *map(_with_python, spec.get("args") or [])]
             wrapped = proxy_command(
                 raw_cmd,
                 trace_file,
@@ -135,7 +180,8 @@ def prepare_workspace(
         f"{scenario.task or task}\n\n"
         f"## After Running\n\n"
         f"Save the assistant's final answer as `{dest_dir / 'answer.json'}` "
-        f"(or `answer.txt` for prose) and run `haystack manual judge`.\n"
+        f"(or `answer.txt` for prose, if the suite has readers) and run "
+        f"`haystack manual judge`.\n"
     )
     (dest_dir / "PROMPT.md").write_text(prompt_text, encoding="utf-8")
 
@@ -147,6 +193,13 @@ def prepare_workspace(
         "applied_faults": applied,
         "pre_cas_snapshot": pre_cas_hash,
         "trace_files": trace_files,
+        "tools_needed": needed,
+        **({"suite": suite.name} if suite is not None else {}),
+        **(
+            {"skill": {"name": skill_path.name, "sha256": _file_digest(skill_path)}}
+            if skill_path is not None
+            else {}
+        ),
         "before_snapshot": {
             rel: {
                 "sha256": info["sha256"],
@@ -181,11 +234,14 @@ def judge_manual_run(
         raise ValueError(f"scenario {manifest['scenario_id']!r} not found in suite {suite.name!r}")
 
     raw_answer = answer_path.read_text(encoding="utf-8").strip()
-    try:
-        parsed = json.loads(raw_answer)
-        output = parsed if isinstance(parsed, dict) else {"text": raw_answer}
-    except ValueError:
-        output = {"text": raw_answer}
+    structured = parse_answer(raw_answer)
+    if structured is None and not suite.readers:
+        raise ValueError(
+            f"{answer_path} is not a JSON answer, and suite {suite.name!r} has no readers to "
+            "turn prose into findings: judged as text, every finding would count as missed. "
+            "Save the answer the skill emits as JSON (one ```json block is accepted)."
+        )
+    output = structured if structured is not None else {"text": raw_answer}
 
     ws = Path(manifest["workspace"])
     after_snap = snapshot_workspace(ws)
@@ -233,6 +289,12 @@ def judge_manual_run(
         tpath = Path(recorded_trace)
         if tpath.is_file() and tpath not in trace_sources:
             trace_sources.append(tpath)
+    needed = tools_needed(suite, scenario)
+    if needed and not trace_sources:
+        raise ValueError(
+            f"scenario {scenario.id!r} is judged on calls to MCP tools ({', '.join(needed)}), "
+            "and no proxy trace was recorded: prepare it with --servers, or give --trace"
+        )
     crash: str | None = None
     if trace_sources:
         trace, unreadable = read_traces(trace_sources)
@@ -270,10 +332,31 @@ def judge_manual_run(
     }
     with _Recorder(out_dir, session, suite, on_result=None, replace=replace) as rec:
         rec.add(scenario, [run])
+    # The summary is bound to the log as the recorder wrote it, and its qualification
+    # already counts the answer key, which the session holds: nothing is added to it here.
     summary = rec.summary
-    _, qual = qualification.write(summary, out_dir, answer_key_result=ak_result)
-    summary["qualification"] = qual
-    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    qualification.write(summary, out_dir)
     argument.write(summary, out_dir)
     report.write(summary, out_dir)
     return summary
+
+
+def parse_answer(text: str) -> dict[str, Any] | None:
+    """The answer as a JSON object: the whole text, or the one fenced JSON block in it.
+    None when it is prose."""
+    candidates = [text.strip()]
+    blocks = _FENCED_JSON.findall(text)
+    if len(blocks) == 1:
+        candidates.append(blocks[0].strip())
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
+def _file_digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()

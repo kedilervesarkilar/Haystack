@@ -13,32 +13,78 @@ from pathlib import Path
 from typing import IO, Any
 
 PROTOCOL_VERSION = "2025-06-18"
-_NODE_SHIM = re.compile(r'"%~dp0\\([^"]+)"')
+# A Node script named relative to the shim's own folder, in every form npm has written:
+# `"%~dp0\pkg\cli.js"` (old shims), `"%dp0%\node_modules\pkg\cli.js"` (cmd-shim today)
+# and `SET "NPX_CLI_JS=%~dp0\node_modules\npm\bin\npx-cli.js"` (npm's own npm/npx.cmd).
+_SHIM_SCRIPT = re.compile(
+    r"%~?dp0%?[\\/]([^\"\r\n%*]+?\.(?:cjs|mjs|js))(?=[\"\s]|$)", re.IGNORECASE | re.MULTILINE
+)
+# What cmd.exe acts on in a command line, inside quotes or not.
+_CMD_SPECIAL = frozenset('"%&|<>^\r\n')
 
 
-def _resolve_spawn_command(command: Sequence[str]) -> list[str]:
-    """Resolve launcher through PATH and unwrap Windows npm .cmd shims to node.exe directly."""
+def unwrap_cmd_shim(shim: Path) -> list[str] | None:
+    """`[node, script]` for a Windows npm `.cmd` launcher of a Node script, or None.
+
+    Running the script with node directly keeps cmd.exe, which would parse the arguments
+    a second time, out of the way.
+    """
+    try:
+        text = shim.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    candidates = [shim.parent / Path(rel.replace("\\", "/")) for rel in _SHIM_SCRIPT.findall(text)]
+    existing = [path for path in candidates if path.is_file()]
+    # npm.cmd and npx.cmd also name a helper that only finds npm's prefix.
+    script = next(
+        (path for path in reversed(existing) if "prefix" not in path.name.lower()),
+        existing[-1] if existing else None,
+    )
+    if script is None:
+        return None
+    sibling = shim.parent / "node.exe"
+    node = str(sibling) if sibling.is_file() else shutil.which("node")
+    if not node:
+        return None
+    return [node, str(script.resolve())]
+
+
+def cmd_safe_args(launcher: str, args: Sequence[str]) -> list[str]:
+    """`args` unchanged if cmd.exe can be given them as they are; otherwise refuse.
+
+    A batch file is run by cmd.exe, which expands `%NAME%` and acts on `&`, `|`, `<`,
+    `>` and `^` however the argument is quoted. No escaping makes every argument safe,
+    so an argument that holds one of these is refused rather than passed on altered.
+    """
+    for arg in args:
+        special = sorted(_CMD_SPECIAL & set(arg))
+        if special:
+            raise ValueError(
+                f"cannot pass the argument {arg!r} to {launcher} safely: cmd.exe would "
+                f"interpret {''.join(special)!r}. Start the program without its .cmd launcher."
+            )
+    return list(args)
+
+
+def resolve_command(command: Sequence[str]) -> list[str]:
+    """The command to start, with a Windows `.cmd`/`.bat` launcher resolved: unwrapped
+    to node for an npm launcher, and otherwise run only with arguments cmd.exe leaves alone."""
+    if not command:
+        return []
     executable = shutil.which(command[0]) or command[0]
     args = list(command[1:])
     if os.name == "nt" and executable.lower().endswith((".cmd", ".bat")):
-        shim = Path(executable)
-        try:
-            text = shim.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            text = ""
-        match = _NODE_SHIM.search(text)
-        node = shutil.which("node")
-        if match and node:
-            script = shim.parent / match.group(1)
-            if script.is_file():
-                return [node, str(script), *args]
+        unwrapped = unwrap_cmd_shim(Path(executable))
+        if unwrapped is not None:
+            return [*unwrapped, *args]
+        return [executable, *cmd_safe_args(executable, args)]
     return [executable, *args]
 
 
 def spawn(command: Sequence[str], env: Mapping[str, str] | None = None) -> subprocess.Popen:
     """Start a stdio MCP process. Its stderr is left attached so its logs stay visible."""
     return subprocess.Popen(
-        _resolve_spawn_command(command),
+        resolve_command(command),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         env=dict(env) if env is not None else None,

@@ -1,11 +1,8 @@
 """MCP Assurance Server: exposes Haystack's audit, firewall, and quarantine tools via MCP.
 
-Addresses Concept PDF p. 3:
-  "Integration in Copilot-Umgebungen ist über die mitgelieferten MCP-Tools
-   (Suche, Audit, Löschen, Quarantäne) denkbar."
-
-Every tool call is constructively enforced through an optional `TenantGuard` so
-multi-tenant separation holds even when Copilot or IDE agents query Haystack directly.
+The tools (search, audit verification, voiding, firewall scan and quarantine) let an IDE
+or Copilot agent use Haystack's evidence directly. Every tool call goes through an
+optional `TenantGuard`, so tenant separation holds for these callers too.
 """
 
 from __future__ import annotations
@@ -30,17 +27,22 @@ def make_assurance_tools(
     tenant: TenantGuard | None = None,
     firewall: SemanticFirewall | None = None,
     allow_mutations: bool = True,
+    signing_key: str | None = None,
 ) -> dict[str, Any]:
     """Build MCP-ready tool callables over `audit_root` and `quarantine_path`.
 
     When `allow_mutations=False` (recommended for untrusted agent-facing MCP sessions),
     mutating decision/void tools (`quarantine_decide`, `void_scenario`) are omitted so an
     AI agent cannot approve its own quarantined inputs or void its own failed runs.
+
+    `signing_key` signs what the mutating tools append and verifies signed logs. Without
+    it the key is read from HAYSTACK_AUDIT_SIGNING_KEY; on a signed log with no key there,
+    `void_scenario` and `quarantine_decide` raise rather than append an unsigned record.
     """
     root = audit_root.resolve()
     base_dir = root.parent if root.is_file() else root
     qpath = quarantine_path or (base_dir / "quarantine.jsonl")
-    qstore = QuarantineStore(qpath)
+    qstore = QuarantineStore(qpath, signing_key=signing_key)
     fw = firewall or SemanticFirewall()
 
     def _audit_files(log: str | None = None) -> list[Path]:
@@ -59,7 +61,7 @@ def make_assurance_tools(
         """Enforce tenant ownership on an audit log before reading metadata or mutating it."""
         if tenant is None:
             return
-        records = read_verified_log(path)
+        records = read_verified_log(path, signing_key=signing_key)
         session = next((r for r in records if r.get("kind") == "session"), {})
         session_tenant = session.get("tenant_id")
         if session_tenant is not None:
@@ -110,7 +112,7 @@ def make_assurance_tools(
         if not files:
             return {"ok": False, "detail": f"audit log not found: {log!r}"}
         _check_log_tenant(files[0], operation="verify audit")
-        ok, detail = verify_chain(files[0])
+        ok, detail = verify_chain(files[0], signing_key=signing_key)
         return {"ok": ok, "detail": detail}
 
     def firewall_scan(
@@ -119,7 +121,8 @@ def make_assurance_tools(
         entity: str | None = None,
         quarantine_on_flag: bool = True,
     ) -> dict[str, Any]:
-        """Inspect untrusted text through the semantic firewall and quarantine if flagged."""
+        """Inspect untrusted text with the boundary firewall (lexical TF-IDF similarity and
+        anchors) and quarantine it if flagged."""
         verdict = fw.inspect(text)
         out: dict[str, Any] = verdict.to_dict()
         # In read-only/untrusted agent mode (allow_mutations=False), flagged payloads are
@@ -162,7 +165,9 @@ def make_assurance_tools(
         if not files:
             raise ValueError(f"audit log not found: {log!r}")
         _check_log_tenant(files[0], operation="void scenario")
-        rec = void_runs(files[0], scenario, by, reason, actor_type="mcp-operator")
+        rec = void_runs(
+            files[0], scenario, by, reason, actor_type="mcp-operator", signing_key=signing_key
+        )
         return {"voided": scenario, "hash": rec["hash"], "runs": rec["runs"]}
 
     def get_drift_events(log: str | None = None) -> dict[str, Any]:

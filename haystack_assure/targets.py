@@ -7,11 +7,11 @@ tools over MCP; the proxy is placed in front of those tools for the duration of 
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
 import secrets
-import shutil
 import signal
 import subprocess
 import sys
@@ -30,7 +30,8 @@ from .environment import Environment
 from .faults import Fault, FaultNotApplicable
 from .mcp import proxy_command
 from .mcp.http_proxy import HttpProxy
-from .mcp.intercept import Interceptor
+from .mcp.intercept import AGENT_STOPPED, Interceptor
+from .mcp.wire import resolve_command
 from .model_proxy import ModelProxy
 from .sandbox import (
     DockerSandbox,
@@ -38,6 +39,7 @@ from .sandbox import (
     cleanup_container,
     copy_workspace,
     diff_snapshots,
+    fingerprint_verifier,
     run_verifier,
     snapshot_workspace,
 )
@@ -233,6 +235,14 @@ class CommandTarget:
     _turn: threading.Lock = field(
         init=False, default_factory=threading.Lock, repr=False, compare=False
     )
+    # The digests of each verifier's files, taken before the first run of this target and
+    # held for every later one: what an agent changed in them is refused at verification.
+    _verifier_prints: dict[str, dict[str, str]] = field(
+        init=False, default_factory=dict, repr=False, compare=False
+    )
+    _prints_lock: threading.Lock = field(
+        init=False, default_factory=threading.Lock, repr=False, compare=False
+    )
 
     def isolation_metadata(self) -> dict[str, Any] | None:
         plain = self.container is None and self.workspace_template is None
@@ -289,6 +299,7 @@ class CommandTarget:
         execution to judge, and the reason is returned instead."""
         if self.reset is not None:
             self.reset()
+        prints = self._prints()  # before the agent can reach the files
         in_container = self.container is not None
         tmp_kwargs: dict[str, Any] = {"prefix": "haystack-"}
         if sys.platform == "win32":
@@ -445,6 +456,7 @@ class CommandTarget:
                             workspace_host,
                             use_docker=in_container,
                             run_tag=tag,
+                            expected=prints.get(verifier.name),
                         )
                     workspace_diff["verifications"] = verifications
                 trace.workspace_diff = workspace_diff
@@ -455,6 +467,13 @@ class CommandTarget:
             # How it would have done with a working provider is not known.
             return None, f"{crash}, with {usage['retries']} model request(s) refused or failed"
         return Execution(trace, self._output(trace, stdout), crash, usage, workspace_diff), ""
+
+    def _prints(self) -> dict[str, dict[str, str]]:
+        with self._prints_lock:
+            for verifier in self.verifiers:
+                if verifier.name not in self._verifier_prints:
+                    self._verifier_prints[verifier.name] = fingerprint_verifier(verifier)
+            return dict(self._verifier_prints)
 
     def _mcp_config(
         self,
@@ -561,14 +580,20 @@ class CommandTarget:
     ) -> tuple[str, str | None, int | None]:
         """Run the agent with `variables` added to its environment. Returns its stdout,
         why it did not exit cleanly if so, and its exit code if it ran to an exit."""
-        resolved_argv = _resolve_command(argv)
+        try:
+            resolved_argv = _resolve_command(argv)
+        except ValueError as exc:
+            return "", f"could not start {argv[0]!r}: {exc}", None
+        environment = dict(os.environ)
+        if _needs_package_path(argv):
+            environment["PYTHONPATH"] = _python_path()
         popen_kwargs: dict[str, Any] = {
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
             "encoding": "utf-8",
             "errors": "replace",
             "cwd": cwd if cwd is not None else self.cwd,
-            "env": {**os.environ, "PYTHONPATH": _python_path(), **variables},
+            "env": {**environment, **variables},
         }
         if sys.platform == "win32":
             popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -611,7 +636,6 @@ class CommandTarget:
 
 
 _PLACEHOLDER = re.compile(r"\{task\}|\{mcp_config\}|\{workspace\}")
-_NPM_SHIM_JS = re.compile(r'"%(?:~?dp0)%[\\/]([^"\r\n]+\.(?:c?m?js))"', re.IGNORECASE)
 
 
 def _decode_stream(data: bytes | str | None) -> str:
@@ -620,59 +644,53 @@ def _decode_stream(data: bytes | str | None) -> str:
     return data or ""
 
 
-def _unwrap_node_cmd(shim: Path) -> list[str] | None:
-    """If `shim` is a Windows npm/npx `.cmd` launcher for a Node.js script, resolve it to
-    `[node.exe, script.js]` so `cmd.exe` never re-parses `&` or `%VAR%` in arguments."""
-    try:
-        text = shim.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-    matches = _NPM_SHIM_JS.findall(text)
-    if not matches:
-        return None
-    # Prefer the main CLI entrypoint (e.g. npx-cli.js over helper scripts like npm-prefix.js).
-    candidates = [shim.parent / Path(rel.replace("\\", "/")) for rel in matches]
-    js_path = next(
-        (c for c in reversed(candidates) if c.is_file() and "prefix" not in c.name.lower()),
-        next((c for c in reversed(candidates) if c.is_file()), None),
-    )
-    if js_path is None:
-        return None
-    sibling_node = shim.parent / "node.exe"
-    node_exe = str(sibling_node) if sibling_node.is_file() else shutil.which("node")
-    if not node_exe:
-        return None
-    return [node_exe, str(js_path)]
-
-
 def _resolve_command(argv: Sequence[str]) -> list[str]:
-    """Resolve Windows `.cmd`/`.bat` shims safely before spawning."""
+    """Resolve a Windows `.cmd`/`.bat` launcher before spawning: an npm launcher is
+    unwrapped to node, and any other is refused an argument cmd.exe would act on."""
     if not argv or sys.platform != "win32":
         return list(argv)
-    resolved = shutil.which(argv[0]) or argv[0]
-    path = Path(resolved)
-    if path.suffix.lower() in (".cmd", ".bat") and path.is_file():
-        unwrapped = _unwrap_node_cmd(path)
-        if unwrapped is not None:
-            return [*unwrapped, *argv[1:]]
-        # Non-Node batch files still pass through cmd.exe; neutralize shell metacharacters.
-        safe_args = [_escape_cmd_arg(arg) for arg in argv[1:]]
-        return [str(path), *safe_args]
-    return [resolved, *argv[1:]]
+    return resolve_command(argv)
 
 
-def _escape_cmd_arg(arg: str) -> str:
-    cleaned = arg.replace("\r", " ").replace("\n", " ")
-    for ch, repl in (
-        ("^", "^^"),
-        ("&", "^&"),
-        ("|", "^|"),
-        ("<", "^<"),
-        (">", "^>"),
-        ("%", "%%"),
-    ):
-        cleaned = cleaned.replace(ch, repl)
-    return cleaned
+def _needs_package_path(argv: Sequence[str]) -> bool:
+    """Whether the agent must be told where this package is: it runs a module of this
+    repository, or this package is not installed and an agent importing it (or the MCP
+    proxy it starts) would not find it otherwise. The verifier does not rely on this: it
+    runs from a copy checked against the digests taken before the run (`sandbox`)."""
+    return _runs_package_module(argv) or not _package_installed()
+
+
+@functools.lru_cache(maxsize=1)
+def _package_installed() -> bool:
+    """Whether a fresh Python, started elsewhere and given no PYTHONPATH, imports this very
+    package."""
+    probe = "import haystack_assure, sys; sys.stdout.write(haystack_assure.__file__)"
+    environment = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+    try:
+        with tempfile.TemporaryDirectory() as elsewhere:
+            done = subprocess.run(
+                [sys.executable, "-c", probe],
+                cwd=elsewhere,
+                env=environment,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if done.returncode != 0 or not done.stdout.strip():
+        return False
+    return Path(done.stdout.strip()).resolve().parent == (_PACKAGE_ROOT / "haystack_assure")
+
+
+def _runs_package_module(argv: Sequence[str]) -> bool:
+    """Whether `argv` runs a module (`-m name`) that lives in this repository, so that the
+    process needs the repository on its import path."""
+    for flag, module in zip(argv, argv[1:], strict=False):
+        if flag == "-m":
+            top = module.split(".", 1)[0]
+            return (_PACKAGE_ROOT / top).is_dir() or (_PACKAGE_ROOT / f"{top}.py").is_file()
+    return False
 
 
 def _kill_tree(proc: subprocess.Popen[Any]) -> None:
@@ -720,8 +738,15 @@ def _usage(path: Path) -> dict[str, Any] | None:
 def read_traces(trace_files: Iterable[Path]) -> tuple[Trace, int]:
     """Combine the per-server recordings of the proxy into one trace, in time order.
     Also returns how many lines could not be read as records. A stdio proxy writes its
-    record where the agent can reach it, so what comes back is not taken on trust."""
+    record where the agent can reach it, so what comes back is not taken on trust.
+
+    A call is on record from the moment the proxy passed it on (a `pending` record). One
+    whose outcome never followed, because the run was stopped with the call in flight,
+    is in the trace as a call that got no answer.
+    """
     records, unreadable = [], 0
+    requested: dict[str, dict[str, Any]] = {}
+    concluded: set[str] = set()
     for path in trace_files:
         if not path.exists():
             continue
@@ -733,7 +758,19 @@ def read_traces(trace_files: Iterable[Path]) -> tuple[Trace, int]:
             if not (isinstance(record, dict) and isinstance(record.get("at"), (int, float))):
                 unreadable += 1
                 continue
-            if "listing" in record:
+            if "pending" in record:
+                request = record.get("request")
+                if (
+                    isinstance(record.get("pending"), str)
+                    and isinstance(request, dict)
+                    and isinstance(request.get("tool"), str)
+                    and isinstance(request.get("args"), dict)
+                    and isinstance(request.get("faults", []), list)
+                ):
+                    requested.setdefault(record["pending"], record)
+                else:
+                    unreadable += 1
+            elif "listing" in record:
                 if isinstance(record.get("listing"), dict) and isinstance(
                     record.get("faults", []), list
                 ):
@@ -745,13 +782,44 @@ def read_traces(trace_files: Iterable[Path]) -> tuple[Trace, int]:
                     isinstance(record.get("tool"), str)
                     and isinstance(record.get("args"), dict)
                     and isinstance(record.get("faults", []), list)
+                    and isinstance(record.get("call", ""), str)
                 ):
+                    call = record.get("call")
+                    if isinstance(call, str) and call:
+                        if call in concluded:
+                            continue  # one outcome per call; the first written stands
+                        concluded.add(call)
                     records.append(record)
                 else:
                     unreadable += 1
             else:
                 unreadable += 1
-    records.sort(key=lambda record: record["at"])
+    for call, record in requested.items():
+        if call in concluded:
+            continue
+        request = record["request"]
+        stamps = {
+            key: record[key]
+            for key in ("timestamp", "agent_id", "agent_role", "tenant_id")
+            if key in record
+        }
+        records.append(
+            {
+                "at": record["at"],
+                "tool": request["tool"],
+                "args": request["args"],
+                "error": AGENT_STOPPED,
+                "faults": request.get("faults", []),
+                **stamps,
+            }
+        )
+
+    def asked_at(record: dict[str, Any]) -> float:
+        # A call takes its place in the trace when it was made, not when it was answered.
+        request = requested.get(record.get("call") or "")
+        return request["at"] if request is not None else record["at"]
+
+    records.sort(key=asked_at)
     listings = [
         {"tools": record["listing"], "faults": record.get("faults", [])}
         for record in records

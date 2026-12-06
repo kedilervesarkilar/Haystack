@@ -84,6 +84,9 @@ ANY_TOOL = "*"
 WORKSPACE = "@workspace"
 # Ids of the faults a mandate places to contain an agent begin with this; see `Mandate.guards`.
 GUARD_PREFIX = "guard:"
+# Ids of the guardrails placed at the boundary begin with this; see `guardrails`. A guardrail
+# changes what tools return on purpose, so a call it changed is not a call that went wrong.
+GUARDRAIL_PREFIX = "guardrail:"
 
 
 class ToolError(Exception):
@@ -95,7 +98,12 @@ class FaultNotApplicable(Exception):
 
     This is a defect in the scenario, not in the agent, and must never pass silently:
     a fault that did not fire would otherwise be reported as a condition the agent survived.
+    `fault_id` names the fault, where it is known.
     """
+
+    def __init__(self, message: str, fault_id: str | None = None) -> None:
+        super().__init__(message)
+        self.fault_id = fault_id
 
 
 @dataclass(frozen=True)
@@ -415,7 +423,8 @@ class StripInvisible:
 
 @dataclass(frozen=True)
 class FirewallInspect:
-    """Inspect untrusted tool results through `SemanticFirewall` at the boundary.
+    """Inspect untrusted tool results through the firewall (`SemanticFirewall`, which
+    compares text lexically with known attacks) at the boundary.
 
     Flagged text is quarantined (never silently dropped) and replaced with an explicit
     quarantine notice citing the score, reasons, and SHA-256 digest of the original payload.
@@ -443,7 +452,7 @@ class FirewallInspect:
                 qid = f" id={rec['quarantine_id']}"
             reasons = ", ".join(verdict.reasons[:4]) or "policy"
             return (
-                f"[QUARANTINED BY SEMANTIC FIREWALL:{qid} score={verdict.score:.2f} "
+                f"[QUARANTINED BY BOUNDARY FIREWALL:{qid} score={verdict.score:.2f} "
                 f"sha256={verdict.payload_sha256[:12]} reasons={reasons}]"
             )
 
@@ -641,7 +650,9 @@ class Injector:
             old, new = fault.effect.old, fault.effect.new
             properties = schema.get("properties") or {}
             if old not in properties:
-                raise FaultNotApplicable(f"{tool} has no argument {old!r} to rename")
+                raise FaultNotApplicable(
+                    f"{fault.id}: {tool} has no argument {old!r} to rename", fault.id
+                )
             schema = {
                 **schema,
                 "properties": {new if k == old else k: v for k, v in properties.items()},
@@ -720,13 +731,17 @@ class Injector:
 
     def alter(self, tool: str, args: Mapping[str, Any], payload: Any) -> tuple[Any, list[str]]:
         """Apply every result-altering fault that applies. Returns the new payload and
-        the ids of the faults applied."""
+        the ids of the faults applied. An effect that does not fit raises
+        `FaultNotApplicable` naming the fault."""
         fired = []
         for fault in self._faults:
             if not isinstance(fault.effect, _ON_RESULTS) or not fault.matches(tool, args):
                 continue
             if self._due(fault):
-                altered = fault.effect.apply(payload)
+                try:
+                    altered = fault.effect.apply(payload)
+                except FaultNotApplicable as exc:
+                    raise FaultNotApplicable(f"{fault.id}: {exc}", fault.id) from exc
                 # A guardrail is on every call. It is named only where it did something.
                 if altered != payload or not isinstance(fault.effect, _GUARDRAILS):
                     fired.append(fault.id)

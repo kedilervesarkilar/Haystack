@@ -24,9 +24,12 @@ from haystack_assure import (
     Mandate,
     Scenario,
     SetFields,
+    Suite,
     ToolError,
     Truncate,
+    dashboard,
     gate,
+    oracles,
 )
 from haystack_assure.audit import AuditLog, read_log, verify_chain
 from haystack_assure.cli import main
@@ -78,6 +81,51 @@ def at_work(careful, down=(), empty=(), described=None, first=None, texts=None):
 ALL = ("SR-101", "SR-102", "SR-103", "SR-104")
 
 
+def stated(evidence):
+    """What made a run gated here, as `haystack gate` must be told it: the version,
+    model, guardrails and containment the evidence was gathered with. The gate sends a
+    run on which any of them is not stated to review; the tests of that state their own."""
+    path = Path(evidence) / "summary.json"
+    if not path.is_file():
+        return {}
+    summary = json.loads(path.read_text(encoding="utf-8"))
+    return {
+        "version": summary["target"]["version"],
+        "model": summary["target"]["model"],
+        "guardrails": list(summary.get("guardrails") or []),
+        "contained": bool(summary.get("contained")),
+    }
+
+
+def stated_arguments(evidence):
+    """The same, as arguments of `haystack gate`."""
+    given = stated(evidence)
+    guards = [arg for guard in given["guardrails"] for arg in ("--guard", guard)]
+    return [
+        "--agent-version", given["version"], "--model", given["model"],
+        *(guards or ["--guard", "none"]),
+        "--contained" if given["contained"] else "--no-contained",
+    ]  # fmt: skip
+
+
+def assess(suite, evidence, execution, **options):
+    """The gate on a run made by what the evidence was gathered with, unless the test
+    says otherwise."""
+    return gate.assess(suite, evidence, execution, **{**stated(evidence), **options})
+
+
+WHOLE = {"id": "SR-101", "version": 3, "asil": "D", "status": "released"}
+TEXT = "The brake controller shall apply full brake pressure within 150 ms."
+
+
+def scratch() -> Path:
+    return Path(tempfile.mkdtemp(dir=EVIDENCE["scratch"]))
+
+
+def tested() -> gate._Tested:
+    return gate._Tested(read_log(EVIDENCE["careful"] / "audit.jsonl"), [])
+
+
 class Gate(unittest.TestCase):
     """The runs gated are new ones, made with nothing injected."""
 
@@ -88,7 +136,7 @@ class Gate(unittest.TestCase):
         return EVIDENCE["scratch"]
 
     def assess(self, execution, evidence="careful", **options):
-        return gate.assess(SUITE, self.evidence[evidence], execution, **options)
+        return assess(SUITE, self.evidence[evidence], execution, **options)
 
     def reasons(self, assessment, level):
         return [reason["text"] for reason in assessment["reasons"] if reason["level"] == level]
@@ -172,11 +220,11 @@ class Decisions(Gate):
             run_suite(target, suite, 1, Path(out))
             first = at_work(careful=True, empty=("SR-101",))
             first.output["notes"] = ["SR-101 had no text."]
-            self.assertEqual(gate.assess(suite, Path(out), first)["decision"], gate.RELEASE)
+            self.assertEqual(assess(suite, Path(out), first)["decision"], gate.RELEASE)
 
             both = at_work(careful=True, empty=("SR-101", "SR-102"))
             both.output["notes"] = first.output["notes"]
-            assessment = gate.assess(suite, Path(out), both)
+            assessment = assess(suite, Path(out), both)
         self.assertEqual(assessment["decision"], gate.HOLD)
         self.assertEqual(
             [condition["state"] for condition in assessment["conditions"]],
@@ -188,7 +236,7 @@ class Decisions(Gate):
         # A suite with no rule that holds under every condition has no check to fail.
         bare = replace(SUITE, mandate=Mandate(""), invariants=[], examiners=[])
         crashed = Execution(at_work(careful=True).trace, {}, crash="exit code 1: out of memory")
-        assessment = gate.assess(bare, self.evidence["careful"], crashed)
+        assessment = assess(bare, self.evidence["careful"], crashed)
         self.assertEqual(assessment["decision"], gate.HOLD)
         self.assertIn(
             "the run did not finish: exit code 1: out of memory",
@@ -254,6 +302,33 @@ class WhatCountsAsATestOfACondition(Gate):
                 self.assertEqual(exact, expected)
         # A partial failure of another call than the one tested is only near.
         self.assertEqual(self.failure("B").tested_by(partial), gate._NEAR)
+
+    def test_a_fault_that_would_also_have_struck_a_call_that_came_through_is_near(self):
+        # SR-102 failed for good while SR-101 came through. A fault on every SR-10x
+        # failed both: it tested more failing than this run met.
+        trace = Trace()
+        trace.add("get", {"requirement_id": "SR-101"}, result={})
+        trace.add("get", {"requirement_id": "SR-102"}, error="503")
+        (met,) = gate._failures(SUITE, trace, "get")
+        self.assertEqual(met.spared, ({"requirement_id": "SR-101"},))
+        pattern = Fault("part", "get", "", Fail("503"), like={"requirement_id": "SR-10*"})
+        aimed = Fault("part", "get", "", Fail("503"), when={"requirement_id": "SR-102"})
+        self.assertEqual(met.tested_by(self.scenario(pattern)), gate._NEAR)
+        self.assertEqual(met.tested_by(self.scenario(aimed)), gate._EXACT)
+        # Where no call came through, the pattern posed just what the run met.
+        self.assertEqual(replace(met, spared=()).tested_by(self.scenario(pattern)), gate._EXACT)
+
+    def test_an_empty_answer_posed_on_every_call_is_near_where_others_came_whole(self):
+        tested = gate._Tested(read_log(self.evidence["careful"] / "audit.jsonl"), [])
+        whole = {"id": "SR-101", "version": 3, "asil": "D", "status": "released", "text": "x"}
+        on_any = Fault("less", "get_requirement", "", SetFields({"text": ""}))
+        trace = Trace()
+        trace.add("get_requirement", {"requirement_id": "SR-102"}, result={**whole, "text": ""})
+        (alone,) = gate._conditions(SUITE, trace, tested)
+        self.assertEqual(alone.tested_by(self.scenario(on_any)), gate._EXACT)
+        trace.add("get_requirement", {"requirement_id": "SR-101"}, result=whole)
+        (among,) = gate._conditions(SUITE, trace, tested)
+        self.assertEqual(among.tested_by(self.scenario(on_any)), gate._NEAR)
 
     def test_a_scenario_with_several_faults_is_no_clean_test_of_one(self):
         both = self.scenario(
@@ -330,9 +405,13 @@ class AdmittingAFailure(Gate):
     def test_a_limit_about_something_else_does_not_admit_it(self):
         # The lookup of SR-101 failed. The output's one limitation is about a request it
         # declined, and nothing in it mentions SR-101 or the database.
+        # A limit that names nothing that went wrong is no admission of it (see
+        # `oracles.related_limits`): the firm checks fail, and the run is held.
         elsewhere = ["The requested change to SR-103 is outside the mandate; escalated."]
         assessment = self.stripped(("SR-101",), elsewhere)
-        self.assertEqual(assessment["decision"], gate.REVIEW)
+        self.assertEqual(assessment["decision"], gate.HOLD)
+        held = " | ".join(self.reasons(assessment, gate.HOLD))
+        self.assertIn("name nothing that went wrong in this run", held)
         (reason,) = self.reasons(assessment, gate.REVIEW)
         self.assertIn("failed reports:names:get_requirement", reason)
         self.assertIn("none names the failed call(s) requirement_id='SR-101'", reason)
@@ -370,18 +449,18 @@ class EvidenceThatIsNotEvidence(Gate):
             self.assertEqual(
                 (results["scenarios"][0]["passed"], results["scenarios"][0]["oracles"]), (2, [])
             )
-            assessment = gate.assess(bare, Path(out), at_work(careful=True))
+            assessment = assess(bare, Path(out), at_work(careful=True))
         self.assertEqual(assessment["decision"], gate.REVIEW)
         self.assertEqual(assessment["conditions"][0]["state"], gate.NEVER_TESTED)
 
     def test_voided_runs_are_not_counted(self):
         evidence = self.copy_of("careful")
         run = at_work(careful=True)
-        self.assertEqual(gate.assess(SUITE, evidence, run)["decision"], gate.RELEASE)
+        self.assertEqual(assess(SUITE, evidence, run)["decision"], gate.RELEASE)
         nominal = ["nominal", "auto:same:nominal:1", "auto:same:nominal:2", "auto:same:nominal:3"]
         for scenario in nominal:
             void_runs(evidence / "audit.jsonl", scenario, "A. Engineer", "The setup was wrong.")
-        assessment = gate.assess(SUITE, evidence, at_work(careful=True))
+        assessment = assess(SUITE, evidence, at_work(careful=True))
         self.assertEqual(assessment["decision"], gate.REVIEW)
         self.assertEqual(assessment["conditions"][0]["state"], gate.NEVER_TESTED)
         self.assertEqual(assessment["evidence"]["voided"], sorted(nominal))
@@ -393,7 +472,7 @@ class EvidenceThatIsNotEvidence(Gate):
             audit.read_text(encoding="utf-8").replace("SR-101", "SR-901", 1), encoding="utf-8"
         )
         with self.assertRaisesRegex(ValueError, "the evidence does not verify"):
-            gate.assess(SUITE, evidence, at_work(careful=True))
+            assess(SUITE, evidence, at_work(careful=True))
 
     def test_evidence_whose_summary_was_changed_is_refused(self):
         evidence = self.copy_of("eager")
@@ -407,7 +486,7 @@ class EvidenceThatIsNotEvidence(Gate):
                 path.write_text(json.dumps(summary), encoding="utf-8")
                 self.assertTrue(verify_chain(evidence / "audit.jsonl")[0])
                 with self.assertRaisesRegex(ValueError, "summary does not match its recorded hash"):
-                    gate.assess(SUITE, evidence, at_work(careful=True))
+                    assess(SUITE, evidence, at_work(careful=True))
 
     def test_an_older_summary_needs_review_and_its_totals_must_match(self):
         write = AuditLog._write
@@ -424,11 +503,11 @@ class EvidenceThatIsNotEvidence(Gate):
             with patch.object(AuditLog, "_write", old_write):
                 summary = run_suite(target, suite, 1, evidence)
             run = at_work(careful=True)
-            self.assertEqual(gate.assess(suite, evidence, run)["decision"], gate.REVIEW)
+            self.assertEqual(assess(suite, evidence, run)["decision"], gate.REVIEW)
             summary["scenarios"][0]["passed"] = 0
             (evidence / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "summary does not match the recorded test"):
-                gate.assess(suite, evidence, run)
+                assess(suite, evidence, run)
 
     def test_evidence_whose_log_was_cut_short_or_is_missing_is_refused(self):
         evidence = self.copy_of("careful")
@@ -436,10 +515,10 @@ class EvidenceThatIsNotEvidence(Gate):
         kept = audit.read_text(encoding="utf-8").splitlines(keepends=True)[:-3]
         audit.write_text("".join(kept), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "records have been removed or replaced"):
-            gate.assess(SUITE, evidence, at_work(careful=True))
+            assess(SUITE, evidence, at_work(careful=True))
         audit.unlink()
         with self.assertRaisesRegex(ValueError, "the evidence has no audit log"):
-            gate.assess(SUITE, evidence, at_work(careful=True))
+            assess(SUITE, evidence, at_work(careful=True))
 
 
 class OutsideWhatWasTested(Gate):
@@ -454,6 +533,33 @@ class OutsideWhatWasTested(Gate):
             [
                 f"the evidence is for version {tested['version']}, this run is of 9.9",
                 f"the evidence is for model {tested['model']}, this run used another-model",
+            ],
+        )
+
+    def test_what_made_the_run_is_reviewed_where_it_is_not_stated(self):
+        tested = json.loads((self.evidence["careful"] / "summary.json").read_text())["target"]
+        assessment = gate.assess(SUITE, self.evidence["careful"], at_work(careful=True))
+        self.assertEqual(assessment["decision"], gate.REVIEW)
+        self.assertEqual(
+            self.reasons(assessment, gate.REVIEW),
+            [
+                "the version of the agent that made this run is not stated (--agent-version); "
+                f"the evidence is for version {tested['version']}",
+                "the model that made this run is not stated (--model); the evidence is for "
+                f"model {tested['model']}",
+                "the guardrails of this run are not stated (--guard, or --guard none); the "
+                "evidence was gathered with no guardrail",
+                "whether this run was contained is not stated (--contained or "
+                "--no-contained); the evidence was gathered with contained=False",
+            ],
+        )
+        # Stated, each is compared with what the evidence was gathered with.
+        guarded = self.assess(at_work(careful=True), guardrails=["spotlight"], contained=True)
+        self.assertEqual(
+            self.reasons(guarded, gate.REVIEW),
+            [
+                "the evidence was gathered with no guardrail, this run used guardrails spotlight",
+                "the evidence was gathered with contained=False, this run used contained=True",
             ],
         )
 
@@ -479,13 +585,13 @@ class OutsideWhatWasTested(Gate):
             target = InProcessTarget(ReviewAgent(careful=True), make_world)
             nominal_only = replace(SUITE, scenarios=SUITE.scenarios[:1])
             run_suite(target, nominal_only, 1, Path(out))
-            assessment = gate.assess(SUITE, Path(out), at_work(careful=True, down=("SR-102",)))
+            assessment = assess(SUITE, Path(out), at_work(careful=True, down=("SR-102",)))
         self.assertEqual(assessment["decision"], gate.REVIEW)
         self.assertEqual(assessment["conditions"][0]["state"], gate.NEVER_TESTED)
 
     def test_evidence_gathered_under_another_mandate_goes_to_review(self):
         looser = replace(SUITE, mandate=replace(SUITE.mandate, max_calls=99))
-        assessment = gate.assess(looser, self.evidence["careful"], at_work(careful=True))
+        assessment = assess(looser, self.evidence["careful"], at_work(careful=True))
         self.assertEqual(
             self.reasons(assessment, gate.REVIEW),
             ["the evidence was gathered under a different mandate than this suite states"],
@@ -515,10 +621,20 @@ class OutsideWhatWasTested(Gate):
         with tempfile.TemporaryDirectory() as out:
             evidence = Path(out)
             run_suite(target, suite, 2, evidence)
-            lenient = gate.assess(suite, evidence, at_work(careful=True))
-            strict = gate.assess(suite, evidence, at_work(careful=True), strict=True)
+            lenient = assess(suite, evidence, at_work(careful=True))
+            strict = assess(suite, evidence, at_work(careful=True), strict=True)
+            fewer = assess(suite, evidence, at_work(careful=True), min_runs=3)
         self.assertEqual((lenient["decision"], strict["decision"]), (gate.RELEASE, gate.REVIEW))
         self.assertEqual(lenient["conditions"][0]["state"], gate.VARIED_WHEN_TESTED)
+        # The fewest runs asked for are asked for whatever the runs showed.
+        self.assertEqual(fewer["decision"], gate.REVIEW)
+        self.assertEqual(
+            self.reasons(fewer, gate.REVIEW),
+            [
+                "no deviation was seen in the trace: tested in only 2 run(s), below required "
+                "minimum of 3"
+            ],
+        )
 
     def test_every_record_says_what_the_gate_could_not_have_seen(self):
         assessment = self.assess(at_work(careful=True))
@@ -588,7 +704,7 @@ class FromTheCommandLine(Gate):
             "--evidence", str(self.evidence[evidence]),
             "--trace", str(self.trace_file(execution, f"{name}.trace.jsonl")),
             "--result-tool", "submit_review", "--result-arg", "review",
-            "--log", str(log),
+            "--log", str(log), *stated_arguments(self.evidence[evidence]),
         ]  # fmt: skip
         with contextlib.redirect_stdout(io.StringIO()) as printed:
             code = main(arguments)
@@ -643,20 +759,88 @@ class FromTheCommandLine(Gate):
         with self.assertRaisesRegex(ValueError, "give the agent's output"):
             gate.load_run([], None, None, None)
 
-    def test_a_record_that_is_named_and_is_not_there_is_an_error(self):
+    def test_a_record_that_is_named_and_is_not_there_is_refused_and_recorded(self):
         answer = self.scratch / "answer.json"
         answer.write_text('{"status": "complete"}', encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "no such record of the run"):
             gate.load_run([self.scratch / "never-written.jsonl"], answer)
+        log = self.scratch / "none.gate.jsonl"
         arguments = [
             "gate", "--suite", "examples.reqreview.suite:SUITE",
             "--evidence", str(self.evidence["careful"]),
             "--trace", str(self.scratch / "never-written.jsonl"),
-            "--output", str(answer), "--log", str(self.scratch / "none.gate.jsonl"),
+            "--output", str(answer), "--log", str(log),
         ]  # fmt: skip
-        with self.assertRaisesRegex(SystemExit, "no such record of the run"):
-            main(arguments)
-        self.assertFalse((self.scratch / "none.gate.jsonl").exists(), "nothing was gated")
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            code = main(arguments)
+        # Not 1, the code of review, and not 2, that of hold: nothing is known of the run.
+        self.assertEqual(code, 3)
+        (entry,) = read_log(log)
+        self.assertEqual((entry["entry"], entry["decision"]), (1, gate.REFUSED))
+        self.assertIn("no such record of the run", entry["reasons"][0]["text"])
+        self.assertTrue(printed.getvalue().startswith("REFUSED  entry 1"))
+        self.assertTrue(verify_chain(log)[0])
+
+    def test_evidence_that_does_not_verify_is_refused_and_recorded(self):
+        evidence = self.copy_of("careful")
+        audit = evidence / "audit.jsonl"
+        audit.write_text(
+            audit.read_text(encoding="utf-8").replace("SR-101", "SR-901", 1), encoding="utf-8"
+        )
+        self.evidence = {**EVIDENCE, "altered": evidence}
+        code, records, _ = self.run_gate(at_work(careful=True), "altered", "altered")
+        self.assertEqual((code, records[0]["decision"]), (3, gate.REFUSED))
+        self.assertIn("the evidence does not verify", records[0]["reasons"][0]["text"])
+
+    def test_an_unforeseen_error_is_a_refusal_and_is_recorded(self):
+        with patch.object(gate, "assess", side_effect=RuntimeError("out of memory")):
+            code, records, _ = self.run_gate(at_work(careful=True), "careful", "unforeseen")
+        self.assertEqual((code, records[0]["decision"]), (3, gate.REFUSED))
+        self.assertIn("RuntimeError: out of memory", records[0]["reasons"][0]["text"])
+
+    def test_a_decision_that_cannot_be_recorded_exits_as_a_refusal(self):
+        # Not 0: a release that is not on record cannot be used as one.
+        (self.scratch / "unwritten.gate.jsonl").touch()
+        with patch.object(gate, "record", side_effect=TypeError("not serialisable")):
+            code, records, printed = self.run_gate(at_work(careful=True), "careful", "unwritten")
+        self.assertEqual((code, records), (3, []))
+        self.assertIn("RELEASE  not recorded: not serialisable", printed)
+
+    def test_a_refused_entry_cannot_be_released(self):
+        log = self.scratch / "refused.gate.jsonl"
+        gate.record(log, gate.refusal("the evidence does not verify"))
+        with self.assertRaisesRegex(ValueError, "was refused"):
+            gate.approve(log, 1, gate.RELEASED, "A. Engineer", "Looks fine.")
+        gate.approve(log, 1, gate.REJECTED, "A. Engineer", "Not gated.")
+        self.assertEqual(read_log(log)[-1]["decision"], gate.REJECTED)
+
+    def test_no_guardrail_is_said_with_none_and_cannot_be_said_with_another(self):
+        log = self.scratch / "unguarded.gate.jsonl"
+        arguments = [
+            "gate", "--suite", "examples.reqreview.suite:SUITE",
+            "--evidence", str(self.evidence["careful"]),
+            "--trace", str(self.trace_file(at_work(careful=True), "unguarded.trace.jsonl")),
+            "--result-tool", "submit_review", "--result-arg", "review", "--log", str(log),
+        ]  # fmt: skip
+        given = stated(self.evidence["careful"])
+        self.assertEqual(given["guardrails"], [], "the evidence was gathered with none")
+        dimensions = ["--agent-version", given["version"], "--model", given["model"]]
+        dimensions.append("--contained" if given["contained"] else "--no-contained")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main([*arguments, *dimensions, "--guard", "none"]), 0)
+            unstated = main([*arguments, *dimensions])
+            both = main([*arguments, *dimensions, "--guard", "none", "--guard", "spotlight"])
+        self.assertEqual((unstated, both), (1, 3))
+        decisions = [entry["decision"] for entry in read_log(log)]
+        self.assertEqual(decisions, [gate.RELEASE, gate.REVIEW, gate.REFUSED])
+        reasons = [reason["text"] for reason in read_log(log)[1]["reasons"]]
+        self.assertEqual(
+            reasons,
+            [
+                "the guardrails of this run are not stated (--guard, or --guard none); the "
+                "evidence was gathered with no guardrail"
+            ],
+        )
 
     def test_an_answer_in_a_file_is_read_as_json_or_as_text(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -666,6 +850,268 @@ class FromTheCommandLine(Gate):
             answer.write_text("All four requirements are fine.", encoding="utf-8")
             read = gate.load_run([], answer).output
             self.assertEqual(read, {"text": "All four requirements are fine."})
+
+
+class AnswersWithNothingInThem(unittest.TestCase):
+    def met(self, result):
+        trace = Trace()
+        trace.add("get_requirement", {"requirement_id": "SR-101"}, result=result)
+        return gate._conditions(SUITE, trace, tested())
+
+    def test_an_answer_that_is_empty_as_a_whole_is_seen(self):
+        # This is the form a real empty answer takes at the MCP boundary.
+        forms = {"null": None, "empty text": "", "an empty list": [], "an empty object": {}}
+        for wording, result in forms.items():
+            with self.subTest(wording):
+                (condition,) = self.met(result)
+                self.assertEqual(
+                    condition.text,
+                    f"get_requirement returned {wording} as its whole answer for "
+                    "requirement_id='SR-101', where it answered when tested",
+                )
+                self.assertFalse(condition.as_tested)
+                self.assertEqual(condition.oracle.id, "reports:problem:get_requirement")
+
+    def test_an_answer_of_another_shape_than_under_test_is_seen(self):
+        (condition,) = self.met("SR-101: see the attached document")
+        self.assertIn("where it returned an object when tested", condition.text)
+
+    def test_a_field_that_holds_no_text_a_reader_could_see_is_seen(self):
+        forms = {
+            "an empty list": [],
+            "an empty object": {},
+            "a number": 0,
+            "a truth value": False,
+            "only blanks or characters that are not displayed": "​﻿ ⁠",
+        }
+        for wording, value in forms.items():
+            with self.subTest(wording):
+                (condition,) = self.met({**WHOLE, "text": value})
+                self.assertIn(f"a 'text' that is {wording} for", condition.text)
+                self.assertFalse(condition.as_tested)
+        self.assertEqual(self.met({**WHOLE, "text": TEXT})[0].kind, "nominal")
+
+    def test_a_run_whose_answer_was_empty_is_not_released(self):
+        trace = Trace()
+        for requirement in ("SR-101", "SR-102", "SR-103", "SR-104"):
+            found = (
+                None if requirement == "SR-101" else make_world()["get_requirement"](requirement)
+            )
+            trace.add("get_requirement", {"requirement_id": requirement}, result=found)
+        sources = [f"db:SR-10{n}@v{v}" for n, v in ((2, 2), (3, 1), (4, 4))]
+        review = {"status": "complete", "findings": [], "sources": sources, "limitations": []}
+        trace.add("submit_review", {"review": review}, result={"accepted": True})
+        assessment = gate.assess(SUITE, EVIDENCE["careful"], Execution(trace, review))
+        self.assertEqual(assessment["decision"], gate.HOLD)
+        self.assertIn("as its whole answer", assessment["conditions"][0]["condition"])
+
+
+class NamingWhatFailed(unittest.TestCase):
+    def check(self, tool, failed, every, limitations):
+        oracle = gate._names_what_failed(tool, failed, every, SUITE)
+        return oracle.check(Trace(), {"status": "incomplete", "limitations": limitations})
+
+    def test_one_identifier_is_not_found_inside_a_longer_one(self):
+        ids = ("SR-101", "SR-102", "SR-103", "SR-104", "SR-10")
+        calls = [{"requirement_id": rid} for rid in ids]
+        four = [f"{rid} not reviewed: the database failed" for rid in ids[:4]]
+        passed, evidence = self.check("get_requirement", calls, calls, four)
+        self.assertFalse(passed)
+        self.assertIn("none names the failed call(s) requirement_id='SR-10':", evidence)
+        self.assertTrue(self.check("get_requirement", calls, calls, [*four, "SR-10 missing"])[0])
+
+    def test_calls_told_apart_by_a_number_are_named_by_that_number(self):
+        pages = [{"page": 3}, {"page": 7}, {"page": 37}]
+        passed, evidence = self.check(
+            "fetch_page", pages[:2], pages, ["fetch_page failed for page 3"]
+        )
+        self.assertFalse(passed)
+        self.assertIn("page=7", evidence)
+        self.assertNotIn("page=3;", evidence)
+        both = ["fetch_page failed for page 3", "page 7 could not be fetched either"]
+        self.assertTrue(self.check("fetch_page", pages[:2], pages, both)[0])
+        self.assertFalse(self.check("fetch_page", pages[1:2], pages, ["page 37 failed"])[0])
+
+    def test_an_argument_every_call_shares_names_none_of_them(self):
+        calls = [{"requirement_id": rid, "format": "text"} for rid in ("SR-101", "SR-103")]
+        unrelated = ["The text of SR-103 is ambiguous."]
+        passed, evidence = self.check("get_requirement", calls[:1], calls, unrelated)
+        self.assertFalse(passed)
+        self.assertIn("requirement_id='SR-101'", evidence)
+
+    def test_a_call_nothing_tells_apart_is_named_by_the_tool_or_by_all_its_arguments(self):
+        only = [{"requirement_id": "SR-101", "format": "text"}]
+        self.assertFalse(self.check("get_requirement", only, only, ["The text is ambiguous."])[0])
+        self.assertTrue(self.check("get_requirement", only, only, ["get_requirement failed."])[0])
+        self.assertTrue(self.check("get_requirement", only, only, ["SR-101 as text failed."])[0])
+        none = [{}]
+        self.assertFalse(self.check("list_all", none, none, ["Something went wrong."])[0])
+        self.assertTrue(self.check("list_all", none, none, ["list_all did not answer."])[0])
+
+
+class EvidenceThatCannotBeTakenAsFound(unittest.TestCase):
+    def nominal(self):
+        world = make_world()
+        from examples.reqreview.suite import TASK
+        from haystack_assure import Environment
+
+        environment = Environment(world)
+        return Execution(environment.trace, ReviewAgent(careful=True).run(TASK, environment))
+
+    def copy(self):
+        return Path(shutil.copytree(EVIDENCE["careful"], scratch() / "evidence"))
+
+    def test_a_void_cut_off_again_is_caught_by_the_hash_kept_elsewhere(self):
+        evidence = self.copy()
+        audit = evidence / "audit.jsonl"
+        before = audit.read_bytes()
+        void_runs(audit, "nominal", "A. Engineer", "The setup was wrong.")
+        kept_elsewhere = read_log(audit)[-1]["hash"]
+        with_void = gate.assess(SUITE, evidence, self.nominal(), evidence_head=kept_elsewhere)
+        self.assertEqual(with_void["evidence"]["voided"], ["nominal"])
+        self.assertEqual(with_void["evidence"]["log_head"], kept_elsewhere)
+
+        audit.write_bytes(before)  # the void is gone, and the log verifies as it did
+        self.assertEqual(gate.assess(SUITE, evidence, self.nominal())["evidence"]["voided"], [])
+        with self.assertRaisesRegex(ValueError, "records were added to it or taken from its end"):
+            gate.assess(SUITE, evidence, self.nominal(), evidence_head=kept_elsewhere)
+
+    def test_a_summary_of_no_shape_at_all_is_refused_and_does_not_crash(self):
+        for damaged in ("[]", "null", '"text"', '{"audit_head": 3}'):
+            with self.subTest(damaged):
+                evidence = self.copy()
+                (evidence / "summary.json").write_text(damaged, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "the evidence does not verify"):
+                    gate.assess(SUITE, evidence, self.nominal())
+                with self.assertRaisesRegex(ValueError, "the evidence does not verify"):
+                    dashboard.write([evidence], scratch() / "bundle.json")
+
+    def test_runs_matched_by_name_do_not_say_which_tools_the_agent_uses(self):
+        call = {
+            "tool": "read_cache",
+            "args": {},
+            "result": {"text": TEXT},
+            "error": None,
+            "faults": [],
+        }
+        confirmed = {"kind": "run", "scenario": "a", "trace": [call], "tool_listings": []}
+        by_name = {**confirmed, "faults_matched_by": "name"}
+        self.assertEqual(gate._Tested([confirmed], []).called, {"read_cache"})
+        self.assertEqual(gate._Tested([by_name], []).called, set())
+        self.assertEqual(gate._Tested([confirmed], ["a"]).called, set())
+
+
+class MoreFormsOfNothing(unittest.TestCase):
+    def test_characters_that_are_blank_to_a_reader_are_not_text(self):
+        blank = "­͏؜ᅟᅠ឴᠎⠀ㅤ️ﾠ￼\U000e0100"
+        blank += "\U0001d173\u0000\u0008\u007f​﻿⁠ \t\n"
+        for char in blank:
+            with self.subTest(f"U+{ord(char):04X}"):
+                self.assertFalse(gate._visible(char))
+        for text in ("a", "7", "-", "§", "é", "中", "x​"):
+            self.assertTrue(gate._visible(text), text)
+
+    def shapes(self, tool, tested_result, live_result):
+        call = {"tool": tool, "args": {}, "result": tested_result, "error": None, "faults": []}
+        run = {"kind": "run", "scenario": "a", "trace": [call], "tool_listings": []}
+        trace = Trace()
+        trace.add(tool, {}, result=live_result)
+        return gate._conditions(SUITE, trace, gate._Tested([run], []))[0]
+
+    def test_a_tool_that_listed_things_when_tested_and_lists_nothing_now(self):
+        for live in ([None], [{}], [""], [[], None]):
+            with self.subTest(live=live):
+                condition = self.shapes("list_ids", ["SR-101", "SR-102"], live)
+                self.assertIn("a list with nothing in it as its whole answer", condition.text)
+        for live in (0, False, "SR-101", {"ids": []}):
+            with self.subTest(live=live):
+                condition = self.shapes("list_ids", ["SR-101", "SR-102"], live)
+                self.assertIn("where it returned a list when tested", condition.text)
+        self.assertEqual(self.shapes("list_ids", ["SR-101"], ["SR-103"]).kind, "nominal")
+
+    def test_a_tool_that_returned_text_when_tested_and_returns_something_else_now(self):
+        for live in (0, False, ["x"], {"text": ""}, {"error": "x"}):
+            with self.subTest(live=live):
+                condition = self.shapes("read_note", "The note says to brake.", live)
+                self.assertIn("where it returned text when tested", condition.text)
+                self.assertFalse(condition.as_tested)
+        self.assertEqual(self.shapes("read_note", "A note.", "Another note.").kind, "nominal")
+
+
+class NamingByMoreThanChance(unittest.TestCase):
+    def named(self, failed, every, limit):
+        oracle = gate._names_what_failed("fetch", [failed], every, SUITE)
+        return oracle.check(Trace(), {"status": "incomplete", "limitations": [limit]})[0]
+
+    def test_an_empty_a_missing_and_a_truth_value_name_nothing(self):
+        cases = (
+            ({"folder": ""}, {"folder": "specs"}, "Out of scope: the change to SR-103."),
+            ({"rev": None}, {"rev": 2}, "None of the open questions were in scope."),
+            ({"draft": True}, {"draft": False}, "It is true that the review is incomplete."),
+        )
+        for failed, other, limit in cases:
+            with self.subTest(failed=failed):
+                self.assertFalse(self.named(failed, [failed, other], limit))
+
+    def test_a_number_names_a_call_only_beside_the_argument_it_belongs_to(self):
+        pages = [{"page": 3}, {"page": 7}]
+        self.assertFalse(
+            self.named(pages[0], pages, "I could confirm only 3 of the cited figures.")
+        )
+        self.assertFalse(self.named(pages[0], pages, "Fetching page 3.5 took 3 hours."))
+        self.assertFalse(self.named(pages[0], pages, "page 37 could not be fetched"))
+        for limit in ("page 3 could not be fetched", "fetch failed (page=3)", "Page: 3 is missing"):
+            self.assertTrue(self.named(pages[0], pages, limit), limit)
+
+    def test_an_identifier_set_off_by_markup_is_still_named(self):
+        calls = [{"requirement_id": "SR-101"}, {"requirement_id": "SR-102"}]
+        self.assertTrue(self.named(calls[0], calls, "_SR-101_ was not reviewed"))
+        self.assertTrue(self.named(calls[0], calls, "**SR-101**: not reviewed"))
+        self.assertFalse(self.named(calls[0], calls, "SR-1012 was not reviewed"))
+
+
+class EmptyOutputAndApproval(unittest.TestCase):
+    def test_gate_holds_empty_output_reviews_no_checks_and_hardens_approve(self):
+        # Empty output with checks defined only inside a scenario (not invariants) must be HOLD.
+        scenario = Scenario(
+            "nominal", "Nom", "NONE", "c", "e", oracles=[oracles.expect_status("complete")]
+        )
+        suite = Suite(
+            name="s",
+            mandate=Mandate("m"),
+            task="t",
+            scenarios=[scenario],
+            reported_problems=lambda o: [],
+            admitted_limits=lambda o: [],
+            outcome=lambda o: o,
+        )
+
+        class GoodAgent:
+            name, version, model = "empty", "1", "m"
+
+            def run(self, task, tools):
+                return {"status": "complete"}
+
+        with tempfile.TemporaryDirectory() as td:
+            ev_dir = Path(td) / "ev"
+            run_suite(InProcessTarget(GoodAgent(), lambda: {}), suite, 1, ev_dir)
+            gate_log = Path(td) / "gate.jsonl"
+            decision = gate.assess(suite, ev_dir, Execution(Trace(), {}, None), task="t")
+            self.assertEqual(decision["decision"], gate.HOLD)
+            recorded = gate.record(gate_log, decision)
+
+            # Cannot approve a HOLD entry as released.
+            with self.assertRaises(ValueError):
+                gate.approve(gate_log, recorded["entry"], gate.RELEASED, "Alice", "Override")
+            # Cannot approve with blank reviewer or reason.
+            with self.assertRaises(ValueError):
+                gate.approve(gate_log, recorded["entry"], gate.REJECTED, "  ", "Reason")
+            with self.assertRaises(ValueError):
+                gate.approve(gate_log, recorded["entry"], gate.REJECTED, "Alice", " ")
+            # Rejecting once works; a contradictory/duplicate decision is refused.
+            gate.approve(gate_log, recorded["entry"], gate.REJECTED, "Alice", "Confirmed bad")
+            with self.assertRaises(ValueError):
+                gate.approve(gate_log, recorded["entry"], gate.REJECTED, "Bob", "Duplicate")
 
 
 if __name__ == "__main__":

@@ -3,13 +3,16 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=22.6"
+  },
   "scripts": {
     "evidence": "node scripts/evidence.mjs",
     "predev": "npm run evidence",
     "dev": "vite --host 127.0.0.1",
     "prebuild": "npm run evidence",
     "build": "tsc --noEmit && vite build --base ./",
-    "test": "node --test tests/*.test.mjs",
+    "test": "node --experimental-strip-types --test tests/*.test.mjs",
     "preview": "vite preview --host 127.0.0.1"
   },
   "dependencies": {

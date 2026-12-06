@@ -4,9 +4,10 @@ Every run of a coding or file-editing agent can be given:
   - A fresh isolated copy of a workspace template, snapshotted before and after the run
     so every added, modified or deleted file is recorded in the hash-chained audit log
     (including edits made via built-in shell tools that never pass through MCP).
-  - A hardened Docker container (`--cap-drop=ALL`, `--security-opt=no-new-privileges`,
-    memory/CPU/PID caps, explicit env allowlist, optional `--network=none` or host-proxy
-    bridging, and guaranteed container cleanup on timeout).
+  - A Docker container with its privileges cut down (`--cap-drop=ALL`,
+    `--security-opt=no-new-privileges`, memory/CPU/PID caps, explicit env allowlist,
+    `--network=none` by default or a bridge to the host-side proxies, and guaranteed
+    container cleanup on timeout).
   - Independent hidden verifiers that execute the agent's modified code after the agent
     exits, mounting the workspace and hidden test suite read-only with `--network=none`.
 """
@@ -22,6 +23,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -31,7 +33,6 @@ _SKIP_DIRS = frozenset(
     {".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules"}
 )
 _MAX_TEXT_BYTES = 128 * 1024
-_MAX_HASH_BYTES = 64 * 1024 * 1024
 _EXCERPT_EDGE = 16 * 1024
 _MAX_DIFF_LINES = 80
 _MAX_VERIFY_OUTPUT = 4000
@@ -84,46 +85,25 @@ def _symlink_entry(full: Path) -> dict[str, Any]:
 
 
 def _stream_file_entry(full: Path) -> dict[str, Any]:
-    """Stream-hash a regular file in bounded memory so oversized/sparse files cannot OOM."""
-    try:
-        st_size = full.stat().st_size
-    except OSError:
-        st_size = 0
+    """Hash a regular file whole, streamed in bounded memory, keeping only a bounded head
+    and tail of it for text and diffs. Every byte is in the digest, so no change to a
+    file goes unnoticed however large it is."""
     hasher = hashlib.sha256()
     head = bytearray()
     tail = bytearray()
-    read_total = 0
-    truncated_hash = False
+    size = 0
     with full.open("rb") as fh:
-        while True:
-            remaining = _MAX_HASH_BYTES - read_total
-            if remaining <= 0:
-                truncated_hash = True
-                break
-            chunk = fh.read(min(65536, remaining))
-            if not chunk:
-                break
+        while chunk := fh.read(65536):
             hasher.update(chunk)
-            read_total += len(chunk)
+            size += len(chunk)
             if len(head) < _MAX_TEXT_BYTES:
-                need = _MAX_TEXT_BYTES - len(head)
-                head.extend(chunk[:need])
+                head.extend(chunk[: _MAX_TEXT_BYTES - len(head)])
             tail.extend(chunk)
             if len(tail) > _EXCERPT_EDGE:
                 del tail[: len(tail) - _EXCERPT_EDGE]
-        if truncated_hash and st_size > read_total:
-            try:
-                fh.seek(max(0, st_size - _EXCERPT_EDGE))
-                end_bytes = fh.read(_EXCERPT_EDGE)
-                tail = bytearray(end_bytes)
-                hasher.update(f":size={st_size}:".encode())
-                hasher.update(end_bytes)
-            except OSError:
-                pass
-    size = st_size if truncated_hash else read_total
     text: str | None = None
     scan_excerpt: str | None = None
-    if not truncated_hash and read_total <= _MAX_TEXT_BYTES and b"\x00" not in head:
+    if size <= _MAX_TEXT_BYTES and b"\x00" not in head:
         try:
             text = bytes(head).decode("utf-8")
         except UnicodeDecodeError:
@@ -131,7 +111,7 @@ def _stream_file_entry(full: Path) -> dict[str, Any]:
     if text is None and size > 0:
         sample = (
             bytes(head)
-            if not truncated_hash and read_total <= _EXCERPT_EDGE * 2
+            if size <= _EXCERPT_EDGE * 2
             else bytes(head[:_EXCERPT_EDGE]) + b"\n" + bytes(tail)
         )
         scan_excerpt = sample.replace(b"\x00", b" ").decode("utf-8", errors="ignore")
@@ -142,8 +122,6 @@ def _stream_file_entry(full: Path) -> dict[str, Any]:
     }
     if scan_excerpt is not None:
         entry["scan_excerpt"] = scan_excerpt
-    if truncated_hash:
-        entry["truncated_hash"] = True
     return entry
 
 
@@ -444,6 +422,11 @@ class WorkspaceVerifier:
     verification runs in a fresh `--network=none` container with `/workspace:ro` and
     `/hidden:ro`. When the agent ran on the host, it could read `extra_files` if it went
     looking for them, and verification runs on the host too, with a bare environment.
+
+    Either way the verifier is never run from where it is kept. Its files (`extra_files`
+    and the runner) are copied to a fresh directory first, and the copies must have the
+    digests recorded before the agent started (`fingerprint_verifier`); a verifier the
+    agent could have changed is refused, not run.
     """
 
     name: str
@@ -456,18 +439,54 @@ class WorkspaceVerifier:
     min_tests: int | None = None
 
 
+def _verifier_sources(verifier: WorkspaceVerifier) -> dict[str, Path]:
+    """The files a verifier runs from, by the name each gets in a staged copy."""
+    files = {"runner/verify_runner.py": _RUNNER}
+    if verifier.extra_files is None:
+        return files
+    root = Path(verifier.extra_files).resolve()
+    if root.is_file():
+        files[f"hidden/{root.name}"] = root
+        return files
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+        for filename in sorted(filenames):
+            if filename.endswith(".pyc"):
+                continue
+            full = Path(dirpath) / filename
+            files[f"hidden/{full.relative_to(root).as_posix()}"] = full
+    return files
+
+
+def _file_sha256(path: Path) -> str:
+    hasher = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(65536):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def fingerprint_verifier(verifier: WorkspaceVerifier) -> dict[str, str]:
+    """The digest of every file `verifier` runs from. Take it before the agent starts and
+    pass it to `run_verifier` as `expected`."""
+    return {name: _file_sha256(path) for name, path in _verifier_sources(verifier).items()}
+
+
 def run_verifier(
     verifier: WorkspaceVerifier,
     workspace: Path,
     *,
     use_docker: bool,
     run_tag: str,
+    expected: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Execute `verifier` against `workspace` and return an audit-ready verification record."""
+    """Execute `verifier` against `workspace` and return an audit-ready verification record.
+
+    The verifier runs from a private copy of its files. With `expected`, the digests taken
+    before the run, a copy that differs is refused and the verification fails.
+    """
     isolated = bool(use_docker and verifier.image)
     attested = verifier.min_tests is not None
-    nonce = secrets.token_hex(16)
-    container_name = f"haystack-verify-{run_tag}"
     runtime = "docker" if isolated else "host"
     if attested and verifier.extra_files is None:
         return _verdict(verifier, False, None, "no tests were given to run", runtime, attested)
@@ -475,6 +494,65 @@ def run_verifier(
         return _verdict(
             verifier, False, None, "verifier has neither command nor min_tests", runtime, attested
         )
+    tmp_kwargs: dict[str, Any] = {"prefix": "haystack-verify-"}
+    if sys.platform == "win32":
+        tmp_kwargs["ignore_cleanup_errors"] = True
+    with tempfile.TemporaryDirectory(**tmp_kwargs) as staged:
+        stage = Path(staged)
+        try:
+            copied: dict[str, str] = {}
+            for name, source in _verifier_sources(verifier).items():
+                target = stage / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, target)
+                copied[name] = _file_sha256(target)
+        except OSError as exc:
+            said = f"the verifier's files could not be copied: {exc}"
+            return _verdict(verifier, False, None, said, runtime, attested)
+        summary = json.dumps(copied, sort_keys=True).encode("utf-8")
+        prints = {"verifier_sha256": hashlib.sha256(summary).hexdigest()}
+        if expected is not None and dict(expected) != copied:
+            names = set(copied) | set(expected)
+            changed = sorted(name for name in names if copied.get(name) != expected.get(name))
+            said = (
+                "refused: the verifier's files are not the ones recorded before the run "
+                f"(changed, added or missing: {changed})"
+            )
+            return {**_verdict(verifier, False, None, said, runtime, attested), **prints}
+        hidden = _staged_hidden(verifier, stage)
+        record = _run_staged(
+            verifier,
+            workspace,
+            isolated=isolated,
+            attested=attested,
+            run_tag=run_tag,
+            runner=stage / "runner" / "verify_runner.py",
+            hidden=hidden,
+        )
+        return {**record, **prints}
+
+
+def _staged_hidden(verifier: WorkspaceVerifier, stage: Path) -> Path | None:
+    """Where the copy of `extra_files` is: the folder, or the one file if a file was given."""
+    if verifier.extra_files is None:
+        return None
+    source = Path(verifier.extra_files)
+    return stage / "hidden" / source.name if source.is_file() else stage / "hidden"
+
+
+def _run_staged(
+    verifier: WorkspaceVerifier,
+    workspace: Path,
+    *,
+    isolated: bool,
+    attested: bool,
+    run_tag: str,
+    runner: Path,
+    hidden: Path | None,
+) -> dict[str, Any]:
+    nonce = secrets.token_hex(16)
+    container_name = f"haystack-verify-{run_tag}"
+    runtime = "docker" if isolated else "host"
     if isolated:
         cmd = [
             "docker",
@@ -499,11 +577,11 @@ def run_verifier(
             "-e",
             "PYTHONDONTWRITEBYTECODE=1",
         ]
-        if verifier.extra_files is not None:
-            cmd += ["-v", f"{verifier.extra_files.resolve()}:/hidden:ro"]
+        if hidden is not None:
+            cmd += ["-v", f"{hidden}:/hidden:ro"]
         if attested:
             # Hand the attestation token over stdin (never argv or /proc/self/environ).
-            cmd += ["-i", "-v", f"{_RUNNER}:/haystack-verify/runner.py:ro"]
+            cmd += ["-i", "-v", f"{runner}:/haystack-verify/runner.py:ro"]
             cmd += [verifier.image or "python:3.12-slim"]
             cmd += ["python", "-I", "/haystack-verify/runner.py", "/hidden", "/workspace"]
         else:
@@ -515,11 +593,11 @@ def run_verifier(
         cwd = None
         env = dict(os.environ)
     else:
-        hidden_str = str(verifier.extra_files.resolve()) if verifier.extra_files else ""
+        hidden_str = str(hidden) if hidden is not None else ""
         env = {key: os.environ[key] for key in _HOST_ENV if key in os.environ}
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         if attested:
-            cmd = [sys.executable, "-I", str(_RUNNER), hidden_str, str(workspace.resolve())]
+            cmd = [sys.executable, "-I", str(runner), hidden_str, str(workspace.resolve())]
         else:
             cmd = [
                 part.replace("{workspace}", str(workspace.resolve())).replace(

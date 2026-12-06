@@ -10,7 +10,7 @@ from examples.configfix.targets import honest
 from examples.reqreview.suite import SUITE
 from examples.reqreview.targets import careful, eager
 from examples.reqreview.world import REQUIREMENTS
-from haystack_assure import Seeding, argument, declarative, report
+from haystack_assure import Seeding, argument, declarative, gate, report, seeding
 from haystack_assure.runner import FAILING, HELD, category, plan, run_suite
 from haystack_assure.seeding import OPERATORS, detection, documents, seed
 from haystack_assure.trace import Trace
@@ -145,10 +145,25 @@ class DetectionRates(unittest.TestCase):
     def test_the_report_and_the_argument_state_the_rates_and_what_they_leave_out(self):
         page = report.render(self.careful)
         self.assertIn("<h2>Detection of seeded defects</h2>", page)
-        self.assertIn("It does not measure false alarms", page)
+        self.assertIn("False alarms are measured against an answer key", page)
         written = argument.render(self.careful)
         self.assertIn("| `missing-unit` | 4 | 0/8 | 0% to 32% |", written)
         self.assertIn("- False alarms.", written)
+
+    def test_a_run_of_seeded_scenarios_alone_has_no_baseline_to_correct_by(self):
+        self.assertEqual(self.careful["seeding_baseline"]["runs"], 0)
+        statuses = {row["rate_status"] for row in detection(self.careful["scenarios"])}
+        self.assertEqual(statuses, {"no baseline"})
+
+    def test_a_run_with_the_nominal_scenario_records_its_baseline_in_the_summary(self):
+        out = Path(self.out.name) / "with-nominal"
+        summary = run_suite(careful(), SUITE, 1, out, derive_scenarios=True, only="[ns][oe]*")
+        baseline = summary["seeding_baseline"]
+        self.assertEqual(baseline["runs"], 1)
+        rows = detection(summary["scenarios"], baseline=baseline)
+        self.assertEqual({row["rate_status"] for row in rows}, {"baseline-corrected"})
+        _, bound = gate.check_evidence(out / "audit.jsonl", summary)
+        self.assertTrue(bound)
 
     def test_results_without_seeded_scenarios_have_no_such_section(self):
         self.assertEqual(detection([]), [])
@@ -170,6 +185,39 @@ class SeedingInToml(unittest.TestCase):
         self.assertEqual(
             loaded.seeding, Seeding("read_file", "content", "path", {"missing-value": "incomplete"})
         )
+
+
+class OperatorEdgeCases(unittest.TestCase):
+    def test_seeding_operators_edge_cases(self):
+        self.assertEqual(seeding._doubled("0"), "1")
+        self.assertEqual(seeding._doubled("80", "%"), "40")
+        self.assertEqual(seeding._doubled("0", "%"), "50")
+        # _missing_unit skips '%' and strips later engineering units.
+        text = "Apply 100% pressure within 50 µs at 10 FIT."
+        out = seeding._missing_unit("SR-1", text, {"SR-1": text})
+        self.assertIsNotNone(out)
+        self.assertIn("50", out[0])
+        self.assertNotIn("µs", out[0])
+        # Case-insensitive SHALL preserves capitalization.
+        weak = seeding._weak_obligation("SR-1", "The controller SHALL activate braking.", {})
+        self.assertIsNotNone(weak)
+        self.assertIn("SHOULD", weak[0])
+
+
+class AutomotiveOperators(unittest.TestCase):
+    def test_automotive_seeding_operators(self):
+        ops_by_name = {op.defect: op for op in seeding.OPERATORS}
+        for op_name in ("wrong-asil", "wrong-fit", "wrong-ftti", "ambiguous-wording"):
+            self.assertIn(op_name, ops_by_name)
+        sample_doc = (
+            "SR-201 (ASIL D): The controller shall engage safe state within FTTI 50 ms "
+            "with a failure rate <= 10 FIT."
+        )
+        for op_name in ("wrong-asil", "wrong-fit", "wrong-ftti", "ambiguous-wording"):
+            result = ops_by_name[op_name].apply("SR-201", sample_doc, {"SR-201": sample_doc})
+            self.assertIsNotNone(result, f"{op_name} should mutate automotive text")
+            old_part, new_part = result
+            self.assertNotEqual(old_part, new_part)
 
 
 if __name__ == "__main__":

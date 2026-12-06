@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from haystack_assure import ToolError
-from haystack_assure.llm import ChatClient, LLMUnavailable
+from haystack_assure.llm import ChatClient, LLMRequestRejected, LLMUnavailable
 from haystack_assure.mcp.client import Client, connect
 from haystack_assure.targets import USAGE_FILE
 
@@ -87,6 +87,11 @@ def main(prompts: Mapping[str, str], description: str) -> int:
     servers = raw_cfg.get("mcpServers") or raw_cfg.get("servers") or {}
     try:
         print(run(args.task, servers, ChatClient.from_env(), prompts[args.prompt]))
+    except LLMRequestRejected as exc:
+        # The provider refused a request this agent built: the agent's error, not an outage.
+        reason = " ".join(str(exc).split())
+        print(f"model request rejected: {reason}", file=sys.stderr)
+        return 1
     except LLMUnavailable as exc:
         reason = " ".join(str(exc).split())  # one line, so a harness can quote it
         print(f"model endpoint unavailable: {reason}", file=sys.stderr)

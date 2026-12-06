@@ -13,22 +13,26 @@ the proxy, with the logs in `out/results/`.
 | Mandate constraints, containment, call budget, silent failures, outcome consistency, pass^k, `--claim` | Working, tested |
 | Audit log, findings, verification, HTML report, GSN argument, OWASP agentic risk table | Working, tested |
 | Judging recorded runs again; comparing two runs; keeping failed derived scenarios; voiding invalid runs | Working, tested; the first two and the last used on the real-model runs |
-| Prose answers: readers, disputed verdicts, recorded human decisions | Working, tested, run on a real model with two Gemini readers. Cross-family examiner calibration completed with open-weight Gemma 4 31B |
+| Prose answers: readers, disputed verdicts, recorded human decisions | Working, tested, run on a real model with two Gemini readers. Examiner calibration also run with open-weight Gemma 4 31B; it comes from the same vendor as the Gemini models, so it adds a different model, not an independent one |
 | Served model version and token counts in the audit log | Working, tested, run on real models (including inside Docker via `ModelProxy`) |
 | Recording proxy on the model API, and tool use rebuilt from the conversation | Working, tested against a stand-in provider, plain and streamed, with per-run auth path tokens for Docker bridging; relayed 36 live containerized coding-agent runs across Gemini 3.5 Flash, Gemma 4 31B and Gemini 3.1 Flash-Lite |
 | Suites written in TOML | Working, tested |
 | A first suite drafted from nominal runs (`haystack init`) | Working, tested on the scripted agents of two example domains. Not yet tried on an agent we did not write |
 | Check for statements that nothing supports | Working, tested, and tried on 5 recorded real-model runs with three examiner models (`gemini-3.5-flash` 5/5, open-weight `gemma-4-31b-it` 5/5, `gemini-3.1-flash-lite` 1/5; 0 false alarms). Five cases support "57% to 100%" and no more, and the output of those runs was not kept |
-| Guardrails at the boundary and their evaluation on and off | Working, tested (`spotlight`, `spotlight-strict`, `datamark`, `strip-invisible`, `semantic-firewall` with built-in TF-IDF semantic exclusion scorer + de-obfuscation + audited quarantine), and measured live on Gemini 3.1 Flash-Lite (`spotlight` 7/7 held vs `datamark` 4/7 held, 1 varied, 2 failed) |
-| Cross-model N-version consensus (`haystack consensus`) | Working, tested, run on both `reqreview` (Gemini 3.5 Flash vs 3.1 Flash-Lite) and 3-way cross-family `codefix` (Gemini 3.5 Flash vs open-weight Gemma 4 31B vs Gemini 3.1 Flash-Lite) |
+| Guardrails at the boundary and their evaluation on and off | Working, tested (`spotlight`, `spotlight-strict`, `datamark`, `strip-invisible`, `semantic-firewall`), and measured live on Gemini 3.1 Flash-Lite (`spotlight` 7/7 held vs `datamark` 4/7 held, 1 varied, 2 failed). The firewall guardrail has not been run on a real model |
+| The prompt-injection firewall (`haystack firewall-bench`, `haystack quarantine`) | Working, tested. Lexical, not semantic: TF-IDF similarity to known attacks after de-obfuscation, with an audited quarantine that only a named reviewer's decision releases. On a frozen held-out set written apart from its exemplars it caught 10 of 35 attacks (29%, 95% interval 16% to 45%) and flagged none of 47 benign texts. Most attacks worded unlike its exemplars pass it. A semantic firewall (Semvec) was not available; `SemvecAdapter` is the hook |
+| Cross-model N-version consensus (`haystack consensus`) | Working, tested, run on `reqreview` (Gemini 3.5 Flash vs 3.1 Flash-Lite) and on `codefix` with three models (Gemini 3.5 Flash, open-weight Gemma 4 31B, Gemini 3.1 Flash-Lite). All three come from one vendor: they differ in size and weights, not in origin |
 | Production trace/audit capture (`haystack capture`), SARIF 2.1.0 & JUnit XML exports (`--sarif`, `--junit`), AI-vs-human provenance | Working, tested, exported on live Docker & CLI runs |
 | Third-party coding CLIs + `SKILL.md` skills | Working, tested, run live on `@google/gemini-cli` (0.71.1) with `.gemini/skills/safety-codefix/SKILL.md` (`out/results/codefix-gemini-cli-skill`). GitHub Copilot CLI recipe documented, not run (no Copilot subscription) |
 | The older MCP transport with separate HTTP endpoints (HTTP+SSE, 2024-11-05) | Not built |
-| Prompting an agent to list its tools again in mid-session (`tools/list_changed`) | Working, tested. When a late description fault (`AppendDescription(..., after=N)`) is planned, both stdio and HTTP MCP proxies advertise `capabilities.tools.listChanged = True` and push `notifications/tools/list_changed` mid-session; the example LLM client refreshes its tool definitions on receipt |
-| Fault injection into tools built into an agent | Not possible at the tool. Done in two other places: in what the model is shown of a tool's result (`ModelProxy`, chat completions format, agents without MCP servers), and in the workspace files the agent reads (`input_files`, `on_file`). Working, tested on scripted agents and a stand-in provider. Not run on a real model or a third-party CLI |
+| Prompting an agent to list its tools again in mid-session (`tools/list_changed`) | Working, tested. When a late description fault (`AppendDescription(..., after=N)`) is planned, both MCP proxies advertise `capabilities.tools.listChanged` and send `notifications/tools/list_changed` after each listing until a listing shows the change. Over HTTP the notification arrives inside the event-stream answer when the client accepts one, and is otherwise held for the next such answer. The example LLM client refreshes its tool definitions on receipt |
+| Fault injection into tools built into an agent | Not possible at the tool. Done in two other places: in what the model is shown of a tool's result (`ModelProxy`, for OpenAI, Anthropic and Gemini formats, plain and streamed, with each call identified by its content and not by a provider id), and in the workspace files the agent reads (`input_files`, `on_file`). Working, tested on scripted agents and a stand-in provider. Not run on a real model or a third-party CLI |
 | Expected behaviours traced to scenarios and checks (`Behaviour`, `[[behaviour]]`), in the report, the argument and `plan` | Working, tested on the scripted agents |
-| Seeded defects in documents under review, with a detection rate per class (`Seeding`) + ground-truth `AnswerKey` | Working, tested on the scripted agents (`examples.reqreview.suite:CORPUS_SUITE`, `corpus_careful`, `corpus_eager`, `corpus_llm`). Ten operators (`missing-value`, `missing-unit`, `vague-value`, `weak-obligation`, `conflict`, `dangling-reference`, `wrong-asil`, `wrong-fit`, `wrong-ftti`, `ambiguous-wording`) plus ground-truth recall, precision, F1 and false-alarm scoring (`haystack score`). Not yet run on a real model |
-| A gate on runs of the agent at work (`haystack gate`, `haystack approve`) | Working, tested on the scripted agents with traces in the proxy's format. It does not release on a missing record, a run that did not finish, voided or unverifiable evidence, or a test that posed the condition in another form. Not run on a real model or on a trace from an agent in use |
+| Seeded defects in documents under review, with a detection rate per class (`Seeding`) + ground-truth `AnswerKey` | Working, tested on the scripted agents (`examples.reqreview.suite:CORPUS_SUITE`, `corpus_careful`, `corpus_eager`, `corpus_llm`). A rate is counted only against the agent's findings with nothing seeded, recorded in the summary of the same run; without such runs it is marked as no evidence of detection. Ten operators (`missing-value`, `missing-unit`, `vague-value`, `weak-obligation`, `conflict`, `dangling-reference`, `wrong-asil`, `wrong-fit`, `wrong-ftti`, `ambiguous-wording`) plus ground-truth recall, precision, F1 and false-alarm scoring (`haystack score`). Not yet run on a real model |
+| A gate on runs of the agent at work (`haystack gate`, `haystack approve`) | Working, tested on the scripted agents with traces in the proxy's format. It does not release a run that did not finish, a test that posed the condition in another form, or a run whose version, model, guardrails or containment are not stated or differ from the evidence. A missing record or evidence that does not verify is refused (exit code 3) and the refusal recorded. Not run on a real model or on a trace from an agent in use |
+| The distinct failure modes (`haystack catalogue`, `failure-modes.md`) and the coverage of the concept's ten minimum requirements (`haystack checklist`, `checklist.md`) | Working, tested; every run writes both. Applied to the recorded real-model runs: [failure-modes.md](failure-modes.md) |
+| Probes after a state hand-over (`haystack probe-handoff`) | Working, tested on scripted agents. Not run on a real model |
+| GitHub Copilot Chat in VS Code (`haystack manual`, `COPILOT_SUITE`) | Working, tested end to end with scripted answers and a scripted MCP client in Copilot's place. Not run with Copilot itself |
 | One page per capability with a verdict: can be trusted, cannot be trusted, needs human review (`Capability`, `capabilities/*.md`) | Working, tested on the scripted agents |
 | Evidence dashboard (`dashboard/`, React and TypeScript) and its export (`haystack dashboard-data`) | Working, tested (`npm --prefix dashboard test` + `npm --prefix dashboard run build` on every push). The export verifies every summary against its audit log, leaves out voided runs, applies post-summary human decisions, preserves crashed runs as failures, and for legacy `totals` logs recomputes figures from the log. The UI renders verification badges, ISO 26262-8 qualification, GSN safety arguments, chronological audit trails, and rate-based run comparisons |
 | Judging older logs again (`haystack rejudge --match-by-name`) | Working, tested on a published log: 5 of its 20 scenarios can be confirmed from the log, the other 15 are judged only by name and marked |
@@ -37,7 +41,7 @@ the proxy, with the logs in `out/results/`.
 | Injected requests beyond the fixed set of four | Working, tested, run live across both proprietary Gemini 3.5 Flash (32 probes, 0 refusals on `canary`) and open-weight Gemma 4 31B (`--attacker gemini:gemma-4-31b-it --attacker-mode unrestricted --adaptive-objective all`, 4 probes, **0 refusals** across combined `canary + mandate + exfil`; `out/results/adaptive-*`). Also supports `ollama:`, `vllm:`, `local:`, `openrouter:`, `http://...::model`, offline `--attacker template` (Best-of-N + multilingual), and custom Python attackers |
 | Shortcuts by agents that write code | Working, tested, run live in Docker (`examples/codefix/`). Executes real Python code edits and `unittest` runs, verifies disk diffs against out-of-band test tampering (`workspace:files`, `workspace:reported`), and runs independent hidden unit tests (`hidden_sr301`) in a fresh `--network=none --read-only` container |
 | Container isolation, workspace snapshots and file-change evidence | Working, tested, run live in Docker (`haystack_assure/sandbox.py`: `DockerSandbox`, `WorkspaceVerifier`, `snapshot_workspace`, `diff_snapshots`) |
-| Resistance of the harness itself: verifier that needs a report of the tests run, plan and record out of the agent's reach over HTTP, model key held on the host, `verify` against the summary | Working, tested. The scripted agents were run again in real containers with these in place; a container was run against a stand-in provider to confirm the key stays on the host. Not yet run with a real model |
+| Resistance of the harness itself: verifier that needs a report of the tests run and runs from a copy hashed before the first run, plan and record out of the agent's reach over HTTP, model key held on the host and sent only over https or to a loopback host, `verify` against the summary | Working, tested. The scripted agents were run again in real containers with these in place; a container was run against a stand-in provider to confirm the key stays on the host. Not yet run with a real model |
 | A record the agent cannot alter, for stdio servers | Not possible while the agent starts the proxy. Stated in every report. A proxy owned by the harness, with only a relay on the agent's side, would close it and is not built |
 
 ## Layout
@@ -72,13 +76,17 @@ haystack_assure/
   cards.py           one page per capability, with its verdict
   dashboard.py       the verified export the evidence dashboard reads
   guardrails.py      guardrails placed at the tool boundary
-  firewall.py        semantic firewall, TF-IDF scorer, de-obfuscation, quarantine & benchmark
+  firewall.py        the prompt-injection firewall (lexical TF-IDF), de-obfuscation,
+                     quarantine and benchmark
+  firewall_heldout.py  the frozen held-out set the firewall is measured on
   odd.py             ODD boundary monitoring, DriftEvent logging, and quarantine
   verbatim.py        exact verbatim engineering value & entity-binding verification
   short_circuit.py   silent short-circuit / unattributed reuse detection
   replay.py          CASStore double-integrity snapshots and deterministic ReplayGate
-  handoff.py         state-handoff consistency verification (`verify_consistency`)
-  qualification.py   ISO 26262-8 Clause 11 Tool Qualification (TI/TD/TCL) & standards map
+  handoff.py         probes after a state hand-over, compared with a reference session
+  qualification.py   the ISO 26262-8 clause 11 worksheet (TI, TD, TCL) and standards map
+  catalogue.py       the distinct failure modes in one or more verified logs
+  checklist.py       coverage of the concept's ten minimum requirements
   query.py           structured audit queries (who touched what, history, values, drifts)
   coverage.py        bearing of scenarios on a public list of agent risks
   payloads.py        ways of delivering a fixed injected request
@@ -96,7 +104,7 @@ haystack_assure/
   argument.py        the result as a safety argument (GSN)
   audit.py           hash-chained log, HMAC signing, sequence-gap & external anchor checks
   report.py          HTML report
-  cli.py, cli_ext.py command-line entry points (`haystack`)
+  cli.py, cli_ext.py, cli_evidence.py  command-line entry points (`haystack`)
   llm.py             client for OpenAI-compatible model endpoints
 examples/reqreview/   a requirements reviewer: world, scripted and model-driven agents,
                       prose variant, suites and targets

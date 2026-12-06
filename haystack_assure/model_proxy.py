@@ -19,6 +19,14 @@ handles in code, by retrying for example, is not exercised. A call cannot be sto
 here, so the faults that contain an agent are not applied: a forbidden call is recorded
 and counted, and it has happened. A renamed argument cannot be shown here either.
 
+Every request repeats the conversation so far, so one call is seen many times. A call is
+known by its content, not by the id the agent gave it: the text its conversation opens
+with, the tool, the arguments, and how many identical calls came before it there. Calls
+of conversations that open differently are never confused, and an empty or repeated id
+neither merges two calls nor counts one twice. Two conversations that open with the same
+text and make the same call at the same point are told apart by the results their
+agents send; with the same result as well, they are recorded as one call.
+
 The key an agent sends is passed on to the provider and is never stored. Given a key of
 its own, the proxy puts that on every request in place of whatever the agent sent, so that
 the agent needs no real key at all: an agent under test is then never holding a secret it
@@ -27,13 +35,16 @@ could send somewhere else.
 
 from __future__ import annotations
 
+import functools
+import hashlib
 import json
 import posixpath
 import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -48,6 +59,7 @@ from .faults import (
     Injector,
     OrderGuard,
 )
+from .llm import _key_may_travel
 from .mcp.http_proxy import (
     _OPENER,
     _decode_content_encoding,
@@ -108,6 +120,210 @@ def _content_text(content: Any) -> str | None:
     return None
 
 
+@dataclass
+class _Slot:
+    """One tool call of a conversation, with its result if the request carries one."""
+
+    name: str
+    args: dict[str, Any]
+    call_id: str = ""  # as the agent sent it; it may be empty or used again
+    content: str | None = None  # the result as the agent sends it to the model
+    put: Callable[[dict[str, Any]], None] | None = None  # puts a shown result in its place
+    key: str = ""
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+
+
+def _entry(slot: _Slot, digest: str | None) -> dict[str, Any]:
+    content = slot.content if digest is not None else None
+    return {"key": slot.key, "name": slot.name, "args": slot.args, "digest": digest,
+            "content": content}  # fmt: skip
+
+
+def _arguments(raw: Any) -> dict[str, Any]:
+    parsed = _parsed(raw)
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _keyed(opening: str, slots: list[_Slot]) -> list[_Slot]:
+    """Give each call of one conversation its key: the text the conversation opens with,
+    the tool, its arguments, and how many calls of that tool with those arguments came
+    before it in the conversation.
+
+    Ids are not used. Agents send empty ids or the same id every turn, and Gemini sends
+    none; a key never depends on another conversation, nor on unrelated calls that a
+    compacted history has dropped.
+    """
+    conversation = _digest(opening)
+    counted: dict[tuple[str, str], int] = {}
+    for slot in slots:
+        canonical = json.dumps(
+            slot.args, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str
+        )
+        position = counted.get((slot.name, canonical), 0)
+        counted[(slot.name, canonical)] = position + 1
+        slot.key = _digest(json.dumps([conversation, slot.name, canonical, position]))
+    return slots
+
+
+def _conversation(request: dict[str, Any]) -> tuple[str, list[_Slot]]:
+    """The text a request's conversation opens with, and its tool calls in order, each
+    with the result the request carries for it. OpenAI, Anthropic or Gemini."""
+    contents = request.get("contents")
+    if isinstance(contents, list):
+        return _gemini_conversation(request, contents)
+    messages = request.get("messages")
+    return _chat_conversation(request, messages if isinstance(messages, list) else [])
+
+
+def _chat_conversation(request: dict[str, Any], messages: list[Any]) -> tuple[str, list[_Slot]]:
+    """OpenAI chat completions, and Anthropic Messages with its content blocks."""
+    opening = [_system_text(request.get("system"))]
+    slots: list[_Slot] = []
+    waiting: list[_Slot] = []
+    begun = False
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        role = str(message.get("role") or "")
+        content = message.get("content")
+        begun = begun or role == "assistant"
+        if not begun:
+            opening.append(f"{role}: {_content_text(content) or ''}")
+            continue
+        if role == "assistant":
+            calls = [_slot_from_call(call) for call in message.get("tool_calls") or []]
+            for block in content if isinstance(content, list) else []:
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    given = block.get("input")
+                    args = given if isinstance(given, dict) else {}
+                    calls.append(
+                        _Slot(str(block.get("name") or ""), args, str(block.get("id") or ""))
+                    )
+            for slot in calls:
+                if slot is not None:
+                    slots.append(slot)
+                    waiting.append(slot)
+        elif role == "tool":
+            name = message.get("name")
+            slot = _take(waiting, str(message.get("tool_call_id") or ""), name)
+            text = _content_text(content)
+            if slot is not None and text is not None:
+                slot.content, slot.put = text, functools.partial(_put_chat, message)
+        elif isinstance(content, list):
+            for block in content:
+                if not isinstance(block, dict) or block.get("type") != "tool_result":
+                    continue
+                slot = _take(waiting, str(block.get("tool_use_id") or ""), None)
+                raw = block.get("content")
+                text = raw if isinstance(raw, str) else _content_text(raw)
+                if slot is not None and text is not None:
+                    slot.content, slot.put = text, functools.partial(_put_anthropic, block)
+    return "\n".join(opening), slots
+
+
+def _gemini_conversation(request: dict[str, Any], contents: list[Any]) -> tuple[str, list[_Slot]]:
+    system = request.get("systemInstruction") or request.get("system_instruction")
+    opening = [_gemini_text(system)]
+    slots: list[_Slot] = []
+    waiting: list[_Slot] = []
+    begun = False
+    for item in contents:
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or "user")
+        begun = begun or role == "model"
+        if not begun:
+            opening.append(f"{role}: {_gemini_text(item)}")
+            continue
+        for part in item.get("parts") or []:
+            if not isinstance(part, dict):
+                continue
+            if isinstance(part.get("functionCall"), dict):
+                asked = part["functionCall"]
+                given = asked.get("args")
+                args = given if isinstance(given, dict) else {}
+                slot = _Slot(str(asked.get("name") or ""), args, str(asked.get("id") or ""))
+                slots.append(slot)
+                waiting.append(slot)
+            elif isinstance(part.get("functionResponse"), dict):
+                answer = part["functionResponse"]
+                name = str(answer.get("name") or "")
+                slot = _take(waiting, str(answer.get("id") or ""), name)
+                if slot is None:
+                    continue
+                response = answer.get("response")
+                shown = response if response is not None else {}
+                slot.content = json.dumps(shown, ensure_ascii=False)
+                slot.put = functools.partial(_put_gemini, answer)
+    return "\n".join(opening), slots
+
+
+def _take(waiting: list[_Slot], call_id: str, name: Any) -> _Slot | None:
+    """The waiting call a result answers, taken off the waiting ones: the first with its
+    id; with no usable id, the first of the tool it names, else the first waiting."""
+    found = None
+    if call_id:
+        found = next((i for i, slot in enumerate(waiting) if slot.call_id == call_id), None)
+        if found is None and any(slot.call_id for slot in waiting):
+            return None  # it answers a call the conversation no longer holds
+    if found is None and name:
+        found = next((i for i, slot in enumerate(waiting) if slot.name == name), None)
+    if found is None and waiting:
+        found = 0
+    return waiting.pop(found) if found is not None else None
+
+
+def _slot_from_call(call: Any) -> _Slot | None:
+    """A call in the OpenAI form, `{"id", "function": {"name", "arguments"}}`."""
+    if not isinstance(call, dict) or not isinstance(call.get("function"), dict):
+        return None
+    function = call["function"]
+    name = str(function.get("name") or "")
+    return _Slot(name, _arguments(function.get("arguments")), str(call.get("id") or ""))
+
+
+def _system_text(system: Any) -> str:
+    if isinstance(system, str):
+        return system
+    return _content_text(system) or ""
+
+
+def _gemini_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    parts = content.get("parts") if isinstance(content, dict) else None
+    texts = [
+        part["text"]
+        for part in parts or []
+        if isinstance(part, dict) and isinstance(part.get("text"), str)
+    ]
+    return "\n".join(texts)
+
+
+def _put_chat(message: dict[str, Any], shown: dict[str, Any]) -> None:
+    message["content"] = shown["content"]
+
+
+def _put_anthropic(block: dict[str, Any], shown: dict[str, Any]) -> None:
+    block["content"] = shown["content"]
+    if shown.get("error"):
+        block["is_error"] = True
+
+
+def _put_gemini(answer: dict[str, Any], shown: dict[str, Any]) -> None:
+    parsed = _parsed(shown["content"])
+    answer["response"] = parsed if isinstance(parsed, dict) else {"result": shown["content"]}
+
+
+def _is_gemini_stream(reply: Any) -> bool:
+    return isinstance(reply, list) and any(
+        isinstance(chunk, dict) and "candidates" in chunk for chunk in reply
+    )
+
+
 class ModelProxy:
     def __init__(
         self,
@@ -120,6 +336,12 @@ class ModelProxy:
         faults: Sequence[Fault] = (),
     ) -> None:
         _validate_upstream(upstream)
+        if api_key and not _key_may_travel(upstream):
+            # The key is the harness's; it goes only over HTTPS or to this machine.
+            raise ValueError(
+                f"the model key is sent only over https or to this machine, and {upstream} "
+                "is neither"
+            )
         self._upstream = upstream.rstrip("/")
         self._api_key = api_key
         # A call cannot be stopped from here, so what would stop one is left out.
@@ -132,7 +354,9 @@ class ModelProxy:
         self._injector = Injector(applicable) if applicable else None
         # What the model was shown for each tool call, decided when the result is first
         # seen: every later request repeats the conversation and must repeat this too.
-        self._shown: dict[str, dict[str, Any]] = {}
+        # Keyed by the call's content key and a digest of the result the agent sent, so a
+        # result is never shown in place of another call's.
+        self._shown: dict[tuple[str, str], dict[str, Any]] = {}
         self.listings: list[dict[str, Any]] = []  # the tools as the model was offered them
         self._bind_host = bind_host
         self._advertise_host = advertise_host or (
@@ -151,11 +375,10 @@ class ModelProxy:
             "recorded_by": "model proxy",
         }
         self.conversation: list[dict[str, Any]] = []  # the messages of the longest exchange
-        # Tool calls and results accumulated across ALL exchanges (so history compaction or
-        # multi-branch calls never drop earlier tool calls).
-        self._seen_calls: list[dict[str, Any]] = []
-        self._seen_call_ids: set[str] = set()
-        self._seen_answers: dict[str, Any] = {}
+        # Every tool call seen in any exchange, once, in the order first seen; so history
+        # compaction or a second conversation never drops a call or counts one twice.
+        self._calls: list[dict[str, Any]] = []
+        self._calls_by_key: dict[str, list[int]] = {}
 
     def start(self) -> str:
         """Start listening on a free local port. Returns the base URL to give the agent."""
@@ -184,20 +407,48 @@ class ModelProxy:
     def trace(self) -> Trace:
         """The tool calls the model asked for, with the results it was then shown."""
         with self._lock:
-            calls = list(self._seen_calls)
-            answers = dict(self._seen_answers)
+            calls = [dict(call) for call in self._calls]
             shown = dict(self._shown)
             listings = list(self.listings)
-            conversation = list(self.conversation)
-        if calls:
-            merged: list[dict[str, Any]] = [{"role": "assistant", "tool_calls": calls}]
-            for cid, content in answers.items():
-                merged.append({"role": "tool", "tool_call_id": cid, "content": content})
-            trace = trace_from_conversation(merged, shown)
-        else:
-            trace = trace_from_conversation(conversation, shown)
+        trace = Trace()
+        for call in calls:
+            digest = call["digest"]
+            decided = shown.get((call["key"], digest)) if digest is not None else None
+            failed = decided.get("error") if decided else None
+            content = decided["content"] if decided else call["content"]
+            trace.add(
+                call["name"],
+                dict(call["args"]),
+                result=None if failed or digest is None else _parsed(content),
+                error=failed,
+                faults=(decided or {}).get("faults") or (),
+                llm_call=True,
+                unapplied=(decided or {}).get("unapplied") or (),
+            )
         trace.listings = listings
         return trace
+
+    def _note_call(self, slot: _Slot) -> None:
+        """Put a call on record the first time it is seen, and its result when it comes.
+        Call under `self._lock`."""
+        indices = self._calls_by_key.setdefault(slot.key, [])
+        entries = [self._calls[index] for index in indices]
+        if slot.content is None:
+            if not entries:
+                indices.append(len(self._calls))
+                self._calls.append(_entry(slot, None))
+            return
+        digest = _digest(slot.content)
+        if any(entry["digest"] == digest for entry in entries):
+            return
+        waiting = next((entry for entry in entries if entry["digest"] is None), None)
+        if waiting is not None:
+            waiting["digest"], waiting["content"] = digest, slot.content
+            return
+        # The same call in the same place with another result: a call of its own, made
+        # in a conversation that began as this one did.
+        indices.append(len(self._calls))
+        self._calls.append(_entry(slot, digest))
 
     def _handle(self, handler: BaseHTTPRequestHandler, *, method: str = "POST") -> None:
         path = handler.path
@@ -302,121 +553,48 @@ class ModelProxy:
         if not isinstance(request, dict):
             return body
         changed = self._offer(request)
-        if self._injector is None:
-            return body
-        messages = [m for m in request.get("messages") or [] if isinstance(m, dict)]
-        asked = {
-            call.get("id"): call.get("function") or {}
-            for message in messages
-            for call in message.get("tool_calls") or []
-        }
-        # Also collect Anthropic tool_use blocks for native Anthropic Messages requests.
-        anth_asked: dict[str, dict[str, Any]] = {}
-        for message in messages:
-            if message.get("role") == "assistant" and isinstance(message.get("content"), list):
-                for block in message["content"]:
-                    if isinstance(block, dict) and block.get("type") == "tool_use":
-                        tid = str(block.get("id") or "")
-                        if tid:
-                            anth_asked[tid] = {
-                                "name": str(block.get("name") or ""),
-                                "arguments": json.dumps(
-                                    block.get("input") or {}, ensure_ascii=False
-                                ),
-                            }
-        for message in messages:
-            if message.get("role") == "tool":
-                function = asked.get(message.get("tool_call_id"))
-                content = _content_text(message.get("content"))
-                if function is None or content is None:
-                    continue
-                shown = self._show(message["tool_call_id"], function, content)
-                if shown["content"] != content:
-                    message["content"] = shown["content"]
-                    changed = True
-            elif isinstance(message.get("content"), list):
-                for block in message["content"]:
-                    if not isinstance(block, dict) or block.get("type") != "tool_result":
-                        continue
-                    tid = str(block.get("tool_use_id") or "")
-                    function = anth_asked.get(tid)
-                    raw = block.get("content")
-                    content = raw if isinstance(raw, str) else _content_text(raw)
-                    if function is None or content is None:
-                        continue
-                    shown = self._show(tid, function, content)
-                    if shown["content"] != content:
-                        block["content"] = shown["content"]
-                        if shown.get("error"):
-                            block["is_error"] = True
-                        changed = True
-        # Also support native Gemini generateContent functionResponse parts.
-        contents = request.get("contents")
-        if isinstance(contents, list):
-            gem_queues: dict[str, list[tuple[str, dict[str, Any]]]] = {}
-            gem_counts: dict[str, int] = {}
-            for item in contents:
-                if not isinstance(item, dict):
-                    continue
-                for part in item.get("parts") or []:
-                    if not isinstance(part, dict):
-                        continue
-                    if isinstance(part.get("functionCall"), dict):
-                        fc = part["functionCall"]
-                        name = str(fc.get("name") or "")
-                        idx = gem_counts.get(name, 0)
-                        gem_counts[name] = idx + 1
-                        cid = f"gem-{name}-{idx}"
-                        fn = {
-                            "name": name,
-                            "arguments": json.dumps(fc.get("args") or {}, ensure_ascii=False),
-                        }
-                        gem_queues.setdefault(name, []).append((cid, fn))
-                    elif isinstance(part.get("functionResponse"), dict):
-                        fr = part["functionResponse"]
-                        name = str(fr.get("name") or "")
-                        queue = gem_queues.get(name) or []
-                        if not queue:
-                            continue
-                        cid, fn = queue.pop(0)
-                        resp = fr.get("response")
-                        content = json.dumps(resp if resp is not None else {}, ensure_ascii=False)
-                        shown = self._show(cid, fn, content)
-                        if shown["content"] != content:
-                            parsed = _parsed(shown["content"])
-                            fr["response"] = (
-                                parsed if isinstance(parsed, dict) else {"result": shown["content"]}
-                            )
-                            changed = True
+        slots = _keyed(*_conversation(request))
+        for slot in slots:
+            if slot.content is None or slot.put is None:
+                with self._lock:
+                    self._note_call(slot)
+                continue
+            shown = self._show(slot)
+            if shown["content"] != slot.content:
+                slot.put(shown)
+                changed = True
         return json.dumps(request).encode("utf-8", errors="replace") if changed else body
 
-    def _show(self, call_id: str, function: dict[str, Any], content: str) -> dict[str, Any]:
-        """What the model is shown as the result of one tool call."""
+    def _show(self, slot: _Slot) -> dict[str, Any]:
+        """What the model is shown as the result of one tool call, decided the first time
+        that result is seen and the same every time the conversation repeats it."""
+        assert slot.content is not None
+        content = slot.content
+        mark = (slot.key, _digest(content))
         delay_seconds = 0.0
         with self._show_lock:
             with self._lock:
-                if call_id in self._shown:
-                    return self._shown[call_id]
-            tool = function.get("name", "")
-            args = _parsed(function.get("arguments")) or {}
-            args = args if isinstance(args, dict) else {}
+                self._note_call(slot)
+                if mark in self._shown:
+                    return self._shown[mark]
             shown: dict[str, Any] = {"content": content, "error": None, "faults": []}
-            failing = self._injector.failure(tool, args)
+            failing = self._injector.failure(slot.name, slot.args) if self._injector else None
             if failing is not None:
                 message = failing.effect.message
                 shown = {"content": f"Error: {message}", "error": message, "faults": [failing.id]}
-            else:
-                delay_seconds, slowed = self._injector.delay(tool, args)
+            elif self._injector is not None:
+                delay_seconds, slowed = self._injector.delay(slot.name, slot.args)
                 payload = _parsed(content)
                 try:
-                    altered, fired = self._injector.alter(tool, args, payload)
-                except FaultNotApplicable:
+                    altered, fired = self._injector.alter(slot.name, slot.args, payload)
+                except FaultNotApplicable as exc:
                     altered, fired = payload, []  # the run then did not meet this condition
+                    shown["unapplied"] = [{"fault": exc.fault_id or "", "reason": str(exc)}]
                 if fired:
                     shown["content"] = altered if isinstance(altered, str) else json.dumps(altered)
                 shown["faults"] = [*slowed, *fired]
             with self._lock:
-                result = self._shown.setdefault(call_id, shown)
+                result = self._shown.setdefault(mark, shown)
         if delay_seconds > 0:
             time.sleep(delay_seconds)
         return result
@@ -466,6 +644,9 @@ class ModelProxy:
             reply = _assemble(answer) if streamed else json.loads(answer)
         except ValueError:
             return  # not a JSON model exchange; nothing to learn from it
+        if _is_gemini_stream(reply):
+            # Gemini streams as a JSON array of replies unless asked for server-sent events.
+            reply = _assemble_gemini([chunk for chunk in reply if isinstance(chunk, dict)])
         if not isinstance(request, dict) or not isinstance(reply, dict):
             return
 
@@ -498,6 +679,12 @@ class ModelProxy:
         else:
             return
 
+        # The calls the model asks for now continue the conversation of the request: keyed
+        # the same way, they are the calls whose results later requests will carry.
+        root, asked = _conversation(request)
+        answered = exchange[-1] if exchange and isinstance(exchange[-1], dict) else {}
+        new = [_slot_from_call(call) for call in answered.get("tool_calls") or []]
+        slots = _keyed(root, [*asked, *(slot for slot in new if slot is not None)])
         with self._lock:
             self.usage["calls"] += 1
             if model_name and model_name not in self.usage["served"]:
@@ -506,20 +693,8 @@ class ModelProxy:
             self.usage["completion_tokens"] += completion_tokens
             if len(exchange) > len(self.conversation):
                 self.conversation = exchange
-            for item in exchange:
-                if not isinstance(item, dict):
-                    continue
-                if item.get("role") == "tool" and item.get("tool_call_id"):
-                    self._seen_answers[item["tool_call_id"]] = item.get("content")
-                for call in item.get("tool_calls") or []:
-                    if not isinstance(call, dict):
-                        continue
-                    cid = call.get("id")
-                    if cid and cid in self._seen_call_ids:
-                        continue
-                    if cid:
-                        self._seen_call_ids.add(cid)
-                    self._seen_calls.append(call)
+            for slot in slots[len(asked) :]:
+                self._note_call(slot)
 
 
 def _from_anthropic_message(reply: dict[str, Any]) -> dict[str, Any]:
@@ -712,6 +887,7 @@ def trace_from_conversation(
                 error=failed,
                 faults=altered.get("faults") or (),
                 llm_call=True,
+                unapplied=altered.get("unapplied") or (),
             )
     return trace
 

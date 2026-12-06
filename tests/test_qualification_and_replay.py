@@ -97,13 +97,15 @@ class ISO26262Qualification(unittest.TestCase):
         )
         self.assertEqual((q_ti1["ti"], q_ti1["tcl"]), (TI1, TCL1))
 
+        # TD rests on the 95% upper bound of the silent-failure rate: 60 clean runs bound
+        # it below 5% (TD1), 20 clean runs only below 13.9% (TD2).
         q_td1 = qualification.assess(
-            _fake_summary(total=10, passed=10, failed=0, silent=0), tool_impact=TI2
+            _fake_summary(total=60, passed=60, failed=0, silent=0), tool_impact=TI2
         )
         self.assertEqual((q_td1["td"], q_td1["tcl"]), (TD1, TCL1))
 
         q_td2 = qualification.assess(
-            _fake_summary(total=6, passed=6, failed=0, silent=0), tool_impact=TI2
+            _fake_summary(total=20, passed=20, failed=0, silent=0), tool_impact=TI2
         )
         self.assertEqual((q_td2["td"], q_td2["tcl"]), (TD2, TCL2))
 
@@ -116,7 +118,7 @@ class ISO26262Qualification(unittest.TestCase):
         self.assertIn("eu_ai_act", q_td3["standards"])
 
         with tempfile.TemporaryDirectory() as tmp:
-            path, _ = qualification.write(_fake_summary(total=10, passed=10), Path(tmp))
+            path, _ = qualification.write(_fake_summary(total=60, passed=60), Path(tmp))
             text = path.read_text(encoding="utf-8")
             self.assertIn("ISO 26262-8", text)
             self.assertIn("TCL1", text)

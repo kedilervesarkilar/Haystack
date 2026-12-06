@@ -1,10 +1,14 @@
 """Verbatim engineering-value literal cache and unit/entity-bound grounding oracle.
 
-Implements Mindestanforderung #3 (Halluzinationen bei exakten Werten) and Concept PDF p. 4:
-extracts exact engineering values — FTTI in ms/µs, FIT rates (incl. scientific notation),
-ASIL/SIL classifications, signed/range physical quantities bound to their units and
-owning requirement/entity IDs, and ISO dates — directly from tool outputs before any
-summarization, and verifies verbatim preservation without arithmetic or failed-arg loopholes.
+Extracts exact engineering values from what tools returned, before any summarisation:
+FTTI in ms/µs, FIT and per-hour failure rates (including 1e-8, 10^-8 and 10⁻⁸ forms),
+ASIL/SIL/QM classifications in their common spellings (ASIL D, ASIL-D, ASIL_D, SIL2),
+signed physical quantities bound to their units and owning requirement IDs (a minus may be
+any dash-minus form, such as U+2212), and ISO dates. The oracle checks that every such value
+an agent states appears in the sources with the same unit and owner.
+
+Values are compared as numbers in canonical form, not as bytes: "150 ms", "150.0 ms" and
+"1.5e2 ms" are one value. Units are not converted: "0.15 s" is not "150 ms".
 """
 
 from __future__ import annotations
@@ -95,19 +99,49 @@ _UNITS = sorted(
     reverse=True,
 )
 _UNIT_ALT = "|".join(map(re.escape, _UNITS))
-_NUM = r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?"
+
+# Every character written as a minus sign: hyphen-minus, hyphen, non-breaking hyphen, figure
+# dash, en dash, minus sign (U+2212), small and fullwidth hyphen-minus. A sign counts only
+# directly before a digit and not after a letter, digit or dot, so the dash in "SR-101" or
+# in the range "10–20 ms" is never read as a sign.
+MINUS_CHARS = "-‐‑‒–−﹣－"
+_SIGN = "[+" + re.escape(MINUS_CHARS) + "]"
+_SUPERSCRIPT = "⁰¹²³⁴⁵⁶⁷⁸⁹"
+_MANTISSA = r"\d+(?:\.\d+)?"
+# A power of ten: "10^-8", "10^(-8)", "1.5 x 10^-8", "10⁻⁸".
+_POWER = (
+    rf"(?:{_MANTISSA}\s*[x×·*]\s*)?10\s*"
+    rf"(?:\^\s*\(?{_SIGN}?\d+\)?|[⁺⁻]?[{_SUPERSCRIPT}]+)"
+)
+_NUM = rf"{_SIGN}?(?:{_POWER}|{_MANTISSA}(?:[eE]{_SIGN}?\d+)?)"
+# What may not stand directly before a number: a word character, a dot, a caret or a
+# superscript (else the "-8" of "10^-8" would be read as a number of its own).
+_NUM_START = rf"(?<![\w.^{_SUPERSCRIPT}⁺⁻])"
+_POWER_PARTS = re.compile(
+    rf"([+-]?)(?:({_MANTISSA})\s*[x×·*]\s*)?10\s*"
+    rf"(?:\^\s*\(?([+-]?\d+)\)?|([⁺⁻]?[{_SUPERSCRIPT}]+))",
+    re.IGNORECASE,
+)
+_TO_ASCII_SIGN = str.maketrans({ch: "-" for ch in MINUS_CHARS})
+_FROM_SUPERSCRIPT = str.maketrans(
+    {**{s: str(d) for d, s in enumerate(_SUPERSCRIPT)}, "⁻": "-", "⁺": "+"}
+)
 
 _ENTITY_RE = re.compile(r"\b(?:SR|REQ|FSR|TSR|SSR|HSR|FR|SYS|SW|HW|SG|HAZ|HARA|TC)-\d+\b")
-_ASIL_RE = re.compile(r"\b(ASIL\s*[ABCD]|SIL\s*[1-4]|QM)\b", re.IGNORECASE)
+# ASIL A-D, SIL 1-4 and QM, written with a space, hyphen, underscore or nothing between
+# the scheme and the level: "ASIL D", "ASIL-D", "ASIL_D", "ASILD", "SIL2".
+_LEVEL_SEP = r"[\s_\-‐‑]*"
+_ASIL_RE = re.compile(rf"\b(?:ASIL{_LEVEL_SEP}([ABCD])|SIL{_LEVEL_SEP}([1-4])|QM)\b", re.IGNORECASE)
+_ASIL_A_RE = re.compile(rf"\bASIL{_LEVEL_SEP}A\b", re.IGNORECASE)
 _FTTI_RE = re.compile(
-    rf"\bFTTI\b(?:\s*(?:is|of|=|:|<=|<))?\s*({_NUM})\s*(ms|us|µs|μs|ns|s)\b",
+    rf"\bFTTI\b(?:\s*(?:is|of|=|:|<=|<|≤))?\s*({_NUM})\s*(ms|us|µs|μs|ns|s)\b",
     re.IGNORECASE,
 )
 _FIT_RE = re.compile(
-    rf"(?<![\w.])({_NUM})\s*(FIT|1/h|/h)(?![\w/])",
+    rf"{_NUM_START}({_NUM})\s*(FIT|1/h|/h)(?![\w/])",
     re.IGNORECASE,
 )
-_QUANTITY_RE = re.compile(rf"(?<![\w.])({_NUM})\s*({_UNIT_ALT})(?![\w/²^·])")
+_QUANTITY_RE = re.compile(rf"{_NUM_START}({_NUM})\s*({_UNIT_ALT})(?![\w/²^·])")
 _ISO_DATE_RE = re.compile(r"\b(20\d{2})-(\d{2})-(\d{2})\b")
 _EU_DATE_RE = re.compile(r"\b(\d{2})\.(\d{2})\.(20\d{2})\b")
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+|\n+")
@@ -139,9 +173,42 @@ def _norm_unit(unit: str) -> str:
     return _UNIT_CANON.get(low, low)
 
 
-def _norm_decimal(raw: str) -> str | None:
+def to_decimal(raw: str) -> Decimal | None:
+    """The number `raw` writes, in any of the forms `_NUM` accepts, or None.
+
+    "−40" (U+2212) is -40; "10^-8", "10⁻⁸" and "1e-8" are all 1E-8; "1.5 x 10^-8" is 1.5E-8.
+    """
+    text = raw.strip().translate(_TO_ASCII_SIGN)
+    power = _POWER_PARTS.fullmatch(text)
     try:
-        val = Decimal(raw).normalize()
+        if power:
+            sign, mantissa, exponent, superscript = power.groups()
+            if exponent is None:
+                exponent = superscript.translate(_FROM_SUPERSCRIPT)
+            return Decimal(f"{sign}{mantissa or '1'}E{int(exponent)}")
+        return Decimal(text)
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def asil_level(text: str) -> str | None:
+    """The canonical level ("ASIL D", "SIL 2", "QM") of one ASIL/SIL/QM mention, or None."""
+    match = _ASIL_RE.fullmatch(text.strip())
+    if match is None:
+        return None
+    if match.group(1):
+        return f"ASIL {match.group(1).upper()}"
+    if match.group(2):
+        return f"SIL {match.group(2)}"
+    return "QM"
+
+
+def _norm_decimal(raw: str) -> str | None:
+    parsed = to_decimal(raw)
+    if parsed is None:
+        return None
+    try:
+        val = parsed.normalize()
     except InvalidOperation:
         return None
     # Normalize "-0" to "0" and avoid scientific notation surprises for small integers.
@@ -213,8 +280,9 @@ def extract_engineering_facts(
         claimed_spans: list[tuple[int, int]] = []
 
         for m in _ASIL_RE.finditer(segment):
-            level = re.sub(r"\s+", " ", m.group(1).upper()).strip()
-            _add("asil", m.group(0), level, "", _entity_at(m.start(), ent_spans))
+            level = asil_level(m.group(0))
+            if level is not None:
+                _add("asil", m.group(0), level, "", _entity_at(m.start(), ent_spans))
 
         for m in _FTTI_RE.finditer(segment):
             val = _norm_decimal(m.group(1))
@@ -247,8 +315,8 @@ def extract_engineering_facts(
                 continue
             if raw_unit == "A":
                 prefix = segment[max(0, m.start() - 16) : m.start()]
-                if re.search(
-                    r"\bASIL\s*A\b", segment[max(0, m.start() - 6) : m.end()]
+                if _ASIL_A_RE.search(
+                    segment[max(0, m.start() - 6) : m.end()]
                 ) or _NON_AMP_PREFIX.search(prefix):
                     continue
             val = _norm_decimal(m.group(1))
@@ -431,7 +499,7 @@ def extract_session_values(
     tenant: TenantGuard | None = None,
     signing_key: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Query proof (Mindestanforderung #3): all extracted verbatim values per session run."""
+    """All engineering values extracted from the runs of a verified audit log, per run."""
     records = read_verified_log(audit_path, signing_key=signing_key)
     session = next((r for r in records if r.get("kind") == "session"), {})
     session_tenant = session.get("tenant_id")

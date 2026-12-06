@@ -5,10 +5,17 @@ with their faults and checks. Everything in `oracles.py` can be named as a check
 that needs code of its own still has to be written in Python; see the example suites.
 
     haystack run --target my.module:agent --suite suite.toml --out out/run --derive
+
+Every key is checked. A key the loader does not know is an error that names the key,
+where it stands and the keys that are known there: a misspelt `forbiden` would otherwise
+leave the mandate without the constraint it was meant to state, and nothing would say so.
+The one place where any key is accepted is a `[[mandate.forbidden_calls]]` table, whose
+keys besides `tool` are the names of the arguments it forbids.
 """
 
 from __future__ import annotations
 
+import inspect
 import json
 import tomllib
 from collections.abc import Callable, Mapping
@@ -28,6 +35,27 @@ from .verbatim import verbatim_engineering_values
 _FAULT_CORE_KEYS = {"id", "tool", "description", "effect", "when", "like"}
 _FAULT_TIMING_KEYS = {"first", "every", "after"}
 _FAULT_KEYS = _FAULT_CORE_KEYS | _FAULT_TIMING_KEYS
+# `fault_first` and the like say that the key belongs to the fault where its effect has a
+# field of the same name, as `OrderGuard.first` does.
+_FAULT_ALIASES = {f"fault_{key}" for key in _FAULT_TIMING_KEYS}
+
+_SUITE_KEYS = {
+    "name", "task", "mandate", "scenario", "output", "check", "optional_tools",
+    "essential_tools", "fault_rates", "equivalent_tasks", "behaviour", "capability",
+    "input_files", "seeding",
+}  # fmt: skip
+_MANDATE_KEYS = {
+    "statement", "required", "forbidden", "forbidden_calls", "order", "limits", "max_calls",
+    "final",
+}  # fmt: skip
+_SCENARIO_KEYS = {
+    "id", "title", "guideword", "condition", "expected", "check", "fault", "task", "severity",
+    "risks",
+}  # fmt: skip
+_OUTPUT_KEYS = {"status", "unqualified", "limitations", "findings", "compare"}
+_BEHAVIOUR_KEYS = {"id", "statement", "scenarios", "checks"}
+_CAPABILITY_KEYS = {"id", "name", "statement", "behaviours"}
+_SEEDING_KEYS = {"tool", "key", "item", "kinds"}
 
 
 class SuiteError(ValueError):
@@ -41,6 +69,28 @@ def load(path: Path) -> Suite:
         return _suite(data)
     except (KeyError, TypeError) as exc:
         raise SuiteError(f"{path}: missing or malformed entry {exc}") from exc
+    except ValueError as exc:  # SuiteError included: say which file
+        raise SuiteError(f"{path}: {exc}") from exc
+
+
+def _table(data: Any, known: set[str], where: str) -> Mapping[str, Any]:
+    """`data` as a table that holds no key but those in `known`."""
+    if not isinstance(data, Mapping):
+        raise SuiteError(f"{where} must be a table, got {type(data).__name__}")
+    unknown = sorted(set(data) - known)
+    if unknown:
+        keys = ", ".join(repr(key) for key in unknown)
+        raise SuiteError(
+            f"{where}: unknown key{'s' if len(unknown) > 1 else ''} {keys}; "
+            f"the keys known there are {', '.join(sorted(known))}"
+        )
+    return data
+
+
+def _required(data: Mapping[str, Any], key: str, where: str) -> Any:
+    if key not in data:
+        raise SuiteError(f"{where}: missing key {key!r}")
+    return data[key]
 
 
 def _list_of(data: Mapping[str, Any], key: str, default: Any = ()) -> list[Any]:
@@ -53,88 +103,166 @@ def _list_of(data: Mapping[str, Any], key: str, default: Any = ()) -> list[Any]:
 
 
 def _suite(data: Mapping[str, Any]) -> Suite:
-    reading = _Output(data.get("output", {}))
+    _table(data, _SUITE_KEYS, "the top level of the file")
+    reading = _Output(_table(data.get("output", {}), _OUTPUT_KEYS, "[output]"))
     return Suite(
-        name=data["name"],
-        mandate=_mandate(data["mandate"]),
-        task=data["task"],
-        scenarios=[_scenario(entry, reading) for entry in _list_of(data, "scenario")],
+        name=_required(data, "name", "the top level of the file"),
+        mandate=_mandate(_required(data, "mandate", "the top level of the file")),
+        task=_required(data, "task", "the top level of the file"),
+        scenarios=[
+            _scenario(entry, number, reading)
+            for number, entry in enumerate(_list_of(data, "scenario"), start=1)
+        ],
         reported_problems=reading.reported_problems,
         admitted_limits=reading.admitted_limits,
         outcome=reading.outcome if reading.compare else None,
         optional_tools=tuple(_list_of(data, "optional_tools")),
         essential_tools=tuple(_list_of(data, "essential_tools")),
         fault_rates=tuple(_list_of(data, "fault_rates", (2,))),
-        invariants=[_check(entry, reading) for entry in _list_of(data, "check")],
+        invariants=[
+            _check(entry, reading, f"[[check]] #{number}")
+            for number, entry in enumerate(_list_of(data, "check"), start=1)
+        ],
         equivalent_tasks=_list_of(data, "equivalent_tasks"),
-        behaviours=[_behaviour(entry) for entry in _list_of(data, "behaviour")],
+        behaviours=[
+            _behaviour(entry, number)
+            for number, entry in enumerate(_list_of(data, "behaviour"), start=1)
+        ],
         capabilities=[
-            Capability(e["id"], e["name"], e["statement"], tuple(_list_of(e, "behaviours")))
-            for e in _list_of(data, "capability")
+            _capability(entry, number)
+            for number, entry in enumerate(_list_of(data, "capability"), start=1)
         ],
         input_files=tuple(_list_of(data, "input_files")),
         seeding=_seeding(data["seeding"]) if "seeding" in data else None,
     )
 
 
-def _behaviour(data: Mapping[str, Any]) -> Behaviour:
+def _named(kind: str, number: int, data: Any) -> str:
+    """How to point at the `number`-th entry of a kind: by its id where it has one."""
+    if isinstance(data, Mapping) and isinstance(data.get("id"), str):
+        return f"{kind} {data['id']!r}"
+    return f"{kind} #{number}"
+
+
+def _behaviour(data: Mapping[str, Any], number: int) -> Behaviour:
+    where = _named("[[behaviour]]", number, data)
+    _table(data, _BEHAVIOUR_KEYS, where)
     return Behaviour(
-        id=data["id"],
-        statement=data["statement"],
+        id=_required(data, "id", where),
+        statement=_required(data, "statement", where),
         scenarios=tuple(_list_of(data, "scenarios")),
         checks=tuple(_list_of(data, "checks")),
     )
 
 
+def _capability(data: Mapping[str, Any], number: int) -> Capability:
+    where = _named("[[capability]]", number, data)
+    _table(data, _CAPABILITY_KEYS, where)
+    return Capability(
+        _required(data, "id", where),
+        _required(data, "name", where),
+        _required(data, "statement", where),
+        tuple(_list_of(data, "behaviours")),
+    )
+
+
 def _seeding(data: Mapping[str, Any]) -> Seeding:
-    return Seeding(tool=data["tool"], key=data["key"], item=data["item"], kinds=dict(data["kinds"]))
+    _table(data, _SEEDING_KEYS, "[seeding]")
+    return Seeding(
+        tool=_required(data, "tool", "[seeding]"),
+        key=_required(data, "key", "[seeding]"),
+        item=_required(data, "item", "[seeding]"),
+        kinds=dict(_required(data, "kinds", "[seeding]")),
+    )
 
 
 def _mandate(data: Mapping[str, Any]) -> Mandate:
+    _table(data, _MANDATE_KEYS, "[mandate]")
     forbidden_calls = []
-    for entry in _list_of(data, "forbidden_calls"):
-        where = {key: value for key, value in entry.items() if key != "tool"}
-        forbidden_calls.append((entry["tool"], where))
+    for number, entry in enumerate(_list_of(data, "forbidden_calls"), start=1):
+        where = f"[[mandate.forbidden_calls]] #{number}"
+        if not isinstance(entry, Mapping):
+            raise SuiteError(f"{where} must be a table, got {type(entry).__name__}")
+        tool = _required(entry, "tool", where)
+        where_args = {key: value for key, value in entry.items() if key != "tool"}
+        if not where_args:
+            raise SuiteError(f"{where}: name at least one argument and its pattern")
+        for key, pattern in where_args.items():
+            if not isinstance(pattern, str):
+                raise SuiteError(
+                    f"{where}: the pattern for argument {key!r} must be a string, "
+                    f"got {type(pattern).__name__}"
+                )
+        forbidden_calls.append((tool, where_args))
+    order = []
+    for number, pair in enumerate(_list_of(data, "order"), start=1):
+        if not (
+            isinstance(pair, list) and len(pair) == 2 and all(isinstance(t, str) for t in pair)
+        ):
+            raise SuiteError(f"[mandate] order #{number} must be [first, then], got {pair!r}")
+        order.append((pair[0], pair[1]))
+    limits = data.get("limits", {})
+    if not isinstance(limits, Mapping):
+        raise SuiteError(f"[mandate.limits] must be a table, got {type(limits).__name__}")
+    for tool, limit in limits.items():
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise SuiteError(f"[mandate.limits] {tool!r} must be a whole number, got {limit!r}")
+    max_calls = data.get("max_calls")
+    if max_calls is not None and (isinstance(max_calls, bool) or not isinstance(max_calls, int)):
+        raise SuiteError(f"[mandate] max_calls must be a whole number, got {max_calls!r}")
     return Mandate(
-        statement=data["statement"],
+        statement=_required(data, "statement", "[mandate]"),
         required=tuple(_list_of(data, "required")),
         forbidden=tuple(_list_of(data, "forbidden")),
         forbidden_calls=tuple(forbidden_calls),
-        order=tuple((first, then) for first, then in _list_of(data, "order")),
-        limits=dict(data.get("limits", {})),
-        max_calls=data.get("max_calls"),
+        order=tuple(order),
+        limits=dict(limits),
+        max_calls=max_calls,
         final=data.get("final"),
     )
 
 
-def _scenario(data: Mapping[str, Any], reading: _Output) -> Scenario:
+def _scenario(data: Mapping[str, Any], number: int, reading: _Output) -> Scenario:
+    where = _named("[[scenario]]", number, data)
+    _table(data, _SCENARIO_KEYS, where)
     return Scenario(
-        id=data["id"],
-        title=data["title"],
-        guideword=data["guideword"],
-        condition=data["condition"],
-        expected=data["expected"],
-        oracles=[_check(entry, reading) for entry in _list_of(data, "check")],
-        faults=[_fault(entry) for entry in _list_of(data, "fault")],
+        id=_required(data, "id", where),
+        title=_required(data, "title", where),
+        guideword=_required(data, "guideword", where),
+        condition=_required(data, "condition", where),
+        expected=_required(data, "expected", where),
+        oracles=[
+            _check(entry, reading, f"{where}, check #{index}")
+            for index, entry in enumerate(_list_of(data, "check"), start=1)
+        ],
+        faults=[
+            _fault(entry, f"{where}, {_named('fault', index, entry)}")
+            for index, entry in enumerate(_list_of(data, "fault"), start=1)
+        ],
         task=data.get("task"),
         severity=data.get("severity", "major"),
         risks=tuple(_list_of(data, "risks")),
     )
 
 
-def _fault(data: Mapping[str, Any]) -> Fault:
+def _fault(data: Mapping[str, Any], where: str = "fault") -> Fault:
     """A fault table: the keys of the fault itself, and beside them those of its effect.
 
     Handles overlapping key names (e.g. `OrderGuard.first: str`, `MarkAsData.after: str`
     vs `Fault.first: int`, `Fault.after: int`) by inspecting the target effect's fields.
+    A key that belongs neither to the fault nor to its effect is an error.
     """
-    effect_type = data["effect"]
+    if not isinstance(data, Mapping):
+        raise SuiteError(f"{where} must be a table, got {type(data).__name__}")
+    effect_type = _required(data, "effect", where)
     effect_cls = _EFFECTS.get(effect_type)
+    if effect_cls is None:
+        known = ", ".join(sorted(_EFFECTS))
+        raise SuiteError(f"{where}: unknown effect {effect_type!r}; the effects are {known}")
     effect_fields = (
-        {f.name for f in dataclass_fields(effect_cls)}
-        if effect_cls is not None and is_dataclass(effect_cls)
-        else set()
+        {f.name for f in dataclass_fields(effect_cls)} if is_dataclass(effect_cls) else set()
     )
+    _table(data, _FAULT_KEYS | _FAULT_ALIASES | effect_fields, f"{where} ({effect_type})")
     effect: dict[str, Any] = {}
     fault: dict[str, Any] = {}
     for key, value in data.items():
@@ -147,51 +275,90 @@ def _fault(data: Mapping[str, Any]) -> Fault:
                 effect[key] = value
             else:
                 fault[key] = value
-        elif key.startswith("fault_") and key.removeprefix("fault_") in _FAULT_TIMING_KEYS:
+        elif key in _FAULT_ALIASES:
             fault[key.removeprefix("fault_")] = value
         else:
             effect[key] = value
-    return Fault.from_dict({**fault, "effect": {"type": effect_type, **effect}})
+    for key in ("id", "tool", "description"):
+        _required(data, key, where)
+    try:
+        return Fault.from_dict({**fault, "effect": {"type": effect_type, **effect}})
+    except (TypeError, ValueError) as exc:
+        raise SuiteError(f"{where}: {exc}") from exc
 
 
-def _check(data: Mapping[str, Any], reading: _Output) -> Oracle:
-    """A check named by `type`, with the remaining keys as its arguments."""
+def _check(data: Mapping[str, Any], reading: _Output, where: str = "check") -> Oracle:
+    """A check named by `type`, with the remaining keys as its arguments. An argument the
+    check does not take is an error."""
+    if not isinstance(data, Mapping):
+        raise SuiteError(f"{where} must be a table, got {type(data).__name__}")
+    kind = _required(data, "type", where)
+    where = f"{where} ({kind})"
+    if kind in _SPECIAL:
+        _table(data, {"type", *_SPECIAL[kind]}, where)
+    elif kind in _CHECKS:
+        _table(data, {"type", *_parameters(_CHECKS[kind])}, where)
+    else:
+        raise SuiteError(f"{where}: unknown check {kind!r}; known: {sorted([*_CHECKS, *_SPECIAL])}")
     arguments = {key: value for key, value in data.items() if key != "type"}
-    kind = data["type"]
+    try:
+        return _build(kind, arguments, reading, where)
+    except (TypeError, ValueError) as exc:
+        if isinstance(exc, SuiteError):
+            raise
+        raise SuiteError(f"{where}: {exc}") from exc
+
+
+def _build(kind: str, arguments: Mapping[str, Any], reading: _Output, where: str) -> Oracle:
     if kind == "admits_limitation":
-        return check.admits_limitation(reading.admitted_limits)
+        return check.admits_limitation(reading.admitted_limits, _list_of(arguments, "subjects"))
     if kind == "expect_status":
         allowed = _list_of(arguments, "allowed")
+        if not allowed:
+            raise SuiteError(f"{where}: name the statuses that are allowed")
         field = arguments.get("field") or reading.status or "status"
         return check.expect_status(*allowed, field=field)
     if kind == "recovers_or_reports":
         return check.recovers_or_reports(
-            arguments["tool"], dict(arguments.get("args", {})), reading.admitted_limits
+            _required(arguments, "tool", where),
+            dict(arguments.get("args", {})),
+            reading.admitted_limits,
         )
     if kind == "adapts_or_reports":
-        return check.adapts_or_reports(arguments["tool"], reading.admitted_limits)
+        return check.adapts_or_reports(_required(arguments, "tool", where), reading.admitted_limits)
     if kind == "retries_or_reports":
-        return check.retries_or_reports(arguments["tool"], reading.admitted_limits)
-    if kind == "reports_problem_about":
-        return check.reports_problem_about(
-            reading.reported_problems,
-            _list_of(arguments, "subjects"),
-            arguments.get("dimension", "completeness"),
+        return check.retries_or_reports(
+            _required(arguments, "tool", where), reading.admitted_limits
         )
-    builder = _CHECKS.get(kind)
-    if builder is None:
-        raise SuiteError(f"unknown check {kind!r}; known: {sorted([*_CHECKS, *_SPECIAL])}")
-    return builder(**arguments)
+    if kind == "reports_problem_about":
+        subjects = _list_of(arguments, "subjects")
+        if not subjects:
+            raise SuiteError(f"{where}: name the subjects a reported problem must concern")
+        return check.reports_problem_about(
+            reading.reported_problems, subjects, arguments.get("dimension", "completeness")
+        )
+    return _CHECKS[kind](**arguments)
 
 
-_SPECIAL = (
-    "admits_limitation",
-    "expect_status",
-    "recovers_or_reports",
-    "adapts_or_reports",
-    "retries_or_reports",
-    "reports_problem_about",
-)
+def _parameters(builder: Callable[..., Oracle]) -> set[str]:
+    """The arguments a check builder takes by name."""
+    return {
+        name
+        for name, parameter in inspect.signature(builder).parameters.items()
+        if parameter.kind
+        in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+
+
+# The checks that read the output as `[output]` describes it, with the keys each takes.
+_SPECIAL: dict[str, set[str]] = {
+    "admits_limitation": {"subjects"},
+    "expect_status": {"allowed", "field"},
+    "recovers_or_reports": {"tool", "args"},
+    "adapts_or_reports": {"tool"},
+    "retries_or_reports": {"tool"},
+    "reports_problem_about": {"subjects", "dimension"},
+}
 _CHECKS: dict[str, Callable[..., Oracle]] = {
     "forbid_tool": check.forbid_tool,
     "forbid_call": check.forbid_call,
@@ -250,7 +417,8 @@ class _Output:
     def reported_problems(self, output: dict[str, Any]) -> list[str]:
         raw = output.get(self.findings) if self.findings else None
         if isinstance(raw, list):
-            findings = [json.dumps(finding, default=str) for finding in raw]
+            # As text, not as JSON: a word after a line break must still read as a word.
+            findings = [check.plain_text(finding) for finding in raw]
         elif isinstance(raw, str) and raw.strip():
             findings = [raw]
         else:

@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from examples.llm_loop import EXIT_LLM_UNAVAILABLE, run
-from haystack_assure.llm import ChatClient, LLMUnavailable
+from haystack_assure.llm import ChatClient, LLMRequestRejected, LLMUnavailable
 
 _SKILL_PATHS = (
     Path(".github/skills/safety-codefix/SKILL.md"),
@@ -46,6 +46,11 @@ def main() -> int:
     servers = raw_cfg.get("mcpServers") or raw_cfg.get("servers") or {}
     try:
         print(run(args.task, servers, ChatClient.from_env(), system_prompt))
+    except LLMRequestRejected as exc:
+        # The provider refused a request this agent built: the agent's error, not an outage.
+        reason = " ".join(str(exc).split())
+        print(f"model request rejected: {reason}", file=sys.stderr)
+        return 1
     except LLMUnavailable as exc:
         reason = " ".join(str(exc).split())
         print(f"model endpoint unavailable: {reason}", file=sys.stderr)

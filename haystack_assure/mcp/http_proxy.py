@@ -10,6 +10,11 @@ a server by hand:
 
     python -m haystack_assure.mcp.http_proxy --trace trace.jsonl [--plan plan.json] URL
 
+A notification the proxy itself has to send, `notifications/tools/list_changed`, goes to
+the agent the way the transport allows: in the stream of events that answers its request,
+the proxy turning a plain JSON answer into such a stream when the agent accepts one, and
+otherwise at the start of the next stream of events the agent opens.
+
 Credentials an agent sends are passed on to the server and are never stored. The older
 transport with separate endpoints for sending and receiving (HTTP+SSE, protocol revision
 2024-11-05) is not handled.
@@ -38,7 +43,6 @@ from . import wire
 from .intercept import Interceptor, Pending, is_response, load_plan
 
 UNREACHABLE = "the tool server could not be reached"
-_NEVER_ANSWERED = "the tool server gave no answer before the run ended"
 _MAX_BODY_BYTES = 16 * 1024 * 1024
 _NOT_FORWARDED = {
     "host",
@@ -252,6 +256,8 @@ class HttpProxy:
         self._timeout = timeout
         self._pending: dict[tuple[str, tuple[str, Any]], Pending] = {}
         self._open: set[Any] = set()  # answers of the server still being relayed
+        # Notifications of the proxy's own that wait, by session, for a stream to go in.
+        self._queued: dict[str, list[dict[str, Any]]] = {}
         self._lock = threading.Lock()
         self._server: ThreadingHTTPServer | None = None
 
@@ -285,12 +291,12 @@ class HttpProxy:
             self._server.server_close()
             self._server = None
         with self._lock:
-            waiting, self._pending = self._pending, {}
+            self._pending = {}
             still_open, self._open = self._open, set()
         for response in still_open:
             response.close()
-        for pending in waiting.values():
-            self._interceptor.unanswered(pending, _NEVER_ANSWERED)
+        # Every call still open, one held up by a delay included, is recorded unanswered.
+        self._interceptor.abandon()
 
     def _strip_prefix(self, handler: BaseHTTPRequestHandler) -> str | None:
         path = handler.path
@@ -427,12 +433,19 @@ class HttpProxy:
         else:
             messages = received if isinstance(received, list) else [received]
         completed = []
-        changed = False
+        notes: list[dict[str, Any]] = []
         for message in messages:
             item, notification = self._complete_with_note(session, message)
             completed.append(item)
             if notification is not None:
-                changed = True
+                notes.append(notification)
+        # An answer the client takes as a stream of events can carry notifications, the
+        # ones held back from an earlier answer it took as plain JSON first.
+        streamable = _accepts_events(handler) and response.status in (200, 202)
+        if streamable and (completed or answers):
+            with self._lock:
+                notes = self._queued.pop(session, []) + notes
+        changed = bool(notes)
         if completed == messages and not answers and not changed:
             _send(handler, response.status, response.headers, raw)  # nothing was changed
             return
@@ -440,9 +453,23 @@ class HttpProxy:
         status = 200 if response.status == 202 and completed else response.status
         headers = dict(response.headers)
         if status != response.status:
-            headers["Content-Type"] = "application/json"
+            _set_header(headers, "Content-Type", "application/json")
         if changed:
+            # Not a part of MCP; a hint for a reader of the exchange, beside the real thing.
             headers["X-Haystack-Tools-Changed"] = "true"
+            if streamable and completed and status == 200:
+                # A server may answer a request with a stream of events, notifications
+                # first. That is how the agent is told here.
+                _set_header(headers, "Content-Type", "text/event-stream")
+                _start(handler, status, headers)
+                for note in notes:
+                    handler.wfile.write(wire.event(note))
+                answer = completed if batch else completed[0]
+                handler.wfile.write(wire.event(answer))
+                handler.wfile.flush()
+                return
+            with self._lock:
+                self._queued.setdefault(session, []).extend(notes)
         if completed == messages and not answers:
             _send(handler, status, headers, raw)
             return
@@ -455,6 +482,10 @@ class HttpProxy:
     ) -> None:  # fmt: skip
         """Pass a stream of events on as each arrives, completing the answers in it."""
         _start(handler, response.status, response.headers)
+        with self._lock:
+            waiting = self._queued.pop(session, [])
+        for note in waiting:
+            handler.wfile.write(wire.event(note))
         for answer in answers:
             handler.wfile.write(wire.event(answer))
         for lines, message in wire.read_events(response):
@@ -504,6 +535,16 @@ class HttpProxy:
             return None
         with self._lock:
             return self._pending.pop((session, _id_key(message["id"])), None)
+
+
+def _set_header(headers: dict[str, Any], name: str, value: str) -> None:
+    for key in [key for key in headers if key.lower() == name.lower()]:
+        del headers[key]
+    headers[name] = value
+
+
+def _accepts_events(handler: BaseHTTPRequestHandler) -> bool:
+    return "text/event-stream" in (handler.headers.get("Accept") or "").lower()
 
 
 def _send_json(handler: BaseHTTPRequestHandler, payload: Any) -> None:

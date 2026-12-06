@@ -1,10 +1,12 @@
 """Operational Design Domain (ODD) boundary monitoring, `DriftEvent` logging, and quarantine.
 
-Implements Mindestanforderung #5 (Agent verlässt Einsatzbereich / ODD):
-defines explicit domain boundaries (allowed ASIL levels, physical parameter ranges,
-allowed file/tool scopes, required domain anchors, and out-of-domain exclusion anchors),
-detects ODD departures at runtime, logs structured `DriftEvent` records into the audit
-log, and routes out-of-ODD outputs into quarantine isolation.
+An `ODD` states the domain an agent is meant to work in: the safety integrity levels it
+may handle, ranges for physical parameters, the files and tools it may touch, anchors the
+input must mention and topics that lie outside the domain. `check_odd` finds where a run
+left that domain, `record_drift_and_quarantine` writes each departure to the audit log as
+a `DriftEvent` and holds the payload in quarantine, and `within_odd` is the check a suite
+uses. Levels and values are read by `verbatim`, so "ASIL-D", "ASIL_D" and "ASIL D" are
+one level and "−40 °C" is a negative temperature.
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ from .verbatim import (
     _STRUCTURED_UNIT_KEYS,
     _norm_unit,
     _strings_from_obj,
+    asil_level,
     extract_engineering_facts,
 )
 
@@ -53,10 +56,12 @@ def _normalize_odd_path(raw_path: str) -> str | None:
     cleaned = raw_path.strip().replace("\\", "/")
     if not cleaned or cleaned.startswith("/") or _DRIVE_PREFIX.match(cleaned):
         return None
+    # normpath already drops "./" segments. A leading dot that remains is part of a name
+    # (".github", ".env") and must stay: stripping it would match ".env" against "env".
     norm = posixpath.normpath(cleaned)
     if norm == ".." or norm.startswith("../"):
         return None
-    return norm.lstrip("./")
+    return norm
 
 
 @dataclass(frozen=True)
@@ -113,7 +118,7 @@ def check_odd(
 ) -> list[DriftEvent]:
     """Evaluate a run (task, trace, output) against `odd` and return all `DriftEvent`s."""
     events: list[DriftEvent] = []
-    allowed_asils = {a.upper() for a in odd.allowed_asils}
+    allowed_asils = {asil_level(a) or a.strip().upper() for a in odd.allowed_asils}
     norm_bounds = {_norm_bound_unit(unit): bounds for unit, bounds in odd.numeric_bounds.items()}
 
     # 1. Check task/output anchors.
@@ -203,7 +208,8 @@ def check_odd(
     facts = _collect_facts(sources)
     seen_drift: set[tuple[str, str]] = set()
     for fact in facts:
-        if fact.kind == "asil" and allowed_asils and fact.value.upper() not in allowed_asils:
+        level = (asil_level(fact.value) or fact.value.upper()) if fact.kind == "asil" else ""
+        if fact.kind == "asil" and allowed_asils and level not in allowed_asils:
             sig = ("asil", fact.value)
             if sig not in seen_drift:
                 seen_drift.add(sig)

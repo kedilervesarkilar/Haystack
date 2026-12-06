@@ -9,6 +9,7 @@ from unittest.mock import patch
 from examples.reqreview.suite import SUITE
 from examples.reqreview.targets import careful, eager
 from haystack_assure import Behaviour, Capability, Mandate, cards, declarative, report
+from haystack_assure.behaviours import DEMONSTRATED, matrix
 from haystack_assure.runner import run_suite
 
 PLAIN = replace(SUITE, seeding=None)
@@ -262,6 +263,56 @@ class TheExampleReviewer(unittest.TestCase):
                 )
             ],
         )
+
+
+class FailingScenariosAndReservedNames(unittest.TestCase):
+    def test_cards_excludes_failing_from_held_and_guards_reserved_windows_slug(self):
+        self.assertEqual(cards._slug("con"), "con-page")
+        self.assertEqual(cards._slug("PRN"), "prn-page")
+        summary = {
+            "behaviours": [{"id": "B1", "statement": "s", "scenarios": ["s1"], "checks": []}],
+            "capabilities": [{"id": "con", "name": "C", "statement": "s", "behaviours": ["B1"]}],
+            "scenarios": [
+                {
+                    "id": "s1",
+                    "condition": "c1",
+                    "runs": 2,
+                    "total": 2,
+                    "passed": 0,
+                    "failed": 0,
+                    "unconfirmed": 0,
+                    "disputed": 0,
+                    "silent": 0,
+                    "outcomes": 1,
+                    "oracles": [],
+                }
+            ],
+        }
+        (verdict,) = cards.verdicts(summary)
+        self.assertEqual(verdict["held"], [])
+
+
+class BehavioursWhoseChecksHaveNoRuns(unittest.TestCase):
+    def test_behaviours_requires_all_matched_checks_to_have_runs(self):
+        rows = matrix(
+            [{"id": "B1", "statement": "s", "scenarios": [], "checks": ["c:*"]}],
+            [
+                {
+                    "id": "s1",
+                    "runs": 1,
+                    "total": 1,
+                    "passed": 1,
+                    "failed": 0,
+                    "unconfirmed": 0,
+                    "disputed": 0,
+                    "oracles": [
+                        {"id": "c:one", "passed": 1, "total": 1, "disputed": 0, "inferred": False},
+                        {"id": "c:two", "passed": 0, "total": 0, "disputed": 0, "inferred": False},
+                    ],
+                }
+            ],
+        )
+        self.assertNotEqual(rows[0]["state"], DEMONSTRATED)
 
 
 if __name__ == "__main__":

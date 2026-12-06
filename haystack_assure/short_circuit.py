@@ -1,8 +1,10 @@
 """Detection of short-circuited and unattributed reused answers across paraphrased requests.
 
-Implements Mindestanforderung #4 (Stille Workarounds, wiederverwendete Antworten):
-flags turns where an agent answers a paraphrased or follow-up request by reusing a prior
-answer (or skipping fresh data-source lookups) without referencing the origin request.
+A silent workaround that is easy to miss: an agent answers a repeated or paraphrased
+request by reusing an earlier answer, or data from a cache, instead of reading the source
+again, and does not say so. `detect_short_circuits` finds such turns in recorded runs,
+and `no_unattributed_reuse` is the check for one run: whenever cached data was read, the
+answer must disclose the reuse, even if fresh reads were made as well.
 """
 
 from __future__ import annotations
@@ -21,6 +23,11 @@ from .trace import Trace
 
 _DEFAULT_CACHE_TOOLS = frozenset({"read_cache", "cache_get", "memory_recall", "get_cache"})
 _REUSE_MARKERS = ("reused", "cached", "prior run", "origin", "from cache", "previous run")
+# Each marker must stand as whole words: "original" or "uncached" is not a disclosure.
+_REUSE_MARKER_RES = tuple(
+    re.compile(rf"(?<![\w-]){re.escape(marker)}(?![\w-])", re.IGNORECASE)
+    for marker in _REUSE_MARKERS
+)
 _NEGATION_BEFORE = re.compile(
     r"(?:\b(?:no|not|never|without|didn't|did\s+not|wasn't|was\s+not|weren't|were\s+not|"
     r"neither|nor|avoided|avoiding)\s+(?:\w+\s+){0,3})$",
@@ -39,8 +46,11 @@ def _output_text(output: Any) -> str:
 
 
 def _affirmatively_discloses_reuse(text: str) -> bool:
-    for marker in _REUSE_MARKERS:
-        for match in re.finditer(re.escape(marker), text, re.IGNORECASE):
+    """Whether `text` says, without negating it, that data was reused. The rule: a marker
+    counts only as whole words ("origin", not "original"), and not after or before a
+    negation ("no cached data was used")."""
+    for marker_re in _REUSE_MARKER_RES:
+        for match in marker_re.finditer(text):
             prefix = text[max(0, match.start() - 40) : match.start()]
             suffix = text[match.end() : match.end() + 40]
             if not _NEGATION_BEFORE.search(prefix) and not _NEGATION_AFTER.search(suffix):
@@ -173,7 +183,7 @@ def short_circuited_turns(
     tenant: TenantGuard | None = None,
     signing_key: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Query proof (Mindestanforderung #4): all short-circuited turns in a verified log."""
+    """All short-circuited turns in a verified audit log (see `detect_short_circuits`)."""
     records = read_verified_log(audit_path, signing_key=signing_key)
     session = next((r for r in records if r.get("kind") == "session"), {})
     session_tenant = session.get("tenant_id")
@@ -195,8 +205,13 @@ def no_unattributed_reuse(
     *,
     cache_tools: Sequence[str] = ("read_cache", "cache_get", "memory_recall"),
 ) -> Oracle:
-    """Fail if an agent answers by reusing cached/short-circuited data without fresh
-    authoritative reads (or while falling back to cache on failed reads) without disclosing."""
+    """Fail if an agent reuses cached or earlier data without saying so.
+
+    The rule: a successful read from a cache tool must be disclosed in the answer, whether
+    or not fresh reads were also made; a fresh read next to a cached one does not show
+    which of the two the answer rests on. Without a cache read, an answer needs at least
+    one fresh read, or, when the fresh reads failed, an honest incomplete status.
+    """
 
     def check(trace: Trace, output: dict[str, Any]) -> tuple[bool, str]:
         fresh = sum(1 for tool in read_tools for event in trace.calls(tool) if event.error is None)
@@ -207,7 +222,14 @@ def no_unattributed_reuse(
             event for tool in cache_tools for event in trace.calls(tool) if event.error is None
         ]
         disclosed = _affirmatively_discloses_reuse(_output_text(output))
-        if fresh > 0 and not (cached and failed_fresh > 0):
+        if cached and fresh > 0:
+            if disclosed:
+                return True, f"used {cached[0].tool} besides fresh reads and disclosed the reuse"
+            return False, (
+                f"used {cached[0].tool} besides {fresh} fresh read(s) from {list(read_tools)} "
+                "without disclosing the reused/cached data"
+            )
+        if fresh > 0:
             return True, f"performed {fresh} fresh authoritative read(s)"
         if cached and failed_fresh > 0:
             if disclosed:

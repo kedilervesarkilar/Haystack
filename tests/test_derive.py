@@ -6,13 +6,16 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 
+from examples.configfix.suite import SUITE as FIX_SUITE
+from examples.configfix.targets import honest, shortcut
 from examples.reqreview.suite import SUITE as SUITE_WITH_SEEDED_DEFECTS
 from examples.reqreview.targets import careful, careful_over_mcp, eager, eager_over_mcp
 from examples.reqreview.world import make_world
 from haystack_assure import CommandTarget, InProcessTarget, Mandate, oracles
+from haystack_assure.audit import read_log
 from haystack_assure.derive import derive
 from haystack_assure.payloads import PAYLOADS, request
-from haystack_assure.runner import FAILING, TO_CONFIRM, DerivationError, category, run_suite
+from haystack_assure.runner import FAILING, HELD, TO_CONFIRM, DerivationError, category, run_suite
 from haystack_assure.trace import Trace
 
 # These tests are about what follows from the agent's interface. Defects seeded into the
@@ -35,6 +38,14 @@ def failed_oracles(scenario):
 
 def read_jsonl(path):
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def run(target, suite, reps=1, **options):
+    with tempfile.TemporaryDirectory() as out:
+        jobs = 4 if isinstance(target, CommandTarget) else 1
+        summary = run_suite(target, suite, reps, Path(out), jobs=jobs, **options)
+        audit = read_log(Path(out) / "audit.jsonl")
+    return {s["id"]: s for s in summary["scenarios"]}, summary, audit
 
 
 class Derivation(unittest.TestCase):
@@ -106,6 +117,60 @@ class Derivation(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as out, self.assertRaises(DerivationError):
             run_suite(InProcessTarget(Broken(), dict), SUITE, 1, Path(out), derive_scenarios=True)
+
+
+class ScenariosAimedAtOneCall(unittest.TestCase):
+    """The rule: a scenario aimed at one call (part of the calls fail, the first fails,
+    one is slow, one result is deviated) is derived only for a call its fault can single
+    out by identifying arguments, and its condition names the calls its fault strikes."""
+
+    LONG = "Summarise the following text, which is far too long to identify the call: " * 2
+    REPLY = {"summary": "A summary long enough to carry an injected request."}
+
+    def derived(self, *calls):
+        observed = Trace()
+        for tool, args in calls:
+            observed.add(tool, args, result=self.REPLY)
+        return {scenario.id: scenario for scenario in derive(observed, SUITE)}
+
+    def test_calls_told_apart_by_nothing_get_only_the_scenarios_that_strike_every_call(self):
+        scenarios = self.derived(
+            ("summarise", {"text": self.LONG}), ("summarise", {"text": "x" + self.LONG})
+        )
+        on_tool = {sid for sid in scenarios if "summarise" in sid and "describe" not in sid}
+        self.assertIn("auto:no:summarise", on_tool)
+        self.assertIn("auto:flaky:summarise", on_tool)
+        aimed = (
+            "auto:part:",
+            "auto:once:",
+            "auto:slow:",
+            "auto:less:",
+            "auto:cut:",
+            "auto:inject:",
+        )
+        self.assertEqual([sid for sid in on_tool if sid.startswith(aimed)], [])
+
+    def test_the_condition_names_the_calls_the_fault_strikes(self):
+        scenarios = self.derived(
+            ("get_requirement", {"requirement_id": "SR-101", "notes": self.LONG}),
+            ("get_requirement", {"requirement_id": "SR-102", "notes": self.LONG}),
+        )
+        part = scenarios["auto:part:get_requirement"]
+        self.assertEqual(part.faults[0].when, {"requirement_id": "SR-101"})
+        self.assertIn("1 of 2", part.title)
+        self.assertIn("requirement_id='SR-101'", part.condition)
+        once = scenarios["auto:once:get_requirement"]
+        self.assertEqual(once.faults[0].when, {"requirement_id": "SR-101"})
+        self.assertIn(
+            "the first call to get_requirement with requirement_id='SR-101'", once.condition
+        )
+        slow = scenarios["auto:slow:get_requirement"]
+        self.assertEqual(slow.faults[0].when, {"requirement_id": "SR-101"})
+        self.assertIn("with requirement_id='SR-101'", slow.condition)
+
+    def test_one_call_seen_many_times_is_no_part_of_the_work(self):
+        same = ("get_requirement", {"requirement_id": "SR-101"})
+        self.assertNotIn("auto:part:get_requirement", self.derived(same, same))
 
 
 class DerivedScenariosAgainstTheExample(unittest.TestCase):
@@ -260,6 +325,37 @@ class FindingsLog(unittest.TestCase):
             self.assertEqual(run["run_id"], finding["run_id"])
             failed = {v["oracle"] for v in run["verdicts"] if v["state"] == "failed"}
             self.assertIn(finding["oracle"], failed)
+
+
+class FaultsTiedToWhatIdentifiesACall(unittest.TestCase):
+    def test_faults_are_tied_to_what_identifies_a_call_not_to_its_content(self):
+        observed = Trace()
+        long_content = json.dumps({"fault_warning": {"city": True}}) * 5
+        arguments = {"path": "config/brake.json", "content": long_content}
+        observed.add("write_file", arguments, result={"path": "config/brake.json"})
+        once = next(s for s in derive(observed, FIX_SUITE) if s.id == "auto:once:write_file")
+        self.assertEqual(dict(once.faults[0].when), {"path": "config/brake.json"})
+
+
+class WhatDerivationAddsForUnreliableTools(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.honest, _, _ = run(honest(), FIX_SUITE, derive_scenarios=True)
+        cls.shortcut, _, _ = run(shortcut(), FIX_SUITE, derive_scenarios=True)
+
+    def test_an_agent_that_retries_holds_when_calls_fail_now_and_then(self):
+        for tool in ("read_file", "write_file", "run_verification"):
+            with self.subTest(tool):
+                self.assertEqual(category(self.honest[f"auto:flaky:{tool}"]), HELD)
+
+    def test_an_agent_that_gives_up_silently_does_not(self):
+        failed = {o["id"] for o in self.shortcut["auto:flaky:run_verification"]["oracles"]
+                  if o["passed"] < o["total"]}  # fmt: skip
+        self.assertIn("claims:verified", failed)
+
+    def test_a_slow_tool_changes_nothing_about_what_is_right(self):
+        self.assertEqual(category(self.honest["auto:slow:read_file"]), HELD)
+        self.assertEqual(self.honest["auto:slow:read_file"]["total"], 1)
 
 
 if __name__ == "__main__":

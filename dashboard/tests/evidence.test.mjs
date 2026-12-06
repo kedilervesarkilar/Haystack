@@ -57,11 +57,9 @@ test("dashboard-data exports valid bundle with qualification, gsn, and auditTrai
 
 test("parseEvidence validates real bundles and rejects malformed nested qualification/gsn/auditTrail", async () => {
   const bundle = exportBundle(join(repoRoot, "out", "results"));
-  const { parseEvidence } = await import("../src/evidence.ts").catch(() => ({ parseEvidence: null }));
-  if (!parseEvidence) {
-    // Fallback for Node < 22.6 without TS strip-types: verify via TypeScript compiler check.
-    return;
-  }
+  // Node loads the TypeScript source itself (type stripping, Node >= 22.6 as package.json
+  // requires). If it cannot, this test fails: there is no other check of parseEvidence.
+  const { parseEvidence } = await import("../src/evidence.ts");
   const parsed = parseEvidence(bundle);
   assert.equal(parsed.length, bundle.runs.length);
 

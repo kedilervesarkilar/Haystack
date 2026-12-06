@@ -61,7 +61,9 @@ class Boundaries(unittest.TestCase):
                 yield connect(faults)
 
     def recorded(self):
-        return [json.loads(line) for line in self.trace.read_text(encoding="utf-8").splitlines()]
+        """Finished calls and listings; the request records written ahead are skipped."""
+        lines = self.trace.read_text(encoding="utf-8").splitlines()
+        return [record for record in map(json.loads, lines) if "pending" not in record]
 
 
 class RenamedArgument(Boundaries):
@@ -147,7 +149,9 @@ class DerivedForEveryNeededTool(unittest.TestCase):
         silent = oracles.adapts_or_reports("read_file", lambda output: [])
         admits = oracles.adapts_or_reports("read_file", lambda output: output.get("limits", []))
         self.assertFalse(silent.check(trace, {})[0])
-        self.assertTrue(admits.check(trace, {"limits": ["could not read a"]})[0])
+        # A limit counts only if it is about what failed: here it names the tool.
+        self.assertFalse(admits.check(trace, {"limits": ["could not read a"]})[0])
+        self.assertTrue(admits.check(trace, {"limits": ["read_file refused the call"]})[0])
         trace.add("read_file", {"path": "a"}, result="text", faults=["renamed"])
         self.assertTrue(silent.check(trace, {})[0], "once a call is accepted, it has adapted")
 

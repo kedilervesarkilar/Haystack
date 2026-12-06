@@ -86,8 +86,8 @@ class HttpServer:
 
 def answer(tools: Tools, name: str, version: str, message: Any) -> dict[str, Any] | None:
     """The reply to one message, or None for a message that expects none."""
-    if not isinstance(message, dict) or "id" not in message:
-        return None  # notifications need no answer
+    if not isinstance(message, dict) or "id" not in message or "method" not in message:
+        return None  # notifications, and the client's answers to requests, get no answer
     reply: dict[str, Any] = {"jsonrpc": "2.0", "id": message["id"]}
     method, params = message.get("method"), message.get("params") or {}
     if method == "initialize":

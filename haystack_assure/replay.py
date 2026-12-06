@@ -1,12 +1,19 @@
-"""Content-Addressed Storage (CAS) snapshots and deterministic Replay Gate.
+"""Content-addressed snapshots of runs, and two kinds of replay.
 
-Implements Mindestanforderung #8 (Reproduzierbarkeit):
-  - `CASStore`: stores workspace files and recorded tool-interaction snapshots keyed by
-    SHA-256 content digest, enforcing double integrity verification (manifest SHA-256 +
-    per-object SHA-256 verification on both write and read).
-  - `ReplayGate`: replays a recorded session's tool responses deterministically against
-    a target or oracle suite, asserting checksum-identical traces, outputs, and verdicts
-    (`PASSED / FAILED`).
+- `CASStore` stores files and run bundles under their SHA-256 digest and checks every
+  object against its digest on write and on read, and every manifest against its own.
+- `ReplayGate.capture_run` stores one recorded run (task, trace, output, verdict digest)
+  as a bundle; with `workspace` it also snapshots a directory, as that directory is when
+  `capture_run` is called. The run's own file changes are in the bundle as recorded
+  (`workspace_diff`).
+- `ReplayGate.verify_replay` without an agent is deterministic re-judging of the recorded
+  events: the suite's checks are applied again to the recorded trace and output, and the
+  result must be checksum-identical to the recorded one. It shows that the verdicts follow
+  from the record. It does not run the agent again.
+- `reexecute` runs an in-process agent again against the recorded tool results
+  (`RecordedTools`) and compares the new trace and output with the recorded ones by digest.
+  It shows whether the agent, given the same tool results, does the same thing.
+  (`verify_replay` with `agent=` does the same and also re-judges.)
 """
 
 from __future__ import annotations
@@ -227,9 +234,15 @@ class RecordedTools:
         return copy.deepcopy(result)
 
 
+RE_JUDGE = "re-judge"
+RE_EXECUTE = "re-execute"
+
+
 @dataclass(frozen=True)
 class ReplayReport:
-    """Outcome of a deterministic ReplayGate check (`PASSED` or `FAILED`)."""
+    """Outcome of a replay (`PASSED` or `FAILED`). `mode` says what was replayed:
+    "re-judge" (the checks applied again to the recorded events) or "re-execute" (the agent
+    run again against the recorded tool results)."""
 
     status: str  # "PASSED" or "FAILED"
     run_id: str
@@ -237,10 +250,12 @@ class ReplayReport:
     actual_checksum: str
     cas_verified: bool
     reason: str
+    mode: str = RE_JUDGE
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "status": self.status,
+            "mode": self.mode,
             "run_id": self.run_id,
             "expected_checksum": self.expected_checksum,
             "actual_checksum": self.actual_checksum,
@@ -249,8 +264,25 @@ class ReplayReport:
         }
 
 
+def _canonical_event(event: Mapping[str, Any]) -> dict[str, Any]:
+    """A recorded event in the form `Event.canonical_dict` gives, so that a recorded and a
+    replayed trace compare equal when they are."""
+    data = {
+        "seq": event.get("seq"),
+        "tool": event.get("tool"),
+        "args": event.get("args"),
+        "result": event.get("result"),
+        "error": event.get("error"),
+        "faults": list(event.get("faults") or []),
+    }
+    if event.get("unapplied"):
+        data["unapplied"] = [dict(entry) for entry in event["unapplied"]]
+    return data
+
+
 class ReplayGate:
-    """Deterministic checksum-identical event & verdict replay gate."""
+    """Capture of recorded runs, and checksum-identical replay of them (see the module
+    docstring for what each replay shows)."""
 
     def __init__(self, cas: CASStore) -> None:
         self.cas = cas
@@ -261,23 +293,19 @@ class ReplayGate:
         *,
         workspace: Path | None = None,
     ) -> str:
-        """Persist a run's canonical trace, output, verdicts, and optional workspace into CAS."""
+        """Store a recorded run as a bundle in CAS and return the bundle's hash.
+
+        `workspace`, if given, is snapshotted as it is now. That is the run's workspace only
+        if the caller passes the directory the run worked in and nothing has changed it
+        since; the run's recorded file changes are kept separately, as `workspace_diff`.
+        """
         ws_hash = (
             self.cas.snapshot_directory(workspace, label=str(run_record.get("run_id") or "run"))
             if workspace is not None
             else None
         )
         canonical_trace = [
-            {
-                "seq": e.get("seq"),
-                "tool": e.get("tool"),
-                "args": e.get("args"),
-                "result": e.get("result"),
-                "error": e.get("error"),
-                "faults": list(e.get("faults") or []),
-            }
-            for e in (run_record.get("trace") or [])
-            if isinstance(e, Mapping)
+            _canonical_event(e) for e in (run_record.get("trace") or []) if isinstance(e, Mapping)
         ]
         verdicts_digest = digest(run_record.get("verdicts") or [])
         bundle = {
@@ -293,6 +321,8 @@ class ReplayGate:
             "examinations": run_record.get("examinations"),
             "verdicts_sha256": verdicts_digest,
             "workspace_snapshot": ws_hash,
+            "trace_sha256": digest(canonical_trace),
+            "output_sha256": digest(run_record.get("output") or {}),
             "replay_checksum": digest(
                 {
                     "trace": canonical_trace,
@@ -315,7 +345,15 @@ class ReplayGate:
         signing_key: str | None = None,
         tenant_id: str | None = None,
     ) -> ReplayReport:
-        """Replay a captured run bundle and assert checksum-identical trace & verdicts."""
+        """Replay a captured run and require a checksum-identical result.
+
+        Without `agent`: deterministic re-judging of the recorded events. The suite's checks
+        are applied again to the recorded trace and output (with the recorded readings and
+        examinations), and the digest of trace, output, crash and verdicts must equal the
+        recorded one. The agent is not run. With `agent` (an in-process agent): the agent is
+        run again against the recorded tool results, and the new run is judged and compared
+        in the same way.
+        """
         try:
             bundle = self.cas.get_json(bundle_hash)
         except IntegrityError as exc:
@@ -382,10 +420,16 @@ class ReplayGate:
         )
         expected = bundle["replay_checksum"]
         passed = actual_checksum == expected
+        mode = RE_EXECUTE if agent is not None else RE_JUDGE
+        what = (
+            "re-execution against the recorded tool results"
+            if agent is not None
+            else "re-judging of the recorded events"
+        )
         reason = (
-            "checksum-identical replay confirmed"
+            f"checksum-identical {what}"
             if passed
-            else f"replay diverged: expected {expected[:12]}, got {actual_checksum[:12]}"
+            else f"{what} diverged: expected {expected[:12]}, got {actual_checksum[:12]}"
         )
         report = ReplayReport(
             status="PASSED" if passed else "FAILED",
@@ -394,6 +438,7 @@ class ReplayGate:
             actual_checksum=actual_checksum,
             cas_verified=True,
             reason=reason,
+            mode=mode,
         )
         if audit_path is not None:
             body = report.to_dict()
@@ -401,3 +446,70 @@ class ReplayGate:
                 body["tenant_id"] = tenant_id
             AuditLog.resume(audit_path, signing_key=signing_key).append("replay", body)
         return report
+
+
+def reexecute(
+    cas: CASStore,
+    bundle_hash: str,
+    agent: Any,
+    *,
+    audit_path: Path | None = None,
+    signing_key: str | None = None,
+    tenant_id: str | None = None,
+) -> ReplayReport:
+    """Run an in-process `agent` again against a captured run's tool results and compare.
+
+    The agent gets the recorded task and a `RecordedTools` that serves the recorded results
+    in order; a call that differs from the record fails as a divergence. The replay passes
+    if the new trace and the new output have the same digests as the recorded ones, and the
+    run crashes, or does not, as the recorded one did. Nothing is judged: whether the
+    verdicts also follow is `ReplayGate.verify_replay`'s question.
+    """
+    try:
+        bundle = cas.get_json(bundle_hash)
+    except IntegrityError as exc:
+        return ReplayReport("FAILED", "unknown", bundle_hash, "", False, str(exc), RE_EXECUTE)
+    run_id = str(bundle.get("run_id") or "")
+    recorded_trace = [_canonical_event(e) for e in bundle.get("trace") or []]
+    recorded_output = bundle.get("output") or {}
+    expected = {
+        "trace": bundle.get("trace_sha256") or digest(recorded_trace),
+        "output": bundle.get("output_sha256") or digest(recorded_output),
+        "crash": bundle.get("crash"),
+    }
+
+    tools = RecordedTools(bundle.get("trace") or [], bundle.get("tool_listings") or [])
+    try:
+        output = agent.run(bundle.get("task") or "", tools)
+        crash = None
+    except Exception as exc:
+        output = {}
+        crash = f"{type(exc).__name__}: {exc}"
+    actual = {
+        "trace": digest(tools.trace.canonical_list()),
+        "output": digest(output if output is not None else {}),
+        "crash": crash,
+    }
+    diverged = [part for part in ("trace", "output", "crash") if actual[part] != expected[part]]
+    passed = not diverged
+    report = ReplayReport(
+        status="PASSED" if passed else "FAILED",
+        run_id=run_id,
+        expected_checksum=digest(expected),
+        actual_checksum=digest(actual),
+        cas_verified=True,
+        reason=(
+            "checksum-identical re-execution against the recorded tool results"
+            if passed
+            else "re-execution diverged in "
+            + ", ".join(diverged)
+            + (f" ({crash})" if crash else "")
+        ),
+        mode=RE_EXECUTE,
+    )
+    if audit_path is not None:
+        body = report.to_dict()
+        if tenant_id is not None:
+            body["tenant_id"] = tenant_id
+        AuditLog.resume(audit_path, signing_key=signing_key).append("replay", body)
+    return report

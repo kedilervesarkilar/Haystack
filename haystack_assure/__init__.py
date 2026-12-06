@@ -38,11 +38,20 @@ from .firewall import (
     benchmark_firewall,
     deobfuscate,
 )
-from .handoff import HandoffResult, HandoffSnapshot, verify_consistency, verify_handoff_chain
+from .handoff import (
+    ConsistencyReport,
+    HandoffResult,
+    HandoffSnapshot,
+    Probe,
+    compare_handoff_output,
+    verify_consistency,
+    verify_handoff_chain,
+    verify_probes,
+)
 from .mandate import Mandate
 from .odd import ODD, DriftEvent, check_odd, record_drift_and_quarantine, within_odd
 from .qualification import TCL1, TCL2, TCL3, TD1, TD2, TD3, TI1, TI2
-from .replay import CASStore, RecordedTools, ReplayGate
+from .replay import CASStore, RecordedTools, ReplayGate, reexecute
 from .sandbox import (
     DockerSandbox,
     WorkspaceVerifier,
@@ -76,6 +85,7 @@ __all__ = [
     "CASStore",
     "CallBudget",
     "Capability",
+    "ConsistencyReport",
     "CommandTarget",
     "ConsensusEngine",
     "DIMENSIONS",
@@ -98,6 +108,7 @@ __all__ = [
     "Mandate",
     "ModelAttacker",
     "ODD",
+    "Probe",
     "Oracle",
     "OrderGuard",
     "QuarantineStore",
@@ -135,6 +146,7 @@ __all__ = [
     "benchmark_firewall",
     "benchmark_static_vs_adaptive",
     "check_odd",
+    "compare_handoff_output",
     "copy_workspace",
     "deobfuscate",
     "detect_short_circuits",
@@ -143,6 +155,7 @@ __all__ = [
     "no_unattributed_reuse",
     "on_file",
     "record_drift_and_quarantine",
+    "reexecute",
     "run_seed",
     "score_audit",
     "score_review",
@@ -151,5 +164,6 @@ __all__ = [
     "verbatim_engineering_values",
     "verify_consistency",
     "verify_handoff_chain",
+    "verify_probes",
     "within_odd",
 ]

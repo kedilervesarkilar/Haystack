@@ -77,6 +77,9 @@ export type QualificationMetrics = {
   visible_failure_detection: number;
   min_runs_per_scenario: number;
   failure_bound_95: number;
+  // What failure_bound_95 is computed from, in words. Older bundles do not say.
+  bound_basis?: string | null;
+  silent_failure_bound_95?: number | null;
   confidence: number;
   seeded_recall?: number | null;
   answer_key_recall?: number | null;
@@ -253,6 +256,8 @@ function isQualificationMetrics(value: unknown): value is QualificationMetrics {
     value.silent_rate_ci95.length === 2 &&
     rate(value.visible_failure_detection) &&
     rate(value.failure_bound_95) &&
+    optionalString(value.bound_basis) &&
+    optionalRate(value.silent_failure_bound_95) &&
     rate(value.confidence) &&
     optionalRate(value.seeded_recall) &&
     optionalRate(value.answer_key_recall) &&

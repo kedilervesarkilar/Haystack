@@ -9,6 +9,11 @@ function tclTone(tcl: string): Tone {
   return "red";
 }
 
+function bound(value: number): string {
+  if (value >= 1) return "unbounded";
+  return value < 0.01 ? "< 1%" : `≤ ${percent(value)}`;
+}
+
 export function QualificationView({ run }: { run: EvidenceRun }) {
   const qual = run.qualification;
   const prov = run.provenance;
@@ -63,18 +68,22 @@ export function QualificationView({ run }: { run: EvidenceRun }) {
             </ul>
             <dl className="detail-grid compact-grid">
               <div><dt>Exercised runs</dt><dd>{number(m.runs_exercised)} ({number(m.runs_passed)} passed)</dd></div>
+              <div><dt>Min runs / scenario</dt><dd>{number(m.min_runs_per_scenario)}</dd></div>
+              {/* Each bound is shown with what it is a bound on; a bound whose basis the
+                  bundle does not state is said to be so, not put under another label. */}
               <div>
-                <dt>Min runs / scenario</dt>
+                <dt>95% failure bound</dt>
                 <dd>
-                  {number(m.min_runs_per_scenario)} (95% bound{" "}
-                  {m.failure_bound_95 >= 1
-                    ? "unbounded"
-                    : m.failure_bound_95 < 0.01
-                      ? "< 1%"
-                      : `≤ ${percent(m.failure_bound_95)}`}
-                  )
+                  {bound(m.failure_bound_95)}
+                  <div><small className="quiet">{m.bound_basis ?? "basis not stated in this bundle"}</small></div>
                 </dd>
               </div>
+              {m.silent_failure_bound_95 != null && (
+                <div>
+                  <dt>95% silent-failure bound</dt>
+                  <dd>{bound(m.silent_failure_bound_95)}</dd>
+                </div>
+              )}
               {m.seeded_recall != null && (
                 <div><dt>Seeded defect recall</dt><dd>{percent(m.seeded_recall)}</dd></div>
               )}

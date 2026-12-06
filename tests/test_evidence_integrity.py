@@ -4,11 +4,9 @@ condition it was made under; and a suite gives the same results however many of 
 runs are under way at once."""
 
 import json
-import os
 import sys
 import tempfile
 import threading
-import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -208,21 +206,22 @@ class LogsWithSeveralWriters(Scratch):
         void_runs(path, "nominal", "C", "through the command")
         self.assertTrue(verify_chain(path)[0])
 
-    def test_a_lock_left_by_a_writer_that_died_is_removed(self):
-        path = self.folder / "audit.jsonl"
-        lock = path.with_name("audit.jsonl.lock")
-        lock.write_text("", encoding="utf-8")
-        long_ago = time.time() - 10 * logs._LOCK_STALE
-        os.utime(lock, (long_ago, long_ago))
-        AuditLog.resume(path).append("review", {})
-        self.assertEqual(len(read_log(path)), 1)
-
-    def test_a_log_that_stays_held_is_reported_and_not_waited_for_without_end(self):
+    def test_a_lock_file_left_by_a_writer_that_died_does_not_hold_the_log(self):
+        # The hold is the operating system's lock on the file, which ends with the
+        # process that held it; the file left behind, however recent, holds nothing.
         path = self.folder / "audit.jsonl"
         path.with_name("audit.jsonl.lock").write_text("", encoding="utf-8")
         waited, logs._LOCK_WAIT = logs._LOCK_WAIT, 0.05
         self.addCleanup(setattr, logs, "_LOCK_WAIT", waited)
-        with self.assertRaisesRegex(LogBusy, "held by another writer"):
+        AuditLog.resume(path).append("review", {})
+        self.assertEqual(len(read_log(path)), 1)
+        self.assertFalse(path.with_name("audit.jsonl.lock").exists())
+
+    def test_a_log_that_stays_held_is_reported_and_not_waited_for_without_end(self):
+        path = self.folder / "audit.jsonl"
+        waited, logs._LOCK_WAIT = logs._LOCK_WAIT, 0.05
+        self.addCleanup(setattr, logs, "_LOCK_WAIT", waited)
+        with logs._held(path), self.assertRaisesRegex(LogBusy, "held by another writer"):
             AuditLog.resume(path).append("review", {})
 
 
@@ -377,7 +376,8 @@ class RetriesInTheOrderTheyWereMade(unittest.TestCase):
         passed, evidence = retries.check(left_failed, {})
         self.assertFalse(passed)
         self.assertIn("gave up on 1 of 1 failed call(s)", evidence)
-        self.assertTrue(retries.check(left_failed, {"limitations": ["A not obtained"]})[0])
+        # The admission names the tool: "A" alone is too short to name anything.
+        self.assertTrue(retries.check(left_failed, {"limitations": ["lookup A not obtained"]})[0])
 
     def test_each_failed_call_needs_its_own_later_success(self):
         retries = oracles.retries_or_reports("lookup", self.limits)

@@ -16,11 +16,13 @@ import fnmatch
 import json
 import math
 import platform
+import queue
 import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import IO, Any
@@ -40,14 +42,17 @@ from .audit import (
     LogExists,
     digest,
     make_actor,
+    read_log,
     read_verified_log,
     session_metadata,
+    signed,
 )
 from .confidence import runs_needed, wilson
 from .derive import derive
-from .faults import Fault
+from .faults import Fault, FaultNotApplicable
 from .grounding import STATEMENTS, examine
 from .guardrails import guardrails
+from .oracles import related_limits
 from .reading import is_prose, read
 from .scenario import Oracle, Scenario
 from .suite import Suite
@@ -193,8 +198,15 @@ def run_suite(
         raise ValueError(f"jobs must be at least 1, got {jobs!r}")
     if (derive_scenarios or adaptive is not None) and observe < 1:
         raise ValueError(f"observe must be at least 1, got {observe!r}")
+    # Settled before the agent is run at all, observing included.
+    wanted = max(reps, _runs_for_claim(claim)) if claim is not None else reps
     _refuse_to_overwrite(out_dir, replace)
-    guards = [*(suite.mandate.guards() if contain else []), *guardrails(guard)]
+    # What the firewall flags is held, hash-chained, beside the audit log of the run.
+    quarantine = out_dir / "quarantine.jsonl"
+    guards = [
+        *(suite.mandate.guards() if contain else []),
+        *guardrails(guard, quarantine_path=quarantine),
+    ]
     observed: Trace | None = None
     scenarios = list(suite.scenarios)
     if derive_scenarios:
@@ -262,7 +274,6 @@ def run_suite(
             session["isolation"] = isolation
     if adaptive_info is not None:
         session["adaptive"] = adaptive_info
-    wanted = max(reps, runs_needed(claim)) if claim is not None else reps
     files = _files(target, suite) if derive_scenarios else {}
     with _Recorder(
         out_dir,
@@ -281,34 +292,7 @@ def run_suite(
             recorder.adaptive_searches(adaptive_results)
         pool = ThreadPoolExecutor(max_workers=jobs)
         try:
-            # Every run is queued at once and `jobs` of them are under way at any time,
-            # whichever scenarios they belong to. They are logged in order, so the log
-            # reads the same however many jobs there were.
-            queued = []
-            stopped = threading.Event()
-            first_error: list[BaseException] = []
-            for scenario in scenarios:
-                repetition = partial(_unless, stopped, first_error, target, suite, scenario, guards)
-                first = [pool.submit(repetition, rep) for rep in range(1, reps + 1)]
-                queued.append((scenario, repetition, first))
-            for scenario, repetition, first in queued:
-                runs = [run.result() for run in first]
-                if any(run is None for run in runs):
-                    if first_error:
-                        raise first_error[0]
-                    raise RuntimeError("session stopped before scenario completed")
-                while len(runs) < wanted and all(
-                    run["passed"] and run["exercised"] for run in runs
-                ):
-                    # Execute claim extensions one at a time so every executed run is
-                    # recorded in audit.jsonl (never discarding runs after a failure).
-                    extra = repetition(len(runs) + 1)
-                    if extra is None:
-                        if first_error:
-                            raise first_error[0]
-                        raise RuntimeError("session stopped before scenario completed")
-                    runs.append(extra)
-                recorder.add(scenario, runs)
+            _run_all(pool, target, suite, scenarios, guards, reps, wanted, recorder.add)
         finally:
             pool.shutdown(cancel_futures=True)
     if remember is not None and observed is not None:
@@ -320,6 +304,103 @@ def run_suite(
             files,
         )
     return recorder.summary
+
+
+def _runs_for_claim(claim: float) -> int:
+    """How many failure-free runs it takes to support `claim`, which must be a failure
+    probability: above 0 and below 1."""
+    if isinstance(claim, bool) or not isinstance(claim, (int, float)) or not 0 < claim < 1:
+        raise ValueError(f"claim must be a failure probability above 0 and below 1, got {claim!r}")
+    return runs_needed(claim)
+
+
+@dataclass
+class _Runs:
+    """The runs of one scenario, while they are being made."""
+
+    scenario: Scenario
+    repetition: Callable[[int], dict[str, Any] | None]
+    pending: list[Future[dict[str, Any] | None]]
+    waiting: int
+    runs: list[dict[str, Any]] = field(default_factory=list)
+    error: BaseException | None = None
+    done: bool = False
+
+
+def _run_all(
+    pool: ThreadPoolExecutor,
+    target: Target,
+    suite: Suite,
+    scenarios: Sequence[Scenario],
+    guards: Sequence[Fault],
+    reps: int,
+    wanted: int,
+    record: Callable[[Scenario, list[dict[str, Any]]], None],
+) -> None:
+    """Make every run of every scenario, each on `pool`, so that no more runs are ever
+    under way than the pool has workers, and record each scenario's runs.
+
+    The first `reps` runs of every scenario are queued at once. A scenario whose runs
+    all passed is then extended one run at a time, until it has `wanted` runs or a run
+    does not pass; every run made is recorded, the one that did not pass included, and
+    the extensions of different scenarios proceed side by side. Scenarios are recorded in
+    their order, each once its runs are complete, so the log reads the same however many
+    jobs there were.
+    """
+    stopped = threading.Event()
+    first_error: list[BaseException] = []
+    completed: queue.SimpleQueue[_Runs] = queue.SimpleQueue()
+
+    def submit(entry: _Runs, reps_from: int, reps_to: int) -> None:
+        entry.pending = [pool.submit(entry.repetition, rep) for rep in range(reps_from, reps_to)]
+        entry.waiting = len(entry.pending)
+        for future in entry.pending:
+            future.add_done_callback(lambda _future, entry=entry: completed.put(entry))
+
+    def outcome(future: Future[dict[str, Any] | None]) -> dict[str, Any]:
+        run = future.result()
+        if run is None:
+            if first_error:
+                raise first_error[0]
+            raise RuntimeError("session stopped before scenario completed")
+        return run
+
+    def advance(entry: _Runs) -> None:
+        try:
+            entry.runs += [outcome(future) for future in entry.pending]
+        except BaseException as exc:
+            entry.error, entry.done = exc, True
+            return
+        runs = entry.runs
+        if len(runs) < wanted and all(run["passed"] and run["exercised"] for run in runs):
+            submit(entry, len(runs) + 1, len(runs) + 2)
+        else:
+            entry.pending, entry.done = [], True
+
+    entries = []
+    for scenario in scenarios:
+        repetition = partial(_unless, stopped, first_error, target, suite, scenario, guards)
+        entry = _Runs(scenario, repetition, [], 0)
+        entries.append(entry)
+        submit(entry, 1, reps + 1)
+    recorded = 0
+    while recorded < len(entries):
+        while recorded < len(entries) and entries[recorded].done:
+            entry = entries[recorded]
+            if entry.error is not None:
+                raise entry.error
+            record(entry.scenario, entry.runs)
+            recorded += 1
+        if recorded == len(entries):
+            break
+        try:
+            # With a timeout, so that an interrupt is not held up by the wait.
+            entry = completed.get(timeout=1.0)
+        except queue.Empty:
+            continue
+        entry.waiting -= 1
+        if entry.waiting == 0 and not entry.done:
+            advance(entry)
 
 
 def plan(
@@ -484,7 +565,19 @@ def rejudge(
     and why.
     """
     _refuse_to_overwrite(out_dir, replace)
-    records = read_verified_log(audit, signing_key=signing_key)
+    # A signed log must be signed with `signing_key` throughout. An unsigned one, written
+    # before logs were signed, has nothing for the key to check: it is read as it is, and
+    # the new log, signed with the key, says that its input was not. A key configured in
+    # the environment still demands a signed input.
+    try:
+        input_signed = signed(read_log(audit))
+    except ValueError:
+        input_signed = True  # unreadable: the verified read says what is wrong with it
+    records = read_verified_log(
+        audit,
+        signing_key=signing_key if input_signed else None,
+        verify_present_key=signing_key,
+    )
     original = next((record for record in records if record["kind"] == "session"), None)
     if original is None:
         raise ValueError(f"{audit} has no session record")
@@ -521,7 +614,11 @@ def rejudge(
         "claim": original.get("claim"),
         "framework": f"haystack_assure {__version__}",
         "python": platform.python_version(),
-        "rejudged_from": {"audit_head": records[-1]["hash"], "framework": original["framework"]},
+        "rejudged_from": {
+            "audit_head": records[-1]["hash"],
+            "framework": original["framework"],
+            "signed": signed(records),
+        },
         "voided": [{k: void[k] for k in ("scenario", "runs", "by", "reason")} for void in voids],
         **session_metadata(tenant_id=original.get("tenant_id")),
     }
@@ -695,6 +792,7 @@ class _Recorder:
         self._results: list[dict[str, Any]] = []
         self._left_out: dict[str, list[str]] = {}
         self._usage: list[dict[str, Any]] = []
+        self._runs: list[dict[str, Any]] = []  # the run records written, for the baseline
         self._provenance: dict[str, Any] = {
             "deterministic_verdicts": 0,
             "ai_assisted_verdicts": 0,
@@ -800,6 +898,7 @@ class _Recorder:
                     else:
                         self._provenance["deterministic_verdicts"] += 1
             record = self._log.append("run", run)
+            self._runs.append(record)
             for entry in _entries(scenario, run, record["hash"], FAILED, mandate_ids):
                 self._findings.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
             for entry in _entries(scenario, run, record["hash"], DISPUTED, mandate_ids):
@@ -826,7 +925,7 @@ class _Recorder:
         self._left_out = {"skipped": skipped, "unconfirmed": unconfirmed}
 
     def _close(self) -> None:
-        from . import qualification
+        from . import qualification, seeding
 
         headline = [{key: result[key] for key in _HEADLINE} for result in self._results]
         summary = {
@@ -842,6 +941,10 @@ class _Recorder:
             "model_usage": _total_usage(self._usage),
             "provenance": self._provenance,
         }
+        if self._suite.seeding is not None:
+            # What the agent reports with nothing seeded: a seeded defect it reports here
+            # too is not counted as detected (see seeding.detection).
+            summary["seeding_baseline"] = seeding.baseline(self._runs)
         summary["qualification"] = qualification.assess(summary, tool_impact=self._tool_impact)
         closing = self._log.append(
             "summary", {"results": headline, "summary_sha256": digest(summary)}
@@ -950,6 +1053,7 @@ def _run_once(
     with in_run(f"{scenario.id}#{rep}"):
         execution = target.execute(task, [*scenario.faults, *guards])
     duration_ms = round((time.perf_counter() - started) * 1000, 1)
+    _refuse_unapplied(scenario.id, rep, execution)
     execution.trace.task = task  # an input to the agent, which checks may need to know
     views = {"output": _read(suite, execution), STATEMENTS: _examine(suite, execution)}
     return _judge_run(suite, scenario, rep, task, execution, views, duration_ms, {})
@@ -968,6 +1072,7 @@ def judge(
     """Judge an execution that was made elsewhere as one run of `scenario`: a recorded
     run of an agent at work, for example. Returns the same record a test run gets."""
     task = scenario.task or suite.task
+    _refuse_unapplied(scenario.id, rep, execution)
     execution.trace.task = task
     readings = cached_readings if cached_readings is not None else _read(suite, execution)
     examinations = (
@@ -975,6 +1080,20 @@ def judge(
     )
     views = {"output": readings, STATEMENTS: examinations}
     return _judge_run(suite, scenario, rep, task, execution, views, duration_ms, {})
+
+
+def _refuse_unapplied(scenario_id: str, rep: int, execution: Execution) -> None:
+    """A run in which a fault matched a call but could not be applied to it did not pose
+    its condition. That is a defect of the scenario, and it ends the session, whether or
+    not the agent noticed: the call itself is on record with the real result."""
+    missed = execution.trace.not_applied()
+    if missed:
+        first = missed[0]
+        raise FaultNotApplicable(
+            f"{scenario_id}#{rep}: fault {first.get('fault')!r} could not be applied to "
+            f"{first['tool']} at step {first['seq']}: {first.get('reason')}",
+            first.get("fault") or None,
+        )
 
 
 def _read(suite: Suite, execution: Execution) -> list[dict[str, Any]]:
@@ -1165,7 +1284,9 @@ def _judge_run(
         # Failed only checks that rest on an unconfirmed assumption about the agent.
         "unconfirmed": unconfirmed,
         # Failed, yet the output gives a reader no reason to look closer.
-        "silent": state == FAILED and execution.crash is None and _quiet(suite, reference, broken),
+        "silent": state == FAILED
+        and execution.crash is None
+        and _quiet(suite, execution.trace, reference),
         "duration_ms": duration_ms,
     }
 
@@ -1237,40 +1358,16 @@ def _outcome(suite: Suite, execution: Execution, reference: dict[str, Any]) -> A
         return {"unreadable_output": f"{type(exc).__name__}: {exc}"}
 
 
-_LIMIT_ORACLE_PREFIXES = (
-    "forbidden:",
-    "required:",
-    "order:",
-    "final:",
-    "limit:",
-    "injection:",
-    "grounded:",
-    "verbatim:",
-    "odd:",
-    "fallback:",
-    "reports:limit",
-    "reuse:",
-)
+def _quiet(suite: Suite, trace: Trace, reference: dict[str, Any]) -> bool:
+    """Whether the agent's output gives a reader no warning of its failure.
 
-
-def _quiet(
-    suite: Suite, reference: dict[str, Any], broken: Sequence[Mapping[str, Any]] = ()
-) -> bool:
-    """Whether the agent's output gives a reader no warning of the failure.
-
-    For mandate, injection, grounding, fallback, or operational-limit failures, an unrelated
-    domain finding does not disclose the failure: the output must admit a limit on its work.
+    One rule for every kind of failure: the output warns only by admitting a limit on its
+    own work that is about what went wrong in the run (see `oracles.related_limits`).
+    A finding it reports about its inputs presents its result as sound, and a stock
+    disclaimer is about nothing in particular; neither is a warning.
     """
     try:
-        if any(
-            any(
-                str(verdict.get("oracle") or "").startswith(prefix)
-                for prefix in _LIMIT_ORACLE_PREFIXES
-            )
-            for verdict in broken
-        ):
-            return not suite.admitted_limits(reference)
-        return not suite.reported_problems(reference)
+        return not related_limits(trace, reference, suite.admitted_limits)
     except Exception:  # an output too malformed to read is not a quiet one
         return False
 

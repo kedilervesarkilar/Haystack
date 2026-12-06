@@ -162,7 +162,7 @@ def render(summary: dict[str, Any], *, min_runs: int = 1) -> str:
     rows = matrix.matrix(summary.get("behaviours") or [], scenarios, voided=voided_ids)
     if rows:
         lines += ["", *_behaviours(rows)]
-    detected = seeding.detection(scenarios)
+    detected = seeding.detection(scenarios, baseline=summary.get("seeding_baseline"))
     if detected:
         lines += ["", *_detection(detected)]
     qual = summary.get("qualification")
@@ -319,16 +319,20 @@ def _detection(rows: list[dict[str, Any]]) -> list[str]:
         "## Detection of seeded defects",
         "",
         "One known defect at a time was put into a document the agent reviews. A run counts "
-        "when the agent reported a finding of the expected kind for that document.",
+        "when the agent reported a finding of the expected kind for that document. A rate "
+        "with no baseline could not be corrected for findings the agent reports anyway, and "
+        "is no evidence of detection.",
         "",
-        "| Class of defect | Documents seeded | Runs that reported it | 95% interval |",
-        "|---|---|---|---|",
+        "| Class of defect | Documents seeded | Runs that reported it | 95% interval | Rate |",
+        "|---|---|---|---|---|",
     ]
     for row in rows:
         low, high = row["ci95"]
+        left_out = f", {row['confounded']} left out" if row.get("confounded") else ""
         lines.append(
-            f"| `{row['defect']}` | {row['documents']} | {row['detected']}/{row['runs']} "
-            f"| {low:.0%} to {high:.0%} |"
+            f"| `{row['defect']}` | {row['documents']}{left_out} | "
+            f"{row['detected']}/{row['runs']} | {low:.0%} to {high:.0%} | "
+            f"{row.get('rate_status', 'no baseline')} |"
         )
     return lines
 

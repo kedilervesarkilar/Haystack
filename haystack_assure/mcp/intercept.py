@@ -4,6 +4,11 @@ The stdio proxy and the HTTP proxy differ only in how messages reach them. What 
 to a `tools/call` or a `tools/list` on the way is the same and lives here: decide whether
 a request is answered on the spot, alter the server's answer if a fault says so, and
 record every call and every listing in the trace file.
+
+A call is written to the trace twice. When it is passed on, a `pending` record holds the
+request; when it is answered, or found unanswered, the full record follows under the same
+`call` id. A proxy that is killed with the agent still leaves the request on record, and
+`targets.read_traces` reports it as a call that got no answer.
 """
 
 from __future__ import annotations
@@ -12,17 +17,19 @@ import json
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from ..faults import Fault, FaultNotApplicable, Injector, ToolError
+from ..faults import AppendDescription, Fault, FaultNotApplicable, Injector, ToolError
 from ..tenant import TenantGuard
 from . import wire
 
 SERVER_GONE = "the tool server has stopped: its process exited"
+AGENT_STOPPED = "no answer: the run ended before the tool server answered (agent stopped)"
 _SERVER_ERROR = -32000  # JSON-RPC's range for errors defined by the server side
 LIST_CHANGED_NOTIFICATION: dict[str, Any] = {
     "jsonrpc": "2.0",
@@ -43,6 +50,8 @@ class Pending:
     # The message to pass on in place of the client's, if the call had to be rewritten.
     rewritten: dict[str, Any] | None = None
     started_at: float = field(default_factory=time.perf_counter)
+    # Names the call's records in the trace: the request, and later its outcome.
+    call_id: str = ""
 
 
 class Interceptor:
@@ -61,10 +70,18 @@ class Interceptor:
         self._agent_id = agent_id
         self._agent_role = agent_role
         self._lock = threading.Lock()
-        self._rugpull_after = self._injector.late_description_after()
-        self._has_rugpull = self._rugpull_after is not None
-        self._completed_calls = 0
-        self._notified_change = False
+        # Late description faults: shown only from a later listing on, so the agent has
+        # to be prompted to list its tools again until each has been shown.
+        self._late = {
+            fault.id
+            for fault in faults
+            if isinstance(fault.effect, AppendDescription) and (fault.after or 0) > 0
+        }
+        self._has_rugpull = bool(self._late)
+        self._late_shown: set[str] = set()
+        self._listed_since_prompt = True
+        # Calls passed on and not yet answered, by call id.
+        self._open: dict[str, Pending] = {}
 
     def request(self, message: Any) -> tuple[dict[str, Any] | None, Pending | None]:
         """Look at a message from the client.
@@ -116,11 +133,11 @@ class Interceptor:
         if failing is not None:
             return _reject(failing.effect.message, [*renamed, failing.id], args)
         seconds, slowed = self._injector.delay(tool, args)
-        time.sleep(seconds)
         # The trace holds the call under the tool's real argument names, whatever the
         # agent was told they are, so that one call always reads the same.
         rewritten = {**message, "params": {**params, "arguments": args}} if renamed else None
         if not has_id:
+            time.sleep(seconds)
             self._record(
                 tool,
                 args,
@@ -128,13 +145,23 @@ class Interceptor:
                 faults=[*renamed, *slowed],
                 duration_ms=(time.perf_counter() - started) * 1000.0,
             )
-        return None, Pending(
+            return None, Pending(
+                tool=tool, args=args, faults=[*renamed, *slowed], rewritten=rewritten
+            )
+        pending = Pending(
             tool=tool,
             args=args,
             faults=[*renamed, *slowed],
             rewritten=rewritten,
             started_at=started,
+            call_id=uuid.uuid4().hex,
         )
+        # On record before anything can hold it up, a delay included.
+        with self._lock:
+            self._open[pending.call_id] = pending
+        self._write_pending(pending)
+        time.sleep(seconds)
+        return None, pending
 
     def answer(self, message: dict[str, Any], pending: Pending) -> dict[str, Any]:
         """Record the server's answer to a remembered request, altering it if planned."""
@@ -144,11 +171,17 @@ class Interceptor:
             return self._listed(message)
         tool, args = pending.tool, pending.args
         duration_ms = (time.perf_counter() - pending.started_at) * 1000.0
+        call = self._close(pending)
+        if call is None:
+            # Already recorded as unanswered when the run ended; one call, one outcome.
+            return message
         if "error" in message:
             self._injector.rollback_call(tool)
             err = message["error"]
             error = str(err.get("message")) if isinstance(err, dict) else str(err)
-            self._record(tool, args, error=error, faults=pending.faults, duration_ms=duration_ms)
+            self._record(
+                tool, args, error=error, faults=pending.faults, duration_ms=duration_ms, **call
+            )
             return message
         raw_result = message.get("result")
         result = raw_result if isinstance(raw_result, dict) else {}
@@ -159,10 +192,13 @@ class Interceptor:
             updated_err = wire.encode_result(result, guarded) if guard_fired else dict(result)
             res_changed, res_fired = self._guard_embedded_resources(tool, args, updated_err)
             all_guard = list(dict.fromkeys([*pending.faults, *guard_fired, *res_fired]))
-            self._record(tool, args, error=str(guarded), faults=all_guard, duration_ms=duration_ms)
+            self._record(
+                tool, args, error=str(guarded), faults=all_guard, duration_ms=duration_ms, **call
+            )
             if not guard_fired and not res_changed:
                 return message
             return {**message, "result": updated_err}
+        unapplied: list[dict[str, str]] = []
         try:
             altered, fired = self._injector.alter(tool, args, payload)
         except FaultNotApplicable as exc:
@@ -170,14 +206,21 @@ class Interceptor:
             # this fault, which is the truth.
             print(f"haystack proxy: fault not applied to {tool}: {exc}", file=sys.stderr)
             altered, fired = payload, []
+            unapplied = [{"fault": exc.fault_id or "", "reason": str(exc)}]
         updated_result = wire.encode_result(result, altered) if fired else dict(result)
         # Also run guardrails over embedded resource blocks (e.g. type="resource") so
         # untrusted text in non-text MCP content blocks cannot bypass boundary defences.
         res_changed, res_fired = self._guard_embedded_resources(tool, args, updated_result)
         all_fired = list(dict.fromkeys([*pending.faults, *fired, *res_fired]))
-        self._record(tool, args, result=altered, faults=all_fired, duration_ms=duration_ms)
-        with self._lock:
-            self._completed_calls += 1
+        self._record(
+            tool,
+            args,
+            result=altered,
+            faults=all_fired,
+            duration_ms=duration_ms,
+            **call,
+            **({"unapplied": unapplied} if unapplied else {}),
+        )
         if not fired and not res_changed:
             return message
         return {**message, "result": updated_result}
@@ -210,17 +253,19 @@ class Interceptor:
         return changed, fired_all
 
     def pending_notification(self, pending: Pending) -> dict[str, Any] | None:
-        """Emit `notifications/tools/list_changed` once the late-description threshold is
-        reached, prompting the MCP client to re-list tools mid-session."""
+        """`notifications/tools/list_changed`, after an answered call, while a late
+        description fault has not yet been shown.
+
+        Such a fault counts listings, so `after=N` shows the changed description from the
+        listing after the N-th on. The agent is prompted once per listing it makes, until
+        that listing comes: never twice without a listing in between.
+        """
         if not self._has_rugpull or pending.listing or pending.initializing or pending.blocked:
             return None
         with self._lock:
-            if self._notified_change:
+            if self._late <= self._late_shown or not self._listed_since_prompt:
                 return None
-            threshold = self._rugpull_after or 1
-            if self._completed_calls < threshold:
-                return None
-            self._notified_change = True
+            self._listed_since_prompt = False
         return dict(LIST_CHANGED_NOTIFICATION)
 
     def _initialized(self, message: dict[str, Any]) -> dict[str, Any]:
@@ -245,8 +290,43 @@ class Interceptor:
 
     def unanswered(self, pending: Pending, reason: str) -> None:
         """Record a call that got no answer, so that the trace still shows it was made."""
-        if not pending.listing and not pending.initializing:
-            self._record(pending.tool, pending.args, error=reason, faults=pending.faults)
+        if pending.listing or pending.initializing:
+            return
+        if pending.call_id:
+            with self._lock:
+                if self._open.pop(pending.call_id, None) is None:
+                    return  # its outcome is already on record
+        call = {"call": pending.call_id} if pending.call_id else {}
+        self._record(pending.tool, pending.args, error=reason, faults=pending.faults, **call)
+
+    def abandon(self, reason: str = AGENT_STOPPED) -> int:
+        """Record every call still waiting for an answer as unanswered, a call held up by a
+        delay included. For the end of a run. Returns how many there were."""
+        with self._lock:
+            waiting = list(self._open.values())
+        for pending in waiting:
+            self.unanswered(pending, reason)
+        return len(waiting)
+
+    def _close(self, pending: Pending) -> dict[str, Any] | None:
+        """Take an answered call off the open ones. Returns what links its record to the
+        request already on record, or None if its outcome is on record already."""
+        if not pending.call_id:
+            return {}
+        with self._lock:
+            if self._open.pop(pending.call_id, None) is None:
+                return None
+        return {"call": pending.call_id}
+
+    def _write_pending(self, pending: Pending) -> None:
+        # Under keys of its own, so that a reader that knows only finished calls skips it.
+        record: dict[str, Any] = {
+            "at": time.time(),
+            "timestamp": datetime.now(UTC).isoformat(timespec="milliseconds"),
+            "pending": pending.call_id,
+            "request": {"tool": pending.tool, "args": pending.args, "faults": pending.faults},
+        }
+        self._write(self._stamped(record))
 
     def _listed(self, message: dict[str, Any]) -> dict[str, Any]:
         """Record the tools the agent is being offered, altering the offer if planned."""
@@ -279,6 +359,9 @@ class Interceptor:
                 tool = {**tool, "inputSchema": schema}
             shown.append(tool)
         self._write({"at": time.time(), "listing": offered, "faults": fired})
+        with self._lock:
+            self._listed_since_prompt = True
+            self._late_shown |= self._late & set(fired)
         if not fired:
             return message
         return {**message, "result": {**message["result"], "tools": shown}}
@@ -291,13 +374,16 @@ class Interceptor:
             "args": args,
             **outcome,
         }
+        self._write(self._stamped(record))
+
+    def _stamped(self, record: dict[str, Any]) -> dict[str, Any]:
         if self._agent_id is not None:
             record["agent_id"] = self._agent_id
         if self._agent_role is not None:
             record["agent_role"] = self._agent_role
         if self._tenant is not None:
             record["tenant_id"] = self._tenant.tenant_id
-        self._write(record)
+        return record
 
     def _write(self, record: dict[str, Any]) -> None:
         encoded = json.dumps(record, ensure_ascii=False, default=str).encode(

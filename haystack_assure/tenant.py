@@ -1,13 +1,18 @@
-"""Constructive multi-tenant isolation (`TenantGuard`) for tool calls, logs, and queries.
+"""Multi-tenant isolation (`TenantGuard`) for tool calls, audit records and queries.
 
-Implements Mindestanforderung #10 (Mandantentrennung): every tool call, audit record,
-and query path passes through a constructive `TenantGuard` so cross-tenant data cannot
-be read, written, or returned across tenant boundaries.
+A `TenantGuard` holds one tenant's scope. It rejects a tool call whose arguments name
+another tenant or a path outside the tenant's prefix, before the tool runs, and it filters
+audit records and query results to the tenant's own.
+
+What it does not do: it does not filter what a tool returns. A tool that answers a
+permitted request with another tenant's data passes the guard; such a tool has to scope
+its own results, or its results have to be passed through `filter_records`.
 """
 
 from __future__ import annotations
 
 import functools
+import inspect
 import posixpath
 import re
 import threading
@@ -220,19 +225,53 @@ class TenantGuard:
         return {**record, "tenant_id": self.tenant_id}
 
     def wrap_tools(self, tools: Mapping[str, Callable[..., Any]]) -> dict[str, Callable[..., Any]]:
-        """Wrap every tool function so cross-tenant arguments are rejected before execution."""
+        """Wrap every tool function so cross-tenant arguments are rejected before execution.
+
+        Arguments are checked whether they are passed by keyword or by position: positional
+        arguments are bound to the tool's parameter names first. What the tool returns is not
+        checked (see the module docstring).
+        """
         wrapped: dict[str, Callable[..., Any]] = {}
         for name, func in tools.items():
             wrapped[name] = self._wrap_one(name, func)
         return wrapped
 
     def _wrap_one(self, name: str, func: Callable[..., Any]) -> Callable[..., Any]:
+        try:
+            signature: inspect.Signature | None = inspect.signature(func)
+        except (TypeError, ValueError):
+            signature = None
+
         @functools.wraps(func)
         def guarded(*args: Any, **kwargs: Any) -> Any:
-            self.check_tool_call(name, kwargs)
+            self.check_tool_call(name, self._named_arguments(signature, args, kwargs))
             return func(*args, **kwargs)
 
         return guarded
+
+    @staticmethod
+    def _named_arguments(
+        signature: inspect.Signature | None, args: tuple[Any, ...], kwargs: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """The call's arguments by parameter name. The rule: `tenant_id="b"` passed by
+        position is the same argument as passed by keyword. Positional arguments that
+        cannot be bound to a name (no signature, or a call that does not bind) are still
+        inspected for nested mappings, under "*args"."""
+        if signature is not None:
+            try:
+                bound = signature.bind(*args, **kwargs)
+            except TypeError:
+                pass
+            else:
+                named: dict[str, Any] = {}
+                for param_name, value in bound.arguments.items():
+                    kind = signature.parameters[param_name].kind
+                    if kind is inspect.Parameter.VAR_KEYWORD and isinstance(value, Mapping):
+                        named.update(value)
+                    else:
+                        named[param_name] = value
+                return named
+        return {**kwargs, "*args": list(args)} if args else dict(kwargs)
 
     def _deny(self, operation: str, target: Any, reason: str) -> None:
         with self._lock:

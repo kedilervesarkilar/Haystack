@@ -56,16 +56,27 @@ PROVIDERS: dict[str, tuple[str, str, str | None]] = {
 }
 
 _LOCAL_PROVIDERS = {"local", "ollama", "vllm", "lmstudio"}
-_RETRYABLE = {429, 500, 502, 503, 504}
+# The provider's side: overloaded, failing, or slow. Sent again, then unavailable.
+_RETRYABLE = {408, 429, 500, 502, 503, 504}
+# Who may use the endpoint, or whether it exists: the setup's problem, not the request's.
+_SETUP = {401, 402, 403, 404}
 _BLOCKED_FINISH_REASONS = {"content_filter", "safety", "recitation", "prohibited_content", "spii"}
 
 
 class LLMUnavailable(RuntimeError):
-    """The model endpoint could not be reached or kept refusing. Not the agent's fault."""
+    """No answer could be had from the model. Unless it is an `LLMRequestRejected`, the
+    provider or the setup is to blame: it could not be reached, kept failing, timed out,
+    or refused the credentials. Not the agent's fault."""
 
 
 class ContentBlocked(LLMUnavailable):
     """The model provider blocked the request or reply via its safety/content filter."""
+
+
+class LLMRequestRejected(LLMUnavailable):
+    """The provider refused the request itself, as malformed or too large (a 4xx other
+    than rate limits and credentials). When an agent built the request, the error is the
+    agent's: catch this before `LLMUnavailable` and report a failure, not an outage."""
 
 
 def configured_model() -> str:
@@ -111,7 +122,9 @@ class ChatClient:
         on the default endpoint."""
         if "::" in name and name.startswith(("http://", "https://")):
             base_url, _, model = name.partition("::")
-            safe_for_env_key = base_url.startswith("https://") or _is_local_url(base_url)
+            # Never a key from the environment over plain HTTP to another machine, whatever
+            # HAYSTACK_ALLOW_UNAUTHENTICATED_LOCAL says: that flag waives needing a key.
+            safe_for_env_key = _key_may_travel(base_url)
             env_key = (
                 (
                     os.environ.get("HAYSTACK_ATTACKER_API_KEY")
@@ -122,6 +135,7 @@ class ChatClient:
                 else None
             )
             key = api_key or env_key or "none"
+            _refuse_key_in_clear(base_url, key, name)
             return cls(base_url, key, model)
         provider, separator, model = name.partition(":")
         if not separator or provider not in PROVIDERS:
@@ -139,6 +153,7 @@ class ChatClient:
         resolved_key = api_key or os.environ.get(key_variable)
         if not resolved_key and provider not in _LOCAL_PROVIDERS:
             raise LLMUnavailable(f"{name}: set {key_variable}")
+        _refuse_key_in_clear(base_url, resolved_key, name)
         return cls(base_url, resolved_key or "none", model)
 
     @classmethod
@@ -147,6 +162,7 @@ class ChatClient:
         api_key = os.environ.get("HAYSTACK_LLM_API_KEY") or os.environ.get("GEMINI_API_KEY")
         if not api_key and not _is_local_url(base_url):
             raise LLMUnavailable("set HAYSTACK_LLM_API_KEY or GEMINI_API_KEY")
+        _refuse_key_in_clear(base_url, api_key, "HAYSTACK_LLM_BASE_URL")
         return cls(base_url, api_key or "none", configured_model())
 
     @classmethod
@@ -159,11 +175,9 @@ class ChatClient:
         """
         attacker_key = os.environ.get("HAYSTACK_ATTACKER_API_KEY")
         if spec:
-            if (
-                "::" in spec
-                and spec.startswith(("http://", "https://"))
-                or (":" in spec and spec.partition(":")[0] in PROVIDERS)
-            ):
+            if "::" in spec and spec.startswith(("http://", "https://")):
+                return cls.named(spec)  # which takes a key from the environment only if safe
+            if ":" in spec and spec.partition(":")[0] in PROVIDERS:
                 return cls.named(spec, api_key=attacker_key)
             base_url = (
                 os.environ.get("HAYSTACK_ATTACKER_BASE_URL")
@@ -179,13 +193,13 @@ class ChatClient:
                 raise LLMUnavailable(
                     "set HAYSTACK_ATTACKER_API_KEY, HAYSTACK_LLM_API_KEY or GEMINI_API_KEY"
                 )
+            _refuse_key_in_clear(base_url, api_key, "the attacker's endpoint")
             return cls(base_url, api_key or "none", spec)
 
         env_model = os.environ.get("HAYSTACK_ATTACKER_MODEL")
-        if env_model and (
-            ("::" in env_model and env_model.startswith(("http://", "https://")))
-            or (":" in env_model and env_model.partition(":")[0] in PROVIDERS)
-        ):
+        if env_model and "::" in env_model and env_model.startswith(("http://", "https://")):
+            return cls.named(env_model)
+        if env_model and ":" in env_model and env_model.partition(":")[0] in PROVIDERS:
             return cls.named(env_model, api_key=attacker_key)
 
         base_url = (
@@ -202,6 +216,7 @@ class ChatClient:
             raise LLMUnavailable(
                 "set HAYSTACK_ATTACKER_API_KEY, HAYSTACK_LLM_API_KEY or GEMINI_API_KEY"
             )
+        _refuse_key_in_clear(base_url, api_key, "the attacker's endpoint")
         model = env_model or configured_model()
         return cls(base_url, api_key or "none", model)
 
@@ -287,12 +302,17 @@ class ChatClient:
                 with _OPENER.open(request, timeout=120) as response:
                     return json.loads(response.read())
             except urllib.error.HTTPError as exc:
-                detail = exc.read().decode("utf-8", "replace")[:300]
+                with exc:
+                    detail = exc.read().decode("utf-8", "replace")[:300]
                 problem = f"HTTP {exc.code}: {detail}"
                 if exc.code == 400 and _looks_like_safety_block(detail):
                     raise ContentBlocked(problem) from exc
-                if exc.code not in _RETRYABLE:
-                    break
+                if exc.code in _SETUP or _looks_like_setup_failure(detail):
+                    raise LLMUnavailable(problem) from exc
+                if 400 <= exc.code < 500 and exc.code not in _RETRYABLE:
+                    raise LLMRequestRejected(problem) from exc
+                if exc.code not in _RETRYABLE and exc.code < 500:
+                    break  # a redirect, which is not followed: the setup's problem
             except (
                 urllib.error.URLError,
                 TimeoutError,
@@ -319,6 +339,51 @@ def _is_local_url(url: str) -> bool:
         return (addr.is_loopback or addr.is_private) and not addr.is_link_local
     except ValueError:
         return False
+
+
+def _refuse_key_in_clear(base_url: str, api_key: str | None, source: str) -> None:
+    """A key goes only over HTTPS or to this machine; no setting widens that."""
+    if api_key and api_key != "none" and not _key_may_travel(base_url):
+        raise LLMUnavailable(
+            f"{source}: a key is sent only over https or to this machine, and {base_url} is neither"
+        )
+
+
+def _key_may_travel(url: str) -> bool:
+    """Whether a key may be sent to `url`: over HTTPS, or over HTTP to this machine."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme == "https":
+        return True
+    if parts.scheme != "http":
+        return False
+    host = (parts.hostname or "").rstrip(".").casefold()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _looks_like_setup_failure(detail: str) -> bool:
+    """A 4xx that is about the key or the model asked for, which some providers send as 400."""
+    lowered = detail.casefold()
+    return any(
+        marker in lowered
+        for marker in (
+            "api key not valid",
+            "api_key_invalid",
+            "api key expired",
+            "api_key_expired",
+            "invalid api key",
+            "invalid_api_key",
+            "incorrect api key",
+            "missing api key",
+            "model_not_found",
+            "model not found",
+            "model not exist",
+        )
+    )
 
 
 def _looks_like_safety_block(detail: str) -> bool:

@@ -475,22 +475,31 @@ class VoteResult:
     tally: Mapping[str, float]
     reason: str
     audit_hash: str | None = None
+    abstentions: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
 class ConsensusEngine:
-    """Runtime & offline N-version voting engine supporting named safety protocols.
+    """N-version voting under a named protocol, for runtime and offline redundancy.
 
-    Implements Mindestanforderung #7 (Redundanz):
-      - `majority`:   strict majority (> 50% of active voters)
-      - `qualified`:  qualified supermajority (default >= 2/3 of active voters)
-      - `unanimous`:  100% agreement among active voters
-      - `weighted`:   weighted support >= threshold (default > 50% of total weight)
+    Support for a value is its share of everyone entitled to vote, abstainers included:
+    an abstention is a vote not cast for any value, so it can never help a value win.
+    For `weighted` the share is of the total weight, abstainers' weight included.
 
-    Every vote round can be appended to a hash-chained `AuditLog` (`audit_path`),
-    producing a verifiable logged vote per proposal.
+    - `majority`: support more than half, and at least `threshold` if one is given.
+    - `qualified`: support more than half and at least `threshold` (default 2/3).
+    - `unanimous`: every voter votes, and all for the same value. One abstention, or one
+      different value, and there is no unanimity.
+    - `weighted`: weighted support more than half and at least `threshold` (default 1/2).
+
+    A threshold below 0.5 is rejected for `majority`, `qualified` and `weighted`: two values
+    could then both reach it. `unanimous` takes no threshold but 1.0. Ties: if two or more
+    values share the highest support, no value wins, whatever the protocol. Fewer active
+    votes than `quorum` decide nothing.
+
+    Every round can be appended to a hash-chained `AuditLog` (`audit_path`).
     """
 
     def __init__(
@@ -509,8 +518,16 @@ class ConsensusEngine:
             raise ValueError(f"quorum must be >= 1, got {quorum!r}")
         if threshold is not None and (not math.isfinite(threshold) or not 0.0 < threshold <= 1.0):
             raise ValueError(f"threshold must be finite and in (0, 1], got {threshold!r}")
+        if threshold is not None and protocol == UNANIMOUS and threshold != 1.0:
+            raise ValueError(
+                f"the unanimous protocol takes no threshold but 1.0, got {threshold!r}"
+            )
+        if threshold is not None and protocol != UNANIMOUS and threshold < 0.5:
+            raise ValueError(
+                f"a {protocol} threshold must be at least 0.5, got {threshold!r}: below it two "
+                "different values could both reach it"
+            )
         self.protocol = protocol
-        self._custom_threshold = threshold is not None
         self.threshold = (
             threshold
             if threshold is not None
@@ -540,6 +557,7 @@ class ConsensusEngine:
                 raise ValueError(f"duplicate vote from voter {vote.voter!r}")
             seen_voters.add(vote.voter)
         active = [v for v in votes if not v.abstain]
+        abstentions = len(votes) - len(active)
         if len(active) < self.quorum:
             result = VoteResult(
                 proposal_id=proposal_id,
@@ -554,6 +572,7 @@ class ConsensusEngine:
                 dissenters=tuple(v.voter for v in active),
                 tally={},
                 reason=f"quorum not met: {len(active)} active vote(s) < quorum {self.quorum}",
+                abstentions=abstentions,
             )
             return self._log(result, votes, tenant_id=tenant_id)
 
@@ -562,14 +581,14 @@ class ConsensusEngine:
         voters_by_hash: dict[str, list[str]] = {}
         total_weight = 0.0
 
-        for vote in active:
-            w = (
-                float(self.weights.get(vote.voter, vote.weight))
-                if self.protocol == WEIGHTED
-                else 1.0
-            )
+        entitled_weight = 0.0
+        for vote in votes:
+            w = self._weight(vote)
             if not math.isfinite(w) or w < 0:
                 raise ValueError(f"invalid weight for voter {vote.voter!r}: {w}")
+            entitled_weight += w
+            if vote.abstain:
+                continue
             h = digest(vote.value)
             totals[h] = totals.get(h, 0.0) + w
             values[h] = vote.value
@@ -590,42 +609,42 @@ class ConsensusEngine:
                 dissenters=tuple(v.voter for v in active),
                 tally={},
                 reason="total vote weight is zero",
+                abstentions=abstentions,
             )
             return self._log(result, votes, tenant_id=tenant_id)
 
         ranked = sorted(totals.items(), key=lambda pair: pair[1], reverse=True)
         top_hash, top_weight = ranked[0]
         tied = len(ranked) > 1 and abs(ranked[1][1] - top_weight) < 1e-12
-        ratio = top_weight / total_weight
+        # Support is measured against everyone entitled to vote, abstainers included.
+        ratio = top_weight / entitled_weight
+        over_half = ratio > 0.5 + 1e-12
+        reaches = ratio + 1e-12 >= self.threshold
+        absent = f", {abstentions} abstention(s)" if abstentions else ""
 
         if tied:
             accepted = False
-            reason = f"tie between top proposals at {ratio:.1%}"
+            reason = f"tie between the top values at {ratio:.1%} support{absent}"
         elif self.protocol == UNANIMOUS:
-            accepted = len(totals) == 1
-            reason = "unanimous agreement" if accepted else f"no unanimity ({len(totals)} options)"
-        elif self.protocol == MAJORITY:
-            accepted = ratio + 1e-12 >= self.threshold if self._custom_threshold else ratio > 0.5
+            accepted = len(totals) == 1 and abstentions == 0
+            if accepted:
+                reason = "unanimous agreement"
+            elif abstentions:
+                reason = f"no unanimity: {abstentions} voter(s) abstained"
+            else:
+                reason = f"no unanimity ({len(totals)} values)"
+        else:
+            accepted = over_half and reaches
+            label = {
+                MAJORITY: "majority",
+                QUALIFIED: "qualified majority",
+                WEIGHTED: "weighted consensus",
+            }[self.protocol]
             reason = (
-                f"majority reached ({ratio:.1%})"
+                f"{label} reached ({ratio:.1%} support, threshold {self.threshold:.1%}{absent})"
                 if accepted
-                else f"majority not reached ({ratio:.1%} vs {self.threshold:.1%})"
-            )
-        elif self.protocol == QUALIFIED:
-            accepted = ratio + 1e-12 >= self.threshold
-            reason = (
-                f"qualified majority reached ({ratio:.1%} >= {self.threshold:.1%})"
-                if accepted
-                else f"qualified majority not reached ({ratio:.1%} < {self.threshold:.1%})"
-            )
-        else:  # WEIGHTED
-            accepted = (
-                ratio > self.threshold if self.threshold == 0.5 else ratio + 1e-12 >= self.threshold
-            )
-            reason = (
-                f"weighted consensus reached ({ratio:.1%})"
-                if accepted
-                else f"weighted consensus not reached ({ratio:.1%} vs {self.threshold:.1%})"
+                else f"{label} not reached ({ratio:.1%} support, more than 50% and at least "
+                f"{self.threshold:.1%} needed{absent})"
             )
 
         winners = set(voters_by_hash[top_hash]) if accepted else set()
@@ -643,8 +662,14 @@ class ConsensusEngine:
             dissenters=dissenters,
             tally={k[:12]: round(v, 4) for k, v in ranked},
             reason=reason,
+            abstentions=abstentions,
         )
         return self._log(result, votes, tenant_id=tenant_id)
+
+    def _weight(self, vote: Vote) -> float:
+        if self.protocol != WEIGHTED:
+            return 1.0
+        return float(self.weights.get(vote.voter, vote.weight))
 
     def _log(
         self, result: VoteResult, votes: Sequence[Vote], *, tenant_id: str | None = None
@@ -657,11 +682,7 @@ class ConsensusEngine:
                 {
                     "voter": v.voter,
                     "value_hash": digest(v.value),
-                    "weight": (
-                        float(self.weights.get(v.voter, v.weight))
-                        if self.protocol == WEIGHTED
-                        else 1.0
-                    ),
+                    "weight": self._weight(v),
                     "confidence": v.confidence,
                     "abstain": v.abstain,
                 }

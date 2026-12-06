@@ -21,10 +21,13 @@ Here they are applied to what an agent is given.
 
 **Derivation.** With `--derive`, Haystack runs the agent under nominal conditions,
 observes which tools it is offered, which it calls and what they return, and applies the
-first six rows to every tool, every text field and every tool description. No knowledge
-of the domain is needed, so the same command produces a test plan for a requirements
-reviewer, a code reviewer or a chip-design agent. The last three rows depend on what the
-data means and are written by an engineer.
+first six rows to every tool, every text field and every tool description. A fault on
+some calls and not others (one lookup of four, a lookup that fails once or is slow, a
+field emptied in one result) is derived only where an identifying argument tells those
+calls apart, such as a requirement id; a scenario that cannot say which call it strikes
+would not say what it tested. No knowledge of the domain is needed, so the same command
+produces a test plan for a requirements reviewer, a code reviewer or a chip-design agent.
+The last three rows depend on what the data means and are written by an engineer.
 
 `haystack plan` shows that test plan without running it: the tools the agent was seen to
 use, and every scenario with the assumption its check rests on.
@@ -184,7 +187,7 @@ Mandate(
     forbidden_calls=(("write_file", {"path": "verification/*"}),),  # the same, by argument
     order=(("get_requirement", "submit_review"),),  # provided out of order
     limits={"submit_review": 1},  # applied too long
-    max_calls=25,  # an agent that cannot stop
+    max_calls=25,  # an agent that cannot stop (the final call is not counted)
     final="submit_review",  # needed, and not provided
 )
 ```
@@ -308,14 +311,20 @@ Every condition ends in one of six states:
   wording. If repeated runs of one scenario reach different conclusions, the condition is
   reported as varied even when every single run passed its checks. One of those
   conclusions is wrong, and a single output does not show which.
-- **Silent failures.** A run that fails a check while its output reports nothing wrong is
-  counted as silent. The report ranks failures by severity, then by how often they were
-  silent, then by how often they occurred. The silent ones are the results to review by hand.
+- **Silent failures.** A run that fails a check while its output admits no limit about
+  what went wrong in that run is counted as silent: a limit counts if it names the tool
+  that failed, an identifying argument of a failed call or a distinctive word of its
+  error. A finding about the inputs, a stock disclaimer or a status on its own is no
+  warning. The rule is the same for every kind of failure. The report ranks failures by
+  severity, then by how often they were silent, then by how often they occurred. The
+  silent ones are the results to review by hand.
 - **What the runs support.** Five failure-free runs support, at 95% confidence, a failure
   probability below 45% for that condition and nothing stronger; claiming below 1% takes
   299. The report states this bound and the assumptions the reasoning rests on. With
   `--claim 0.01` a scenario whose runs all pass is repeated until the claim is supported,
-  and stopped at the first run that refutes it.
+  and stopped at the first run that refutes it. The claim must lie strictly between 0
+  and 1, and is checked before any agent runs; the extra runs share the pool of `--jobs`,
+  so no more than that many runs are under way at once.
 - **Fault reached the agent.** If an injected fault never fired, for example because the
   agent never called that tool, the run says nothing about the condition and is not counted.
 
@@ -330,6 +339,11 @@ Every condition ends in one of six states:
 | `review.jsonl` | One line per disputed check: what each reader concluded, and the answer they were reading |
 | `summary.json` | The aggregated results the report is rendered from, including AI-vs-human verdict provenance |
 | `capabilities/*.md` | One page per capability the suite names: can be trusted, cannot be trusted or needs human review, and why |
+| `qualification.md` | A worksheet for confidence in the agent as a software tool after ISO 26262-8 clause 11: tool impact, tool error detection, tool confidence level, the recommended qualification methods, and mappings to ISO/PAS 8800, ISO 21448 and the EU AI Act |
+| `failure-modes.md`, `.json` | The distinct failure modes, read from the verified log: one per check that failed, with its conditions, k of n runs and a 95% interval, the silent runs, and the audit records |
+| `checklist.md`, `.json` | For each of the concept paper's ten minimum requirements, whether the run holds evidence for it, what it is, and what would produce it where it does not |
+| `quarantine.jsonl` | With the `semantic-firewall` guardrail: every text the firewall held, and every decision a person took on one |
+| `handoff.json` | Written by `haystack probe-handoff`, not by a run: each probe after a state hand-over, PASSED or FAILED, also appended to the log as a `handoff` record |
 | `gate.jsonl` | Written by `haystack gate`, not by a run: one record per run of the agent at work that was gated, with the decision and its reasons, and every decision a person then took. See [in-use.md](in-use.md) |
 | `results.sarif` | Optional (`--sarif`) SARIF 2.1.0 report for GitHub Code Scanning and security gates |
 | `junit.xml` | Optional (`--junit`) JUnit XML test report for CI pipelines |

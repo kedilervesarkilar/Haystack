@@ -31,7 +31,8 @@ from .audit import Records
 from .compare import load
 from .confidence import ASSUMPTIONS, wilson
 from .gate import check_evidence
-from .runner import DISPUTED, FAILED, PASSED, category
+from .mandate import Mandate
+from .runner import DISPUTED, FAILED, PASSED, _is_counted, category
 from .runner import _reliability as reliability
 from .scenario import GUIDEWORDS
 
@@ -99,7 +100,8 @@ def _evidence(path: Path) -> tuple[dict[str, Any], list[str]]:
     Raises ValueError for one that does not verify."""
     summary = load(path)
     records, whole = check_evidence(path.parent / "audit.jsonl", summary)
-    voided = sorted({entry["scenario"] for entry in records if entry["kind"] == "void"})
+    voids = [entry for entry in records if entry["kind"] == "void"]
+    voided = sorted({entry["scenario"] for entry in voids})
     kept = [scenario for scenario in summary["scenarios"] if scenario["id"] not in voided]
     removed = len(kept) < len(summary["scenarios"])
     hashes = [entry["hash"] for entry in records]
@@ -116,6 +118,10 @@ def _evidence(path: Path) -> tuple[dict[str, Any], list[str]]:
         for entry in records
         if entry.get("kind") == "run" and entry.get("run_id") in reviewed_runs
     }
+    session = next(entry for entry in records if entry["kind"] == "session")
+    # The runs counted as evidence for a scenario are those the runner counts: in which
+    # the condition reached the agent, or which crashed or broke the mandate anyway.
+    mandate_ids = _mandate_ids(session.get("mandate") or summary["mandate"])
     taken = dict(summary)
     if not whole:
         derived = {
@@ -125,15 +131,14 @@ def _evidence(path: Path) -> tuple[dict[str, Any], list[str]]:
             for scenario in entry.get("derived") or []
         }
         kept = [
-            _from_log(scenario, records, derived.get(scenario["id"]), decisions)
+            _from_log(scenario, records, derived.get(scenario["id"]), decisions, mandate_ids)
             for scenario in kept
         ]
-        session = next(entry for entry in records if entry["kind"] == "session")
         taken.update({key: session[key] for key in ("suite", "contained") if key in session})
         taken["guardrails"] = session.get("guardrails") or []
     elif reviewed_scenarios:
         kept = [
-            _from_log(scenario, records, None, decisions)
+            _from_log(scenario, records, None, decisions, mandate_ids)
             if scenario["id"] in reviewed_scenarios
             else scenario
             for scenario in kept
@@ -142,6 +147,11 @@ def _evidence(path: Path) -> tuple[dict[str, Any], list[str]]:
     merged = {
         **taken,
         "scenarios": kept,
+        # Every void in the log, those since the summary included, as a judging of the
+        # log again would name them: what bears on a voided scenario is not settled.
+        "voided": [
+            {key: void.get(key) for key in ("scenario", "runs", "by", "reason")} for void in voids
+        ],
         # An average over the scenarios. It is the log's own only when computed from it.
         "pass_k": reliability(kept) if recomputed else summary["pass_k"],
         "verified": WHOLE if whole else TOTALS,
@@ -152,13 +162,23 @@ def _evidence(path: Path) -> tuple[dict[str, Any], list[str]]:
     return merged, [entry["hash"] for entry in tail]
 
 
+def _mandate_ids(definition: Mapping[str, Any]) -> set[str]:
+    """The ids of the checks a mandate, as a summary or session states it, applies."""
+    mandate = Mandate.from_definition(definition)
+    return {oracle.id for oracle in mandate.oracles()}
+
+
 def _from_log(
     scenario: Mapping[str, Any],
     records: Records,
     derived: Mapping[str, Any] | None,
     decisions: Mapping[tuple[str, str], Mapping[str, Any]] = (),
+    mandate_ids: set[str] | None = None,
 ) -> dict[str, Any]:
-    """A scenario with figures recomputed from the audit log (and any review decisions)."""
+    """A scenario with figures recomputed from the audit log (and any review decisions).
+
+    A run is counted as the runner counts it (`runner._is_counted`), with the ids of the
+    checks of the mandate it was made under."""
     defined = {
         key: derived[key]
         for key in ("guideword", "severity", "condition", "expected")
@@ -174,12 +194,7 @@ def _from_log(
         if run["kind"] != "run" or run["scenario"] != scenario["id"]:
             continue
         seen_runs += 1
-        mandate_breach = any(
-            v["state"] == FAILED
-            and str(v.get("oracle", "")).startswith(("forbidden:", "order:", "limit:", "final:"))
-            for v in run["verdicts"]
-        )
-        if not run.get("exercised") and run.get("crash") is None and not mandate_breach:
+        if not _is_counted({**run, "exercised": bool(run.get("exercised"))}, mandate_ids):
             continue
         total_runs += 1
         effective_verdicts = []

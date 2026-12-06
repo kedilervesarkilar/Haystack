@@ -25,7 +25,7 @@ from typing import IO, Any
 
 from ..tenant import TenantGuard
 from . import wire
-from .intercept import Interceptor, Pending, is_response, load_plan
+from .intercept import AGENT_STOPPED, SERVER_GONE, Interceptor, Pending, is_response, load_plan
 
 
 def _id_key(request_id: Any) -> tuple[str, Any]:
@@ -51,6 +51,7 @@ class Proxy:
         self._pending: dict[tuple[str, Any], tuple[Any, Pending]] = {}
         self._other_pending: dict[tuple[str, Any], Any] = {}  # non-tool RPCs (e.g. initialize)
         self._server_gone = False
+        self._client_left = False  # the client closed its side; the server is then stopped
         self._lock = threading.Lock()
         self._write_lock = threading.Lock()
 
@@ -63,8 +64,16 @@ class Proxy:
         except OSError:
             pass  # the server went away first; its pipe is closed
         finally:
+            # The client has closed its side. An answer the server is still sending is
+            # an outcome of a call that was made, so the server is given its stdin's end
+            # and the time to answer and exit, and what it answers is recorded. A call it
+            # leaves unanswered was cut off by the agent's leaving, not by the server.
+            with self._lock:
+                self._client_left = True
             self._close_server()
         relay.join(timeout=5)
+        # Whatever is still waiting will not be answered now; the trace says so.
+        self._interceptor.abandon()
         return self._server.returncode or 0
 
     def _relay_client(self) -> None:
@@ -78,7 +87,9 @@ class Proxy:
                 continue
             if pending is not None and pending.blocked:
                 continue
-            has_id = isinstance(message, dict) and "id" in message
+            # Only a request waits for an answer. A message with an id and no method is
+            # the client's own answer to a request of the server's.
+            has_id = isinstance(message, dict) and "id" in message and "method" in message
             with self._lock:
                 if self._server_gone:
                     gone = True
@@ -107,7 +118,7 @@ class Proxy:
                 continue
             if pending is not None and pending.blocked:
                 continue
-            has_id = isinstance(item, dict) and "id" in item
+            has_id = isinstance(item, dict) and "id" in item and "method" in item
             with self._lock:
                 if self._server_gone:
                     gone = True
@@ -177,14 +188,19 @@ class Proxy:
             self._server_gone = True
             waiting, self._pending = self._pending, {}
             other, self._other_pending = self._other_pending, {}
-        for request_id, pending in waiting.values():
+            reason = AGENT_STOPPED if self._client_left else SERVER_GONE
+        # Every answer is made, and so every call recorded, before any is sent: a client
+        # that has gone away must not keep the rest off the record.
+        answers = [
+            self._interceptor.lost(request_id, pending, reason)
+            for request_id, pending in waiting.values()
+        ]
+        answers += [
+            self._interceptor.lost(request_id, None, reason) for request_id in other.values()
+        ]
+        for answer in answers:
             try:
-                self._send_to_client(self._interceptor.lost(request_id, pending))
-            except OSError:
-                break
-        for request_id in other.values():
-            try:
-                self._send_to_client(self._interceptor.lost(request_id, None))
+                self._send_to_client(answer)
             except OSError:
                 break
 
