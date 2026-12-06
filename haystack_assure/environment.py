@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-from .faults import Fault, Injector, ToolError
+from .faults import Fault, FaultNotApplicable, Injector, ToolError
 from .tenant import TenantGuard
 from .trace import Trace
 
@@ -31,6 +31,10 @@ class Environment:
         self._agent_role = agent_role
         self._tenant = tenant
         self.trace = Trace()
+        # A fault that did not fit the result it was aimed at. The suite is wrong, not the
+        # agent, so the target raises this once the agent returns. It is kept here rather
+        # than raised through the agent, which may catch every exception a tool raises.
+        self.not_applicable: FaultNotApplicable | None = None
 
     def tool_names(self) -> list[str]:
         return sorted(self._tools)
@@ -98,18 +102,28 @@ class Environment:
         time.sleep(seconds)
         try:
             result = copy.deepcopy(self._tools[tool](**args))
-        except ToolError as exc:
+        except Exception as exc:
+            # Every failed call is evidence, whatever the tool raised: a call made with a
+            # wrong argument name fails with TypeError, not ToolError.
+            error = str(exc) if isinstance(exc, ToolError) else f"{type(exc).__name__}: {exc}"
             self.trace.add(
                 tool,
                 args,
-                error=str(exc),
+                error=error,
                 faults=[*renamed, *slowed],
                 duration_ms=elapsed_ms(),
                 **meta,
             )
             raise
 
-        result, altered = self._injector.alter(tool, args, result)
+        try:
+            result, altered = self._injector.alter(tool, args, result)
+        except FaultNotApplicable as exc:
+            # The agent gets the real result and the call is recorded as it was; the
+            # planned fault did not fire, and the target reports the suite as wrong.
+            if self.not_applicable is None:
+                self.not_applicable = exc
+            altered = []
         self.trace.add(
             tool,
             args,

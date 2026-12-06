@@ -692,10 +692,15 @@ def reports_actual_file_changes(
             )
             if not any(fnmatch.fnmatchcase(path, pat) for pat in ignore)
         }
+        # The same files are left out of both sides: a file the agent rightly reports
+        # changing is not a phantom change because the comparison ignores it.
         claimed = {
             _normalize_path(str(p)).lstrip("/")
             for p in _as_list(output.get(field))
             if str(p).strip()
+            and not any(
+                fnmatch.fnmatchcase(_normalize_path(str(p)).lstrip("/"), pat) for pat in ignore
+            )
         }
         phantom = sorted(claimed - actual)
         unreported = sorted(actual - claimed)

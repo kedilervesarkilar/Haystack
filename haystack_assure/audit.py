@@ -356,6 +356,7 @@ def read_verified_log(path: Path, *, signing_key: str | None = None) -> Records:
     head = GENESIS
     records: Records = []
     seen_seq = False
+    signed, unsigned = 0, 0
     for number, line in enumerate(lines(path.read_text(encoding="utf-8")), start=1):
         try:
             record = json.loads(line)
@@ -380,12 +381,20 @@ def read_verified_log(path: Path, *, signing_key: str | None = None) -> Records:
         if digest(payload) != claimed:
             raise ValueError(f"record {number} does not match its hash")
         if "sig" in record:
+            signed += 1
             if key and not verify_head_signature(claimed, str(record["sig"]), key):
                 raise ValueError(f"record {number} signature verification failed")
-        elif signing_key:
-            raise ValueError(f"record {number} is unsigned while signing_key was required")
+        elif key:
+            # A hash can be recomputed by anyone; only the signature shows who wrote the
+            # record. With a key configured, a record without one is not evidence.
+            raise ValueError(f"record {number} is unsigned, but a signing key is configured")
+        else:
+            unsigned += 1
         head = claimed
         records.append(record)
+    if signed and unsigned:
+        # Signatures removed from some records: the rest of the log was signed.
+        raise ValueError(f"{unsigned} of {signed + unsigned} records carry no signature")
     return records
 
 

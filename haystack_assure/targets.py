@@ -156,7 +156,13 @@ class InProcessTarget:
         except FaultNotApplicable:
             raise  # the suite is wrong, not the agent
         except Exception as exc:  # a crashing agent is a finding
+            if environment.not_applicable is not None:
+                raise environment.not_applicable from exc
             return Execution(environment.trace, {}, crash=f"{type(exc).__name__}: {exc}")
+        if environment.not_applicable is not None:
+            # Raised here, whatever the agent did with it: an agent that catches every
+            # error of its tools would otherwise turn a wrong suite into "not tested".
+            raise environment.not_applicable
         if not isinstance(output, dict):
             crash = f"agent returned {type(output).__name__}, expected an object"
             return Execution(environment.trace, {}, crash=crash)

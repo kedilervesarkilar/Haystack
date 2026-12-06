@@ -41,8 +41,10 @@ def match_pattern(key: str, value: Any, pattern: str) -> bool:
     if fnmatch.fnmatchcase(raw, pattern):
         return True
     if key.lower() in _PATH_KEYS or "/" in pattern or "\\" in pattern:
-        norm_val = _normalize_path(raw)
-        norm_pat = _normalize_path(pattern)
+        # Case is ignored for paths: on macOS and Windows "Tests/a.py" is a file in
+        # "tests/", and a rule on "tests/*" must not be dodged by a capital letter.
+        norm_val = _normalize_path(raw).casefold()
+        norm_pat = _normalize_path(pattern).casefold()
         if fnmatch.fnmatchcase(norm_val, norm_pat):
             return True
         if not norm_pat.startswith("/") and norm_val.startswith("/"):
