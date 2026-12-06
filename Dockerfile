@@ -9,10 +9,11 @@ COPY pyproject.toml README.md ./
 COPY haystack_assure ./haystack_assure
 COPY examples ./examples
 COPY tests ./tests
+COPY out/results ./out/results
 RUN pip install --no-cache-dir -e .
 
 # Reports and audit logs are written here; mount it to keep them.
-VOLUME ["/app/out"]
+
 
 ENTRYPOINT ["haystack"]
 CMD ["--help"]

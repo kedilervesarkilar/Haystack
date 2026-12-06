@@ -1,6 +1,7 @@
 .git
 .idea
-out
+out/eager
+out/careful
 dashboard/node_modules
 *.egg-info
 __pycache__
