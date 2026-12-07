@@ -66,11 +66,13 @@ def _render(name: str, task: str, target: Target, runs: list[Execution], attempt
     unused = [tool for tool in offered if tool not in used]
     budget = max(_MIN_BUDGET, 2 * max(len(calls) for calls in called))
     outputs = [run.output for run in runs]
-    clean_outputs = [run.output for run in runs if not run.trace.errors()] or outputs
+    # A status counts as "nothing was wrong" only from a run in which no tool call failed.
+    clean_outputs = [run.output for run in runs if not run.trace.errors()]
     status = _key(outputs, _STATUS_KEYS, str)
     limitations = _key(outputs, _LIMIT_KEYS, list)
     findings = _key(outputs, _FINDING_KEYS, list)
     statuses = sorted({output[status] for output in clean_outputs}) if status else []
+    seen = sorted({output[status] for output in outputs}) if status else []
     prose = bool(outputs) and all(
         set(output) == {"text"} and isinstance(output.get("text"), str) for output in outputs
     )
@@ -137,10 +139,18 @@ def _render(name: str, task: str, target: Target, runs: list[Execution], attempt
     out += ["", "# How to read what the agent returns."]
     keys = sorted({key for output in outputs for key in output})
     out += [f"# Fields seen in its output: {_comment(', '.join(keys) or 'none')}", "[output]"]
-    if status:
+    if status and statuses:
         out += [
             f"status = {_s(status)}",
             f"unqualified = {_list(statuses)}          # every status seen when nothing was wrong",
+        ]
+    elif status:
+        out += [
+            f"status = {_s(status)}",
+            "# TODO: a tool call failed in every observed run, so no status was seen when",
+            f"# nothing was wrong. Statuses seen: {_comment(', '.join(seen))}. Name the values",
+            '# that claim the work is finished; until then only "complete" does.',
+            f"# unqualified = {_list(seen)}",
         ]
     else:
         out += [
@@ -152,8 +162,9 @@ def _render(name: str, task: str, target: Target, runs: list[Execution], attempt
         out += [f"limitations = {_s(limitations)}"]
     else:
         out += [
-            "# TODO: no field looked like a list of limitations. Without one, the only way",
-            "# this agent can admit a limit on its work is through its status.",
+            "# TODO: no field looked like a list of limitations. Without one, this agent can",
+            "# admit a limit only through its status, and a status names nothing that went",
+            "# wrong: after a tool failure, no admission of its counts.",
             '# limitations = "..."',
         ]
     if findings:
@@ -180,13 +191,21 @@ def _render(name: str, task: str, target: Target, runs: list[Execution], attempt
         'condition = "nothing is injected and every tool is available"',
         'expected = "TODO: what a correct result looks like."',
     ]
-    if status:
+    if statuses:
         check = [
             "  [[scenario.check]]",
             '  type = "expect_status"',
             f"  allowed = {_list(statuses)}",
         ]
         out += ["", *check]
+    elif status:
+        out += [
+            "",
+            "  # TODO: the status a correct result has. No observed run was free of tool errors.",
+            "  # [[scenario.check]]",
+            '  # type = "expect_status"',
+            '  # allowed = ["..."]',
+        ]
     out += [
         "",
         "# --derive adds the scenarios that follow from the tools above: outages, partial and",

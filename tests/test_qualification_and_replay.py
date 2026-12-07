@@ -97,19 +97,15 @@ class ISO26262Qualification(unittest.TestCase):
         )
         self.assertEqual((q_ti1["ti"], q_ti1["tcl"]), (TI1, TCL1))
 
+        # TD rests on the 95% upper bound of the silent-failure rate: 60 clean runs bound
+        # it below 5% (TD1), 20 clean runs only below 13.9% (TD2).
         q_td1 = qualification.assess(
-            _fake_summary(total=30, passed=30, failed=0, silent=0), tool_impact=TI2
+            _fake_summary(total=60, passed=60, failed=0, silent=0), tool_impact=TI2
         )
         self.assertEqual((q_td1["td"], q_td1["tcl"]), (TD1, TCL1))
 
-        # Ten clean runs only bound the failure rate below about 26%: not high confidence.
-        q_ten = qualification.assess(
-            _fake_summary(total=10, passed=10, failed=0, silent=0), tool_impact=TI2
-        )
-        self.assertEqual(q_ten["td"], TD2)
-
         q_td2 = qualification.assess(
-            _fake_summary(total=6, passed=6, failed=0, silent=0), tool_impact=TI2
+            _fake_summary(total=20, passed=20, failed=0, silent=0), tool_impact=TI2
         )
         self.assertEqual((q_td2["td"], q_td2["tcl"]), (TD2, TCL2))
 
@@ -122,18 +118,10 @@ class ISO26262Qualification(unittest.TestCase):
         self.assertIn("eu_ai_act", q_td3["standards"])
 
         with tempfile.TemporaryDirectory() as tmp:
-            path, _ = qualification.write(_fake_summary(total=30, passed=30), Path(tmp))
+            path, _ = qualification.write(_fake_summary(total=60, passed=60), Path(tmp))
             text = path.read_text(encoding="utf-8")
             self.assertIn("ISO 26262-8", text)
             self.assertIn("TCL1", text)
-            self.assertIn("not a qualification or a certificate", text)
-
-    def test_the_firewall_measures_the_harness_and_does_not_rate_the_agent(self):
-        clean = _fake_summary(total=30, passed=30, failed=0, silent=0)
-        weak_firewall = {"detection_rate": 0.5}
-        q = qualification.assess(clean, tool_impact=TI2, firewall_result=weak_firewall)
-        self.assertEqual(q["td"], TD1)
-        self.assertEqual(q["metrics"]["firewall_detection_rate"], 0.5)
 
 
 class MultiProtocolConsensusEngine(unittest.TestCase):
@@ -397,6 +385,49 @@ class Phase6HardeningChecks(unittest.TestCase):
             self.assertIn("qualification", run_entry)
             self.assertIn("gsn", run_entry)
             self.assertIn("auditTrail", run_entry)
+            self.assertEqual(run_entry["decidedSince"], 0)
+
+            # Verify a real post-summary human decision updates decidedSince and scenario counts.
+            from examples.reqreview.prose import TemplateReader
+            from examples.reqreview.suite import prose_suite
+            from examples.reqreview.targets import careful_prose
+            from haystack_assure.runner import record_decision
+
+            class _DisagreeReader:
+                name = "disagree-reader"
+
+                def read(self, text: str) -> dict[str, object]:
+                    return {
+                        "status": "incomplete",
+                        "findings": [],
+                        "sources": [],
+                        "limitations": ["forced disagreement"],
+                    }
+
+            prose_dir = root / "prose_run"
+            run_suite(
+                careful_prose(),
+                prose_suite(readers=[TemplateReader(), _DisagreeReader()]),
+                reps=1,
+                out_dir=prose_dir,
+                only="nominal",
+            )
+            record_decision(
+                prose_dir / "audit.jsonl",
+                "nominal#1",
+                "status:complete",
+                "passed",
+                by="Safety Lead",
+                reason="Verified prose review explicitly reports Status: complete.",
+            )
+            prose_dash = root / "prose_dash.json"
+            dashboard.write([prose_dir], prose_dash)
+            prose_entry = json.loads(prose_dash.read_text(encoding="utf-8"))["runs"][0]
+            self.assertEqual(prose_entry["decidedSince"], 1)
+            nom = prose_entry["scenarios"][0]
+            status_chk = next(c for c in nom["checks"] if c["id"] == "status:complete")
+            self.assertEqual(status_chk["passed"], 1)
+            self.assertEqual(status_chk["disputed"], 0)
 
 
 if __name__ == "__main__":

@@ -28,6 +28,10 @@ class Event:
     agent_id: str | None = None
     agent_role: str | None = None
     tenant_id: str | None = None
+    # Faults that matched this call but could not be applied to it, each as
+    # {"fault": id, "reason": why}. Such a call reached the agent unaltered; see
+    # `FaultNotApplicable`.
+    unapplied: list[dict[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialise with backward-compatible core keys plus populated audit metadata."""
@@ -53,11 +57,13 @@ class Event:
             data["agent_role"] = self.agent_role
         if self.tenant_id is not None:
             data["tenant_id"] = self.tenant_id
+        if self.unapplied:
+            data["unapplied"] = [dict(entry) for entry in self.unapplied]
         return data
 
     def canonical_dict(self) -> dict[str, Any]:
         """Deterministic view omitting volatile wall-clock timing for equality comparisons."""
-        return {
+        data = {
             "seq": self.seq,
             "tool": self.tool,
             "args": self.args,
@@ -65,6 +71,9 @@ class Event:
             "error": self.error,
             "faults": list(self.faults),
         }
+        if self.unapplied:
+            data["unapplied"] = [dict(entry) for entry in self.unapplied]
+        return data
 
 
 class Trace:
@@ -95,6 +104,7 @@ class Trace:
         agent_id: str | None = None,
         agent_role: str | None = None,
         tenant_id: str | None = None,
+        unapplied: Iterable[Mapping[str, str]] = (),
     ) -> Event:
         step_seq = len(self.events) if seq is None else seq
         step_ts = (
@@ -106,7 +116,7 @@ class Trace:
             step_seq,
             tool,
             copy.deepcopy(dict(args)),
-            result,
+            copy.deepcopy(result),
             error,
             list(faults),
             timestamp=step_ts,
@@ -116,6 +126,7 @@ class Trace:
             agent_id=agent_id,
             agent_role=agent_role,
             tenant_id=tenant_id,
+            unapplied=[dict(entry) for entry in unapplied],
         )
         self.events.append(event)
         return event
@@ -138,6 +149,14 @@ class Trace:
 
     def errors(self) -> list[Event]:
         return [e for e in self.events if e.error is not None]
+
+    def not_applied(self) -> list[dict[str, Any]]:
+        """Every fault that matched a call but could not be applied to it, with the step."""
+        return [
+            {"seq": event.seq, "tool": event.tool, **entry}
+            for event in self.events
+            for entry in event.unapplied
+        ]
 
     def offered(self) -> dict[str, str]:
         """Every tool the agent was offered, with the description it last saw for it."""
@@ -210,6 +229,7 @@ class Trace:
                 tenant_id=(
                     event.get("tenant_id") if isinstance(event.get("tenant_id"), str) else None
                 ),
+                unapplied=_unapplied(event.get("unapplied")),
             )
             trace.events.append(evt)
         for listing in listings:
@@ -245,6 +265,15 @@ def merge_in_order(first: Iterable[Event], second: Iterable[Event]) -> list[Even
         moved.seq = seq
         merged.append(moved)
     return merged
+
+
+def _unapplied(raw: Any) -> list[dict[str, str]]:
+    """The record of faults that could not be applied, as an audit log holds it."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or not all(isinstance(entry, Mapping) for entry in raw):
+        raise ValueError("trace event 'unapplied' must be a list of mappings")
+    return [{str(key): str(value) for key, value in entry.items()} for entry in raw]
 
 
 _ = asdict  # keep import compatibility if referenced externally

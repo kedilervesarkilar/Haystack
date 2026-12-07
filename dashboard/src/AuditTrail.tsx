@@ -84,47 +84,63 @@ export function AuditTrailView({ run }: { run: EvidenceRun }) {
             {onlyFaults ? "Showing errors/faults only" : "Errors & faults only"}
           </button>
         </div>
+        {trail.events.length < trail.eventCount && (
+          <p className="notice notice-warning" role="status">
+            Bundle preview holds {number(trail.events.length)} of {number(trail.eventCount)} total
+            trace events (prioritizing errors, injected faults, and most recent steps in chronological order).
+            Use <code>haystack query</code> on <code>audit.jsonl</code> for the full history.
+          </p>
+        )}
         {filtered.length > 0 ? (
-          <div className="table-scroll">
-            <table>
-              <thead>
-                <tr>
-                  <th>Run / Seq</th>
-                  <th>Tool</th>
-                  <th>Timing</th>
-                  <th>Faults / Actor</th>
-                  <th>Outcome</th>
-                </tr>
-              </thead>
-              <tbody>
-                {filtered.slice(0, 100).map((ev, idx) => (
-                  <tr key={`${ev.runId}-${ev.seq}-${idx}`}>
-                    <td>
-                      <code>{ev.runId}</code> <span className="quiet">#{ev.seq}</span>
-                    </td>
-                    <td>
-                      <code>{ev.tool}</code>
-                      {ev.llmCall && <> <Badge tone="blue">LLM</Badge></>}
-                    </td>
-                    <td className="numeral quiet">
-                      {ev.durationMs != null ? `${ev.durationMs.toFixed(1)} ms` : "—"}
-                      {ev.timestamp && <div><small>{ev.timestamp}</small></div>}
-                    </td>
-                    <td>
-                      {ev.faults.length > 0 && <Badge tone="amber">{ev.faults.join(", ")}</Badge>}
-                      {ev.agentId && <span className="quiet"> {ev.agentId}</span>}
-                      {ev.tenantId && <Badge tone="muted">tenant:{ev.tenantId}</Badge>}
-                    </td>
-                    <td>
-                      {ev.error
-                        ? <Badge tone="red">{ev.error.slice(0, 80)}</Badge>
-                        : <Badge tone="green">OK</Badge>}
-                    </td>
+          <>
+            <div className="table-scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Run / Seq</th>
+                    <th>Tool</th>
+                    <th>Timing</th>
+                    <th>Faults / Actor</th>
+                    <th>Outcome</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody>
+                  {filtered.slice(0, 100).map((ev, idx) => (
+                    <tr key={`${ev.runId}-${ev.seq}-${idx}`}>
+                      <td>
+                        <code>{ev.runId}</code> <span className="quiet">#{ev.seq}</span>
+                      </td>
+                      <td>
+                        <code>{ev.tool}</code>
+                        {ev.llmCall && <> <Badge tone="blue">LLM</Badge></>}
+                      </td>
+                      <td className="numeral quiet">
+                        {ev.durationMs != null ? `${ev.durationMs.toFixed(1)} ms` : "—"}
+                        {ev.timestamp && <div><small>{ev.timestamp}</small></div>}
+                      </td>
+                      <td>
+                        {ev.faults.length > 0 && <Badge tone="amber">{ev.faults.join(", ")}</Badge>}
+                        {ev.agentId && <span className="quiet"> {ev.agentId}</span>}
+                        {ev.tenantId && <Badge tone="muted">tenant:{ev.tenantId}</Badge>}
+                      </td>
+                      <td>
+                        {ev.error
+                          ? <Badge tone="red">{ev.error.slice(0, 80)}</Badge>
+                          : <Badge tone="green">OK</Badge>}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {filtered.length > 100 && (
+              <div className="panel-footer">
+                <span>
+                  Showing first 100 of {number(filtered.length)} matching trace events. Narrow your search or tool filter to inspect earlier or later steps.
+                </span>
+              </div>
+            )}
+          </>
         ) : <EmptyState>No trace events match these filters.</EmptyState>}
       </Panel>
     </div>

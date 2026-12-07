@@ -19,7 +19,7 @@ import argparse
 from pathlib import Path
 from typing import Any
 
-from haystack_assure.audit import digest, read_log
+from haystack_assure.audit import digest, read_verified_log
 from haystack_assure.calibration import Case, measure
 from haystack_assure.llm import ChatClient
 from haystack_assure.reading import readers_from_env
@@ -43,8 +43,8 @@ every source, and every limitation. Add nothing. Reply with the report only."""
 def cases_from(audit: Path, limit: int) -> list[Case]:
     """Distinct, non-empty structured reviews recorded in `audit`, as (prose, review) pairs."""
     reviews: dict[str, dict[str, Any]] = {}
-    for record in read_log(audit):
-        if record["kind"] != "run" or record.get("error"):
+    for record in read_verified_log(audit):
+        if record["kind"] != "run" or record.get("crash"):
             continue
         output = record.get("output")
         if not isinstance(output, dict) or not output or set(output) == {"text"}:

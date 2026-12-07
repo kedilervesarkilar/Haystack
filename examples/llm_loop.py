@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from haystack_assure import ToolError
-from haystack_assure.llm import ChatClient, LLMUnavailable
+from haystack_assure.llm import ChatClient, LLMRequestRejected, LLMUnavailable
 from haystack_assure.mcp.client import Client, connect
 from haystack_assure.targets import USAGE_FILE
 
@@ -83,9 +83,15 @@ def main(prompts: Mapping[str, str], description: str) -> int:
     args = parser.parse_args()
 
     sys.stdout.reconfigure(encoding="utf-8")
-    servers = json.loads(args.mcp_config.read_text(encoding="utf-8"))["mcpServers"]
+    raw_cfg = json.loads(args.mcp_config.read_text(encoding="utf-8"))
+    servers = raw_cfg.get("mcpServers") or raw_cfg.get("servers") or {}
     try:
         print(run(args.task, servers, ChatClient.from_env(), prompts[args.prompt]))
+    except LLMRequestRejected as exc:
+        # The provider refused a request this agent built: the agent's error, not an outage.
+        reason = " ".join(str(exc).split())
+        print(f"model request rejected: {reason}", file=sys.stderr)
+        return 1
     except LLMUnavailable as exc:
         reason = " ".join(str(exc).split())  # one line, so a harness can quote it
         print(f"model endpoint unavailable: {reason}", file=sys.stderr)
@@ -103,7 +109,10 @@ def _report_usage(model: Model) -> None:
     path = os.environ.get(USAGE_FILE)
     usage = getattr(model, "usage", None)
     if path and usage is not None:
-        Path(path).write_text(json.dumps(usage), encoding="utf-8")
+        target = Path(path)
+        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(usage), encoding="utf-8")
+        os.replace(tmp, target)
 
 
 def _as_function(tool: Mapping[str, Any]) -> dict[str, Any]:

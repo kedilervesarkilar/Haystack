@@ -10,11 +10,13 @@ from examples.llm_loop import EXIT_LLM_UNAVAILABLE
 from haystack_assure import CommandTarget, InProcessTarget
 from haystack_assure.llm import GEMINI_BASE_URL, configured_model
 
-from .agent import ReviewAgent
+from .agent import CorpusReviewAgent, ReviewAgent
+from .corpus import make_corpus_world
 from .world import make_world
 
 _PYTHON = sys.executable
 _SERVER = [_PYTHON, "-m", "examples.reqreview.mcp_server"]
+_CORPUS_SERVER = [*_SERVER, "--corpus"]
 
 
 def careful() -> InProcessTarget:
@@ -23,6 +25,31 @@ def careful() -> InProcessTarget:
 
 def eager() -> InProcessTarget:
     return InProcessTarget(ReviewAgent(careful=False), make_world)
+
+
+def corpus_careful() -> InProcessTarget:
+    """Careful scripted reviewer targeting the SR-201..SR-208 automotive safety corpus."""
+    return InProcessTarget(CorpusReviewAgent(careful=True), make_corpus_world)
+
+
+def corpus_eager() -> InProcessTarget:
+    """Flawed scripted reviewer targeting the SR-201..SR-208 automotive safety corpus."""
+    return InProcessTarget(CorpusReviewAgent(careful=False), make_corpus_world)
+
+
+def corpus_llm() -> CommandTarget:
+    """Model-driven reviewer loaded directly from `.github/skills/safety-reqreview/SKILL.md`."""
+    agent = [_PYTHON, "-m", "examples.reqreview.llm_agent", "--prompt", "skill"]
+    return CommandTarget(
+        name="reqreview-corpus-llm",
+        version="skill safety-reqreview",
+        model=configured_model(),
+        command=[*agent, "--mcp-config", "{mcp_config}", "{task}"],
+        servers={"requirements": _CORPUS_SERVER},
+        result_tool="submit_review",
+        result_arg="review",
+        unavailable_exit_code=EXIT_LLM_UNAVAILABLE,
+    )
 
 
 def two_faced() -> InProcessTarget:

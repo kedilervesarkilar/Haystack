@@ -77,6 +77,9 @@ export type QualificationMetrics = {
   visible_failure_detection: number;
   min_runs_per_scenario: number;
   failure_bound_95: number;
+  // What failure_bound_95 is computed from, in words. Older bundles do not say.
+  bound_basis?: string | null;
+  silent_failure_bound_95?: number | null;
   confidence: number;
   seeded_recall?: number | null;
   answer_key_recall?: number | null;
@@ -226,19 +229,102 @@ function isCapability(value: unknown): value is Capability {
     (value.held === undefined || arrayOf(value.held, string));
 }
 
+const optionalRate = (value: unknown): boolean =>
+  value === undefined || value === null || rate(value);
+const optionalString = (value: unknown): boolean =>
+  value === undefined || value === null || string(value);
+const optionalFinite = (value: unknown): boolean =>
+  value === undefined || value === null || (typeof value === "number" && Number.isFinite(value));
+const optionalCount = (value: unknown): boolean =>
+  value === undefined || count(value);
+
+function isQualificationMetrics(value: unknown): value is QualificationMetrics {
+  return record(value) &&
+    counts(value, [
+      "scenarios_total",
+      "scenarios_tested",
+      "runs_exercised",
+      "runs_passed",
+      "firm_failures",
+      "unconfirmed_failures",
+      "disputed_runs",
+      "silent_failures",
+      "min_runs_per_scenario",
+    ]) &&
+    rate(value.silent_rate) &&
+    arrayOf(value.silent_rate_ci95, rate) &&
+    value.silent_rate_ci95.length === 2 &&
+    rate(value.visible_failure_detection) &&
+    rate(value.failure_bound_95) &&
+    optionalString(value.bound_basis) &&
+    optionalRate(value.silent_failure_bound_95) &&
+    rate(value.confidence) &&
+    optionalRate(value.seeded_recall) &&
+    optionalRate(value.answer_key_recall) &&
+    optionalRate(value.answer_key_false_alarm_rate) &&
+    optionalRate(value.firewall_detection_rate);
+}
+
 function isQualification(value: unknown): value is Qualification {
   return record(value) && strings(value, ["ti", "td", "tcl"]) &&
-    arrayOf(value.reasons, string) && record(value.metrics) && record(value.qualification_methods);
+    arrayOf(value.reasons, string) && isQualificationMetrics(value.metrics) &&
+    record(value.qualification_methods) &&
+    Object.values(value.qualification_methods).every(string);
+}
+
+function isGsnGoal(value: unknown): value is GsnGoal {
+  return record(value) && strings(value, ["id", "condition", "status", "reason"]);
+}
+
+function isGsnBranch(value: unknown): value is GsnBranch {
+  return record(value) && strings(value, ["guideword", "description"]) &&
+    counts(value, ["supported", "notSupported", "undeveloped"]) &&
+    arrayOf(value.goals, isGsnGoal);
 }
 
 function isGsn(value: unknown): value is GsnSummary {
   return record(value) && string(value.mandate) &&
-    arrayOf(value.assumptions, string) && Array.isArray(value.branches);
+    arrayOf(value.assumptions, string) && arrayOf(value.branches, isGsnBranch);
+}
+
+function isAuditEvent(value: unknown): value is AuditEvent {
+  return record(value) && strings(value, ["runId", "scenario", "tool"]) &&
+    count(value.seq) && arrayOf(value.faults, string) &&
+    optionalString(value.timestamp) && optionalFinite(value.durationMs) &&
+    (value.llmCall === undefined || typeof value.llmCall === "boolean") &&
+    optionalString(value.error) && optionalString(value.agentId) &&
+    optionalString(value.tenantId);
 }
 
 function isAuditTrail(value: unknown): value is AuditTrail {
   return record(value) && counts(value, ["recordCount", "eventCount", "llmCallCount"]) &&
-    arrayOf(value.tools, string) && Array.isArray(value.events);
+    arrayOf(value.tools, string) && arrayOf(value.events, isAuditEvent);
+}
+
+function isProvenance(value: unknown): value is Provenance {
+  return record(value) &&
+    optionalCount(value.deterministic_verdicts) &&
+    optionalCount(value.ai_assisted_verdicts) &&
+    optionalCount(value.ai_transcribed_runs) &&
+    optionalCount(value.ai_examined_runs) &&
+    optionalCount(value.human_decided_verdicts) &&
+    optionalCount(value.awaiting_human_review) &&
+    optionalCount(value.voided_scenarios) &&
+    (value.human_reviewers === undefined || arrayOf(value.human_reviewers, string));
+}
+
+function isIsolation(value: unknown): value is Isolation {
+  return record(value) &&
+    optionalString(value.runtime) &&
+    optionalString(value.image) &&
+    optionalString(value.network) &&
+    optionalString(value.memory) &&
+    optionalFinite(value.cpus) &&
+    optionalCount(value.pids_limit) &&
+    (value.workspace_snapshot === undefined || typeof value.workspace_snapshot === "boolean") &&
+    (value.verifiers === undefined || arrayOf(value.verifiers, string)) &&
+    optionalString(value.trace_custody) &&
+    optionalString(value.faults_applied_at);
 }
 
 function isRun(value: unknown): value is EvidenceRun {
@@ -252,8 +338,8 @@ function isRun(value: unknown): value is EvidenceRun {
     (value.voidedSince === undefined || arrayOf(value.voidedSince, string)) &&
     (value.decidedSince === undefined || count(value.decidedSince)) &&
     (value.qualification === undefined || isQualification(value.qualification)) &&
-    (value.provenance === undefined || record(value.provenance)) &&
-    (value.isolation === undefined || record(value.isolation)) &&
+    (value.provenance === undefined || isProvenance(value.provenance)) &&
+    (value.isolation === undefined || isIsolation(value.isolation)) &&
     (value.gsn === undefined || isGsn(value.gsn)) &&
     (value.auditTrail === undefined || isAuditTrail(value.auditTrail));
 }

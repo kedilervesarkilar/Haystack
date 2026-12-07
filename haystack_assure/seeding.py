@@ -12,22 +12,29 @@ no knowledge of the domain is needed to see that a bound has lost its value. Whi
 of finding the agent reports for it is the agent's vocabulary, so a suite names it; see
 `Seeding`.
 
-What this does not measure is false alarms. A finding the agent raises on a document
-nobody touched may be right, and deciding that takes a person.
+A finding of the expected kind on the seeded document is only evidence that the agent
+saw the seeded defect if it did not report the same kind on the same document anyway. An
+agent that reports every kind of finding on every document would otherwise score 100%.
+So the rate is computed against a baseline: the findings of runs in which no fault was
+injected (`baseline`). Seeded documents whose expected finding already appears on the
+baseline are left out of the rate, and without any baseline the rate is marked "no
+baseline" and is not evidence (`qualification` does not count it).
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from . import oracles as check
+from .answer_key import reviewed_output
 from .confidence import wilson
 from .faults import Fault, SetFields
 from .scenario import Scenario, Seeding
 from .trace import Trace
+from .verbatim import MINUS_CHARS, to_decimal
 
 _TIME_UNITS = ("ms", "us", "µs", "μs", "ns", "s", "min", "h")
 _OTHER_UNITS = (
@@ -36,19 +43,31 @@ _OTHER_UNITS = (
     "kg", "mg", "g", "mm", "cm", "km", "m", "FIT", "1/h", "dB", "Ω", "ppm", "°C", "K", "%",
 )  # fmt: skip
 _UNITS = sorted((*_TIME_UNITS, *_OTHER_UNITS), key=len, reverse=True)
+_MINUS = re.escape(MINUS_CHARS)
 # A number with its unit. Identifiers such as SR-101 and versions such as v3 are not
-# quantities, so nothing that touches a letter, a dot or a hyphen on the left is taken.
+# quantities, so a number that touches a letter, a dot or a dash on the left is not taken.
+# A sign (any dash-minus form, or "+") is part of the number when it stands directly before
+# the digits and does not itself touch a letter, digit or dot: "-40 °C", "−40 °C".
 _QUANTITY = re.compile(
-    rf"(?<![\w.\-])(\d+(?:\.\d+)?)(\s?)({'|'.join(map(re.escape, _UNITS))})(?![\w/²^·])"
+    rf"((?<![\w.^])[+{_MINUS}]\d+(?:\.\d+)?|(?<![\w.^+{_MINUS}])\d+(?:\.\d+)?)"
+    rf"(\s?)({'|'.join(map(re.escape, _UNITS))})(?![\w/²^·])"
 )
 _SHALL = re.compile(r"\bshall\b", re.IGNORECASE)
 _DIGITS = re.compile(r"\d+")
-_ASIL_LEVEL = re.compile(r"\bASIL\s*([ABCD])\b", re.IGNORECASE)
-_SIL_LEVEL = re.compile(r"\bSIL\s*([1-4])\b", re.IGNORECASE)
+_LEVEL_SEP = r"[\s_\-‐‑]*"
+_ASIL_LEVEL = re.compile(rf"\bASIL{_LEVEL_SEP}([ABCD])\b", re.IGNORECASE)
+_SIL_LEVEL = re.compile(rf"\bSIL{_LEVEL_SEP}([1-4])\b", re.IGNORECASE)
+_SUPERSCRIPT = "⁰¹²³⁴⁵⁶⁷⁸⁹"
+# A failure rate: "10 FIT", "1e-8 /h", "10^-8 /h", "10^(-8) /h", "10⁻⁸ /h".
 _FIT_RATE = re.compile(
-    r"(?<![\w.])(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(\s*)(FIT|1/h|/h)(?![\w/])",
+    rf"(?<![\w.^{_SUPERSCRIPT}⁻])"
+    rf"(10\s*\^\s*\(?[+{_MINUS}]?\d+\)?|10[⁺⁻]?[{_SUPERSCRIPT}]+"
+    rf"|\d+(?:\.\d+)?(?:[eE][+{_MINUS}]?\d+)?)"
+    r"(\s*)(FIT|1/h|/h)(?![\w/])",
     re.IGNORECASE,
 )
+_CARET_POWER = re.compile(rf"10(\s*\^\s*\(?)([+{_MINUS}]?\d+)(\)?)")
+_TO_SUPERSCRIPT = str.maketrans({**{str(d): s for d, s in enumerate(_SUPERSCRIPT)}, "-": "⁻"})
 _FTTI_BOUND = re.compile(
     r"(\bFTTI\b(?:\s*(?:is|of|=|:|<=|<))?\s*)(\d+(?:\.\d+)?)(\s*)(ms|us|µs|μs|ns|s)\b",
     re.IGNORECASE,
@@ -151,8 +170,18 @@ def _wrong_fit(item: str, text: str, documents: Mapping[str, str]) -> Seeded:
     if found is None:
         return None
     raw_num, space, unit = found.group(1), found.group(2), found.group(3)
-    if "e" in raw_num.lower():
-        val = float(raw_num) * 100.0 if float(raw_num) != 0 else 1e-6
+    caret = _CARET_POWER.fullmatch(raw_num)
+    if caret is not None or raw_num.startswith("10") and any(c in _SUPERSCRIPT for c in raw_num):
+        # A power of ten: the rate becomes a hundred times worse, written the same way.
+        value = to_decimal(raw_num)
+        exponent = (value.adjusted() if value is not None else 0) + 2
+        if caret is not None:
+            changed = f"10{caret.group(1)}{exponent}{caret.group(3)}"
+        else:
+            changed = f"10{str(exponent).translate(_TO_SUPERSCRIPT)}"
+    elif "e" in raw_num.lower():
+        number = to_decimal(raw_num)
+        val = float(number) * 100.0 if number else 1e-6
         changed = f"{val:.0e}"
     else:
         val = float(raw_num) * 10.0 if float(raw_num) != 0 else 100.0
@@ -242,12 +271,64 @@ def seed(nominal: Trace, seeding: Seeding) -> list[Scenario]:
     return scenarios
 
 
-def detection(scenarios: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+NO_BASELINE = "no baseline"
+BASELINE_OK = "baseline-corrected"
+
+
+def baseline(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    """The findings an agent reports when nothing was seeded or injected.
+
+    `records` are audit-log records. A run is part of the baseline if no fault was planned
+    for it, the condition reached the agent, it did not crash, and its scenario was not
+    voided. The result is JSON-serialisable, so a summary can carry it:
+    `{"runs": n, "findings": [<findings list of each baseline run>]}`.
+    """
+    records = list(records)
+    voided = {r.get("scenario") for r in records if r.get("kind") == "void"}
+    runs = [
+        r
+        for r in records
+        if r.get("kind") == "run"
+        and not r.get("faults_planned")
+        and r.get("exercised", True)
+        and r.get("crash") is None
+        and r.get("scenario") not in voided
+    ]
+    findings = []
+    for run in runs:
+        listed = reviewed_output(run).get("findings")
+        findings.append(list(listed) if isinstance(listed, (list, tuple)) else [])
+    return {"runs": len(runs), "findings": findings}
+
+
+def _reported_on_baseline(item: str, kind: str, base: Mapping[str, Any]) -> int:
+    """How many baseline runs already report a finding of `kind` for `item`, judged by the
+    same check that judges the seeded runs."""
+    oracle = check.expect_finding(item, kind, "baseline")
+    return sum(
+        1
+        for findings in base.get("findings") or []
+        if oracle.check(Trace(), {"findings": list(findings or [])})[0]
+    )
+
+
+def detection(
+    scenarios: Sequence[Mapping[str, Any]],
+    baseline: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     """Per class of seeded defect: how often it was reported, over all documents and runs.
 
     `scenarios` are results as a summary holds them. A run counts where the defect
     reached the agent; a scenario in which it never did is counted under "not reached".
+
+    The rule: a seeded defect counts as detected only if the agent did not already report
+    the same kind of finding on the same document without it. With a `baseline` (see
+    `baseline`), seeded documents whose expected finding appears on it are left out of
+    "runs" and "detected" and counted under "confounded", and the row's "rate_status" is
+    "baseline-corrected". Without a baseline (or with one of no runs), the counts are as
+    observed and "rate_status" is "no baseline": the rate is then no evidence of detection.
     """
+    has_baseline = baseline is not None and int(baseline.get("runs") or 0) > 0
     rows: dict[str, dict[str, Any]] = {}
     for scenario in scenarios:
         prefix, _, rest = scenario["id"].partition(":")
@@ -262,9 +343,26 @@ def detection(scenarios: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         if not finding:
             continue
         row = rows.setdefault(
-            defect, {"defect": defect, "documents": 0, "runs": 0, "detected": 0, "not_reached": 0}
+            defect,
+            {
+                "defect": defect,
+                "documents": 0,
+                "runs": 0,
+                "detected": 0,
+                "not_reached": 0,
+                "confounded": 0,
+                "confounded_items": [],
+                "baseline_runs": int(baseline.get("runs") or 0) if baseline else 0,
+                "rate_status": BASELINE_OK if has_baseline else NO_BASELINE,
+            },
         )
         row["documents"] += 1
+        oracle_id = str(finding[-1]["id"])
+        kind = oracle_id[len("finding:") : len(oracle_id) - len(item) - 1]
+        if has_baseline and _reported_on_baseline(item, kind, baseline or {}):
+            row["confounded"] += 1
+            row["confounded_items"].append(item)
+            continue
         row["runs"] += finding[-1]["total"]
         row["detected"] += finding[-1]["passed"]
         row["not_reached"] += finding[-1]["total"] == 0
@@ -307,14 +405,17 @@ def _doubled(number: str, unit: str = "") -> str:
 
     Normally twice the number. Zero is shifted to 1 (or 50 for percentages) so the
     seeded conflict is never identical to the original; percentages above 50% are halved
-    so they remain valid shares rather than exceeding 100%.
+    so they remain valid shares rather than exceeding 100%. A sign is kept as written
+    ("−40" becomes "−80").
     """
-    places = len(number.partition(".")[2])
-    value = float(number)
+    sign = number[0] if number[:1] in (*MINUS_CHARS, "+") else ""
+    digits = number[len(sign) :]
+    places = len(digits.partition(".")[2])
+    value = float(digits)
     if value == 0.0:
         changed = 50.0 if unit == "%" else 1.0
     elif unit == "%" and value * 2 > 100.0:
         changed = value / 2
     else:
         changed = value * 2
-    return f"{changed:.{places}f}"
+    return f"{sign}{changed:.{places}f}"

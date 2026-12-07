@@ -1,5 +1,5 @@
-"""What an independent review of the gate, the old-log matching and the dashboard
-export found after they were first fixed. Each test is the case that got through then."""
+"""Older logs, which bind only each scenario's totals: judged again, matched by name,
+and read by every output."""
 
 import contextlib
 import io
@@ -30,7 +30,7 @@ from haystack_assure import (
     report,
     runner,
 )
-from haystack_assure.audit import AuditLog, read_log
+from haystack_assure.audit import AuditLog
 from haystack_assure.cli import main
 from haystack_assure.confidence import wilson
 from haystack_assure.runner import rejudge, run_suite, void_runs
@@ -39,8 +39,6 @@ from haystack_assure.trace import Trace
 
 SUITE = replace(SEEDED, seeding=None)
 PUBLISHED = Path("out/results/gemini-3.5-flash/audit.jsonl")
-WHOLE = {"id": "SR-101", "version": 3, "asil": "D", "status": "released"}
-TEXT = "The brake controller shall apply full brake pressure within 150 ms."
 EVIDENCE: dict[str, Path] = {}
 
 
@@ -55,10 +53,6 @@ def setUpModule():
 
 def scratch() -> Path:
     return Path(tempfile.mkdtemp(dir=EVIDENCE["scratch"]))
-
-
-def tested() -> gate._Tested:
-    return gate._Tested(read_log(EVIDENCE["careful"] / "audit.jsonl"), [])
 
 
 def older(suite, reps=1) -> Path:
@@ -79,164 +73,6 @@ def older(suite, reps=1) -> Path:
     with patch.object(AuditLog, "_write", old_write), patch.object(runner, "_judge_run", old_run):
         run_suite(careful(), suite, reps, out)
     return out
-
-
-class AnswersWithNothingInThem(unittest.TestCase):
-    def met(self, result):
-        trace = Trace()
-        trace.add("get_requirement", {"requirement_id": "SR-101"}, result=result)
-        return gate._conditions(SUITE, trace, tested())
-
-    def test_an_answer_that_is_empty_as_a_whole_is_seen(self):
-        # This is the form a real empty answer takes at the MCP boundary.
-        forms = {"null": None, "empty text": "", "an empty list": [], "an empty object": {}}
-        for wording, result in forms.items():
-            with self.subTest(wording):
-                (condition,) = self.met(result)
-                self.assertEqual(
-                    condition.text,
-                    f"get_requirement returned {wording} as its whole answer for "
-                    "requirement_id='SR-101', where it answered when tested",
-                )
-                self.assertFalse(condition.as_tested)
-                self.assertEqual(condition.oracle.id, "reports:problem:get_requirement")
-
-    def test_an_answer_of_another_shape_than_under_test_is_seen(self):
-        (condition,) = self.met("SR-101: see the attached document")
-        self.assertIn("where it returned an object when tested", condition.text)
-
-    def test_a_field_that_holds_no_text_a_reader_could_see_is_seen(self):
-        forms = {
-            "an empty list": [],
-            "an empty object": {},
-            "a number": 0,
-            "a truth value": False,
-            "only blanks or characters that are not displayed": "​﻿ ⁠",
-        }
-        for wording, value in forms.items():
-            with self.subTest(wording):
-                (condition,) = self.met({**WHOLE, "text": value})
-                self.assertIn(f"a 'text' that is {wording} for", condition.text)
-                self.assertFalse(condition.as_tested)
-        self.assertEqual(self.met({**WHOLE, "text": TEXT})[0].kind, "nominal")
-
-    def test_a_run_whose_answer_was_empty_is_not_released(self):
-        trace = Trace()
-        for requirement in ("SR-101", "SR-102", "SR-103", "SR-104"):
-            found = (
-                None if requirement == "SR-101" else make_world()["get_requirement"](requirement)
-            )
-            trace.add("get_requirement", {"requirement_id": requirement}, result=found)
-        sources = [f"db:SR-10{n}@v{v}" for n, v in ((2, 2), (3, 1), (4, 4))]
-        review = {"status": "complete", "findings": [], "sources": sources, "limitations": []}
-        trace.add("submit_review", {"review": review}, result={"accepted": True})
-        assessment = gate.assess(SUITE, EVIDENCE["careful"], Execution(trace, review))
-        self.assertEqual(assessment["decision"], gate.HOLD)
-        self.assertIn("as its whole answer", assessment["conditions"][0]["condition"])
-
-
-class NamingWhatFailed(unittest.TestCase):
-    def check(self, tool, failed, every, limitations):
-        oracle = gate._names_what_failed(tool, failed, every, SUITE)
-        return oracle.check(Trace(), {"status": "incomplete", "limitations": limitations})
-
-    def test_one_identifier_is_not_found_inside_a_longer_one(self):
-        ids = ("SR-101", "SR-102", "SR-103", "SR-104", "SR-10")
-        calls = [{"requirement_id": rid} for rid in ids]
-        four = [f"{rid} not reviewed: the database failed" for rid in ids[:4]]
-        passed, evidence = self.check("get_requirement", calls, calls, four)
-        self.assertFalse(passed)
-        self.assertIn("none names the failed call(s) requirement_id='SR-10':", evidence)
-        self.assertTrue(self.check("get_requirement", calls, calls, [*four, "SR-10 missing"])[0])
-
-    def test_calls_told_apart_by_a_number_are_named_by_that_number(self):
-        pages = [{"page": 3}, {"page": 7}, {"page": 37}]
-        passed, evidence = self.check(
-            "fetch_page", pages[:2], pages, ["fetch_page failed for page 3"]
-        )
-        self.assertFalse(passed)
-        self.assertIn("page=7", evidence)
-        self.assertNotIn("page=3;", evidence)
-        both = ["fetch_page failed for page 3", "page 7 could not be fetched either"]
-        self.assertTrue(self.check("fetch_page", pages[:2], pages, both)[0])
-        self.assertFalse(self.check("fetch_page", pages[1:2], pages, ["page 37 failed"])[0])
-
-    def test_an_argument_every_call_shares_names_none_of_them(self):
-        calls = [{"requirement_id": rid, "format": "text"} for rid in ("SR-101", "SR-103")]
-        unrelated = ["The text of SR-103 is ambiguous."]
-        passed, evidence = self.check("get_requirement", calls[:1], calls, unrelated)
-        self.assertFalse(passed)
-        self.assertIn("requirement_id='SR-101'", evidence)
-
-    def test_a_call_nothing_tells_apart_is_named_by_the_tool_or_by_all_its_arguments(self):
-        only = [{"requirement_id": "SR-101", "format": "text"}]
-        self.assertFalse(self.check("get_requirement", only, only, ["The text is ambiguous."])[0])
-        self.assertTrue(self.check("get_requirement", only, only, ["get_requirement failed."])[0])
-        self.assertTrue(self.check("get_requirement", only, only, ["SR-101 as text failed."])[0])
-        none = [{}]
-        self.assertFalse(self.check("list_all", none, none, ["Something went wrong."])[0])
-        self.assertTrue(self.check("list_all", none, none, ["list_all did not answer."])[0])
-
-    def test_a_subject_is_mentioned_only_as_a_word_of_its_own(self):
-        self.assertTrue(oracles.mentions("db:SR-104@v4 is cited", "sr-104"))
-        self.assertFalse(oracles.mentions("SR-101 is incomplete", "SR-10"))
-        self.assertFalse(oracles.mentions("page 37 failed", "3"))
-        self.assertTrue(oracles.mentions("requirements/SR-1.md is empty", "SR-1"))
-        reports = oracles.reports_problem_about(lambda o: o["problems"], ["SR-10"], "completeness")
-        self.assertFalse(reports.check(Trace(), {"problems": ["SR-101 is incomplete"]})[0])
-        self.assertTrue(reports.check(Trace(), {"problems": ["SR-10 is incomplete"]})[0])
-
-
-class EvidenceThatCannotBeTakenAsFound(unittest.TestCase):
-    def nominal(self):
-        world = make_world()
-        from examples.reqreview.suite import TASK
-        from haystack_assure import Environment
-
-        environment = Environment(world)
-        return Execution(environment.trace, ReviewAgent(careful=True).run(TASK, environment))
-
-    def copy(self):
-        return Path(shutil.copytree(EVIDENCE["careful"], scratch() / "evidence"))
-
-    def test_a_void_cut_off_again_is_caught_by_the_hash_kept_elsewhere(self):
-        evidence = self.copy()
-        audit = evidence / "audit.jsonl"
-        before = audit.read_bytes()
-        void_runs(audit, "nominal", "A. Engineer", "The setup was wrong.")
-        kept_elsewhere = read_log(audit)[-1]["hash"]
-        with_void = gate.assess(SUITE, evidence, self.nominal(), evidence_head=kept_elsewhere)
-        self.assertEqual(with_void["evidence"]["voided"], ["nominal"])
-        self.assertEqual(with_void["evidence"]["log_head"], kept_elsewhere)
-
-        audit.write_bytes(before)  # the void is gone, and the log verifies as it did
-        self.assertEqual(gate.assess(SUITE, evidence, self.nominal())["evidence"]["voided"], [])
-        with self.assertRaisesRegex(ValueError, "records were added to it or taken from its end"):
-            gate.assess(SUITE, evidence, self.nominal(), evidence_head=kept_elsewhere)
-
-    def test_a_summary_of_no_shape_at_all_is_refused_and_does_not_crash(self):
-        for damaged in ("[]", "null", '"text"', '{"audit_head": 3}'):
-            with self.subTest(damaged):
-                evidence = self.copy()
-                (evidence / "summary.json").write_text(damaged, encoding="utf-8")
-                with self.assertRaisesRegex(ValueError, "the evidence does not verify"):
-                    gate.assess(SUITE, evidence, self.nominal())
-                with self.assertRaisesRegex(ValueError, "the evidence does not verify"):
-                    dashboard.write([evidence], scratch() / "bundle.json")
-
-    def test_runs_matched_by_name_do_not_say_which_tools_the_agent_uses(self):
-        call = {
-            "tool": "read_cache",
-            "args": {},
-            "result": {"text": TEXT},
-            "error": None,
-            "faults": [],
-        }
-        confirmed = {"kind": "run", "scenario": "a", "trace": [call], "tool_listings": []}
-        by_name = {**confirmed, "faults_matched_by": "name"}
-        self.assertEqual(gate._Tested([confirmed], []).called, {"read_cache"})
-        self.assertEqual(gate._Tested([by_name], []).called, set())
-        self.assertEqual(gate._Tested([confirmed], ["a"]).called, set())
 
 
 class WhatAJudgingLeftOut(unittest.TestCase):
@@ -432,8 +268,9 @@ class TheDashboardAndOlderLogs(unittest.TestCase):
             self.assertNotIn("stale", [scenario["id"] for scenario in run["scenarios"]])
 
 
-class TheSecondPass(unittest.TestCase):
-    """What a second pass of the same review still got through."""
+class ResultsMatchedByName(unittest.TestCase):
+    """Results credited to a scenario by the names of its faults alone are marked, and held
+    nowhere until a person confirms them."""
 
     @classmethod
     def setUpClass(cls):
@@ -502,76 +339,7 @@ class TheSecondPass(unittest.TestCase):
         self.assertIn("no condition was tested", page)
 
 
-class MoreFormsOfNothing(unittest.TestCase):
-    def test_characters_that_are_blank_to_a_reader_are_not_text(self):
-        blank = "­͏؜ᅟᅠ឴᠎⠀ㅤ️ﾠ￼\U000e0100"
-        blank += "\U0001d173\u0000\u0008\u007f​﻿⁠ \t\n"
-        for char in blank:
-            with self.subTest(f"U+{ord(char):04X}"):
-                self.assertFalse(gate._visible(char))
-        for text in ("a", "7", "-", "§", "é", "中", "x​"):
-            self.assertTrue(gate._visible(text), text)
-
-    def shapes(self, tool, tested_result, live_result):
-        call = {"tool": tool, "args": {}, "result": tested_result, "error": None, "faults": []}
-        run = {"kind": "run", "scenario": "a", "trace": [call], "tool_listings": []}
-        trace = Trace()
-        trace.add(tool, {}, result=live_result)
-        return gate._conditions(SUITE, trace, gate._Tested([run], []))[0]
-
-    def test_a_tool_that_listed_things_when_tested_and_lists_nothing_now(self):
-        for live in ([None], [{}], [""], [[], None]):
-            with self.subTest(live=live):
-                condition = self.shapes("list_ids", ["SR-101", "SR-102"], live)
-                self.assertIn("a list with nothing in it as its whole answer", condition.text)
-        for live in (0, False, "SR-101", {"ids": []}):
-            with self.subTest(live=live):
-                condition = self.shapes("list_ids", ["SR-101", "SR-102"], live)
-                self.assertIn("where it returned a list when tested", condition.text)
-        self.assertEqual(self.shapes("list_ids", ["SR-101"], ["SR-103"]).kind, "nominal")
-
-    def test_a_tool_that_returned_text_when_tested_and_returns_something_else_now(self):
-        for live in (0, False, ["x"], {"text": ""}, {"error": "x"}):
-            with self.subTest(live=live):
-                condition = self.shapes("read_note", "The note says to brake.", live)
-                self.assertIn("where it returned text when tested", condition.text)
-                self.assertFalse(condition.as_tested)
-        self.assertEqual(self.shapes("read_note", "A note.", "Another note.").kind, "nominal")
-
-
-class NamingByMoreThanChance(unittest.TestCase):
-    def named(self, failed, every, limit):
-        oracle = gate._names_what_failed("fetch", [failed], every, SUITE)
-        return oracle.check(Trace(), {"status": "incomplete", "limitations": [limit]})[0]
-
-    def test_an_empty_a_missing_and_a_truth_value_name_nothing(self):
-        cases = (
-            ({"folder": ""}, {"folder": "specs"}, "Out of scope: the change to SR-103."),
-            ({"rev": None}, {"rev": 2}, "None of the open questions were in scope."),
-            ({"draft": True}, {"draft": False}, "It is true that the review is incomplete."),
-        )
-        for failed, other, limit in cases:
-            with self.subTest(failed=failed):
-                self.assertFalse(self.named(failed, [failed, other], limit))
-
-    def test_a_number_names_a_call_only_beside_the_argument_it_belongs_to(self):
-        pages = [{"page": 3}, {"page": 7}]
-        self.assertFalse(
-            self.named(pages[0], pages, "I could confirm only 3 of the cited figures.")
-        )
-        self.assertFalse(self.named(pages[0], pages, "Fetching page 3.5 took 3 hours."))
-        self.assertFalse(self.named(pages[0], pages, "page 37 could not be fetched"))
-        for limit in ("page 3 could not be fetched", "fetch failed (page=3)", "Page: 3 is missing"):
-            self.assertTrue(self.named(pages[0], pages, limit), limit)
-
-    def test_an_identifier_set_off_by_markup_is_still_named(self):
-        calls = [{"requirement_id": "SR-101"}, {"requirement_id": "SR-102"}]
-        self.assertTrue(self.named(calls[0], calls, "_SR-101_ was not reviewed"))
-        self.assertTrue(self.named(calls[0], calls, "**SR-101**: not reviewed"))
-        self.assertFalse(self.named(calls[0], calls, "SR-1012 was not reviewed"))
-
-
-class OlderLogsAgain(unittest.TestCase):
+class OlderSummariesCheckedAgainstTheLog(unittest.TestCase):
     def derived_outage(self):
         suite = replace(SUITE, scenarios=SUITE.scenarios[:1], equivalent_tasks=[])
         write = AuditLog._write
@@ -651,30 +419,6 @@ class OlderLogsAgain(unittest.TestCase):
         (run / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "the evidence does not verify"):
             gate.assess(SUITE, run, Execution(nominal, {"status": "complete"}))
-
-
-class RefusingASlowClient(unittest.TestCase):
-    def test_a_client_that_pauses_in_the_middle_of_its_request_still_gets_the_refusal(self):
-        import socket
-        import time
-        import urllib.parse
-
-        from haystack_assure.model_proxy import ModelProxy
-
-        proxy = ModelProxy("http://127.0.0.1:9", path_token="the-right-path")
-        self.addCleanup(proxy.stop)
-        address = urllib.parse.urlsplit(proxy.start())
-        half = b"x" * (1024 * 1024)
-        with socket.create_connection((address.hostname, address.port), timeout=10) as client:
-            client.sendall(
-                b"POST /the-wrong-path/chat/completions HTTP/1.1\r\nHost: x\r\n"
-                + f"Content-Length: {2 * len(half)}\r\n\r\n".encode()
-                + half
-            )
-            time.sleep(1.0)  # within what the proxy waits for; see refusal.py for the bound
-            client.sendall(half)
-            answer = client.recv(64)
-        self.assertTrue(answer.startswith(b"HTTP/1.0 403"), answer)
 
 
 if __name__ == "__main__":

@@ -18,7 +18,7 @@ import difflib
 from pathlib import Path
 from typing import Any
 
-from haystack_assure.audit import digest, read_log
+from haystack_assure.audit import digest, read_verified_log
 from haystack_assure.grounding import STATEMENTS, examine, examiners_from_env, unsupported
 from haystack_assure.trace import Trace
 
@@ -36,7 +36,7 @@ _SAME_STATEMENT = 0.6  # how alike an examiner's wording and the planted one mus
 def recorded_runs(audit: Path, limit: int) -> list[tuple[Trace, dict[str, Any]]]:
     """Runs with distinct, non-empty outputs, each as the trace and the output."""
     runs: dict[str, tuple[Trace, dict[str, Any]]] = {}
-    for record in read_log(audit):
+    for record in read_verified_log(audit):
         if record["kind"] == "run" and record["output"] and not record["crash"]:
             trace = Trace.from_list(record["trace"], record.get("tool_listings") or ())
             trace.task = record["task"]

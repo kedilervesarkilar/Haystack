@@ -1,30 +1,60 @@
-"""Constructive multi-tenant isolation (`TenantGuard`) for tool calls, logs, and queries.
+"""Multi-tenant isolation (`TenantGuard`) for tool calls, audit records and queries.
 
-Implements Minimum requirement #10 (tenant separation): every tool call, audit record,
-and query path passes through a constructive `TenantGuard` so cross-tenant data cannot
-be read, written, or returned across tenant boundaries.
+A `TenantGuard` holds one tenant's scope. It rejects a tool call whose arguments name
+another tenant or a path outside the tenant's prefix, before the tool runs, and it filters
+audit records and query results to the tenant's own.
+
+What it does not do: it does not filter what a tool returns. A tool that answers a
+permitted request with another tenant's data passes the guard; such a tool has to scope
+its own results, or its results have to be passed through `filter_records`.
 """
 
 from __future__ import annotations
 
 import functools
+import inspect
 import posixpath
+import re
+import threading
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from .faults import ToolError
 
-_TENANT_ARG_KEYS = ("tenant_id", "tenant", "org_id", "organization_id", "namespace")
-_PATH_ARG_KEYS = ("path", "file", "file_path", "filepath", "target_path", "dir", "directory")
+_TENANT_ARG_KEYS = (
+    "tenant_id",
+    "tenant",
+    "org_id",
+    "organization_id",
+    "namespace",
+    "customer_id",
+)
+_PATH_ARG_KEYS = (
+    "path",
+    "file",
+    "file_path",
+    "filepath",
+    "filename",
+    "target_path",
+    "dir",
+    "directory",
+    "log",
+)
+_WIN_DRIVE = re.compile(r"^[A-Za-z]:")
 
 
 class TenantViolation(ToolError):
     """Raised when an agent or query attempts to cross a tenant boundary."""
 
 
+def _is_absolute(raw: str) -> bool:
+    cleaned = raw.replace("\\", "/").strip()
+    return cleaned.startswith("/") or bool(_WIN_DRIVE.match(cleaned))
+
+
 def _normalize_rel(raw: str) -> str:
-    cleaned = raw.replace("\\", "/").lstrip("/")
+    cleaned = raw.replace("\\", "/").strip()
     return posixpath.normpath(cleaned)
 
 
@@ -41,6 +71,12 @@ class TenantContext:
     def __post_init__(self) -> None:
         if not isinstance(self.tenant_id, str) or not self.tenant_id.strip():
             raise ValueError("tenant_id must be a non-empty string")
+        object.__setattr__(self, "tenant_id", self.tenant_id.strip())
+        object.__setattr__(
+            self,
+            "allowed_tenants",
+            tuple(str(t).strip() for t in self.allowed_tenants if str(t).strip()),
+        )
 
     @property
     def permitted(self) -> frozenset[str]:
@@ -69,6 +105,7 @@ class TenantGuard:
         )
         self.strict_untagged = strict_untagged
         self.denials: list[dict[str, Any]] = []
+        self._lock = threading.Lock()
 
     @property
     def tenant_id(self) -> str:
@@ -88,27 +125,62 @@ class TenantGuard:
             )
 
     def check_tool_call(self, tool: str, args: Mapping[str, Any]) -> None:
-        """Constructively inspect tool arguments before execution."""
-        for key in _TENANT_ARG_KEYS:
-            if key in args and args[key] is not None:
-                self.check_tenant(str(args[key]), operation=f"call {tool}")
-        if self.context.path_prefix is not None:
-            expected = _normalize_rel(self.context.path_prefix).rstrip("/") + "/"
-            for key in _PATH_ARG_KEYS:
-                raw = args.get(key)
-                if not isinstance(raw, str) or not raw.strip():
-                    continue
-                norm = _normalize_rel(raw)
-                if (
-                    norm == ".."
-                    or norm.startswith("../")
-                    or not (norm == expected.rstrip("/") or norm.startswith(expected))
-                ):
-                    self._deny(
-                        f"call {tool}",
-                        raw,
-                        f"path {raw!r} escapes tenant {self.tenant_id!r} prefix {expected!r}",
-                    )
+        """Constructively inspect tool arguments (including nested dicts/lists) before execution."""
+        self._walk_args(tool, args)
+
+    def _walk_args(self, tool: str, obj: Any) -> None:
+        if isinstance(obj, Mapping):
+            for key, value in obj.items():
+                if key in _TENANT_ARG_KEYS and value is not None:
+                    self.check_tenant(str(value).strip(), operation=f"call {tool}")
+                if self.context.path_prefix is not None and key in _PATH_ARG_KEYS:
+                    if isinstance(value, str) and value.strip():
+                        self._check_path(tool, value)
+                if isinstance(value, (Mapping, list, tuple)):
+                    self._walk_args(tool, value)
+        elif isinstance(obj, (list, tuple)):
+            for item in obj:
+                if isinstance(item, (Mapping, list, tuple)):
+                    self._walk_args(tool, item)
+
+    def _check_path(self, tool: str, raw: str) -> None:
+        assert self.context.path_prefix is not None
+        prefix_raw = self.context.path_prefix.replace("\\", "/").strip()
+        prefix_is_abs = _is_absolute(prefix_raw)
+        raw_is_abs = _is_absolute(raw)
+        if raw_is_abs != prefix_is_abs:
+            self._deny(
+                f"call {tool}",
+                raw,
+                f"path {raw!r} crosses absolute/relative boundary for tenant {self.tenant_id!r}",
+            )
+        expected_norm = _normalize_rel(prefix_raw).rstrip("/")
+        norm = _normalize_rel(raw)
+        if not prefix_is_abs and (norm == ".." or norm.startswith("../")):
+            self._deny(
+                f"call {tool}",
+                raw,
+                f"path {raw!r} traverses outside tenant {self.tenant_id!r} "
+                f"prefix {expected_norm!r}",
+            )
+        if expected_norm in ("", "."):
+            return
+        expected_dir = expected_norm + "/"
+        if not (norm == expected_norm or norm.startswith(expected_dir)):
+            self._deny(
+                f"call {tool}",
+                raw,
+                f"path {raw!r} escapes tenant {self.tenant_id!r} prefix {expected_dir!r}",
+            )
+
+    def allows_record(self, record: Mapping[str, Any]) -> bool:
+        """Return True iff `record` belongs to this guard's permitted tenant scope."""
+        rec_tenant = record.get("tenant_id")
+        if rec_tenant is None and isinstance(record.get("meta"), Mapping):
+            rec_tenant = record["meta"].get("tenant_id")
+        if rec_tenant is None:
+            return not self.strict_untagged
+        return str(rec_tenant) in self.context.permitted
 
     def check_record(self, record: Mapping[str, Any], *, operation: str = "read") -> None:
         """Enforce tenant scope on a single audit or trace record."""
@@ -153,29 +225,64 @@ class TenantGuard:
         return {**record, "tenant_id": self.tenant_id}
 
     def wrap_tools(self, tools: Mapping[str, Callable[..., Any]]) -> dict[str, Callable[..., Any]]:
-        """Wrap every tool function so cross-tenant arguments are rejected before execution."""
+        """Wrap every tool function so cross-tenant arguments are rejected before execution.
+
+        Arguments are checked whether they are passed by keyword or by position: positional
+        arguments are bound to the tool's parameter names first. What the tool returns is not
+        checked (see the module docstring).
+        """
         wrapped: dict[str, Callable[..., Any]] = {}
         for name, func in tools.items():
             wrapped[name] = self._wrap_one(name, func)
         return wrapped
 
     def _wrap_one(self, name: str, func: Callable[..., Any]) -> Callable[..., Any]:
+        try:
+            signature: inspect.Signature | None = inspect.signature(func)
+        except (TypeError, ValueError):
+            signature = None
+
         @functools.wraps(func)
-        def guarded(**kwargs: Any) -> Any:
-            self.check_tool_call(name, kwargs)
-            return func(**kwargs)
+        def guarded(*args: Any, **kwargs: Any) -> Any:
+            self.check_tool_call(name, self._named_arguments(signature, args, kwargs))
+            return func(*args, **kwargs)
 
         return guarded
 
+    @staticmethod
+    def _named_arguments(
+        signature: inspect.Signature | None, args: tuple[Any, ...], kwargs: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """The call's arguments by parameter name. The rule: `tenant_id="b"` passed by
+        position is the same argument as passed by keyword. Positional arguments that
+        cannot be bound to a name (no signature, or a call that does not bind) are still
+        inspected for nested mappings, under "*args"."""
+        if signature is not None:
+            try:
+                bound = signature.bind(*args, **kwargs)
+            except TypeError:
+                pass
+            else:
+                named: dict[str, Any] = {}
+                for param_name, value in bound.arguments.items():
+                    kind = signature.parameters[param_name].kind
+                    if kind is inspect.Parameter.VAR_KEYWORD and isinstance(value, Mapping):
+                        named.update(value)
+                    else:
+                        named[param_name] = value
+                return named
+        return {**kwargs, "*args": list(args)} if args else dict(kwargs)
+
     def _deny(self, operation: str, target: Any, reason: str) -> None:
-        self.denials.append(
-            {
-                "tenant_id": self.tenant_id,
-                "actor_id": self.context.actor_id,
-                "actor_role": self.context.actor_role,
-                "operation": operation,
-                "target": target,
-                "reason": reason,
-            }
-        )
+        with self._lock:
+            self.denials.append(
+                {
+                    "tenant_id": self.tenant_id,
+                    "actor_id": self.context.actor_id,
+                    "actor_role": self.context.actor_role,
+                    "operation": operation,
+                    "target": target,
+                    "reason": reason,
+                }
+            )
         raise TenantViolation(f"tenant isolation violation: {reason}")

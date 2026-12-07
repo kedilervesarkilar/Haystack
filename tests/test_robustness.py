@@ -80,7 +80,9 @@ class ProxyWithADeadServer(unittest.TestCase):
         for _ in range(2):
             with self.assertRaises(ToolError):
                 self.client.call_tool("anything", {"x": 1})
-        recorded = [json.loads(line) for line in self.trace.read_text("utf-8").splitlines()]
+        lines = self.trace.read_text("utf-8").splitlines()
+        # Each call is on record when asked and again with its outcome; the outcomes count.
+        recorded = [record for record in map(json.loads, lines) if "pending" not in record]
         self.assertEqual(len(recorded), 2)
         self.assertTrue(all("stopped" in event["error"] for event in recorded))
 

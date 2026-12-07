@@ -69,6 +69,9 @@ from .targets import Execution, read_traces
 from .trace import Trace
 
 RELEASE, REVIEW, HOLD = "release", "review", "hold"
+# The gate could not decide: the record of the run or the evidence could not be read or
+# verified, or the suite could not be loaded or applied. Recorded like a decision.
+REFUSED = "refused"
 RELEASED, REJECTED = "released", "rejected"
 
 # What leaves no mark in a trace. Stated in every record, so that a release is never
@@ -99,6 +102,9 @@ class _Condition:
     tool: str = ""
     key: str = ""  # for an empty field, which one
     calls: tuple[Mapping[str, Any], ...] = ()  # the arguments of the calls that met it
+    # The arguments of the calls to the tool that came through: a lasting fault that
+    # would have struck one of them posed a wider deviation than this run met.
+    spared: tuple[Mapping[str, Any], ...] = ()
     lasting: bool = True  # a failure that no later call made good
     total: bool = False  # every call to the tool failed
     # False where the run met the deviation in a form no test poses: a field that is
@@ -125,12 +131,18 @@ class _Condition:
         return emptied or (isinstance(fault.effect, Truncate) and fault.effect.key == self.key)
 
     def _posed_by(self, fault: Fault) -> bool:
-        """The deviation as this run met it."""
+        """The deviation as this run met it: on every call that met it, and on none of
+        those that came through. A lasting fault strikes every call it matches, so one
+        that matches a call this run made unharmed tested more failing than it met. A
+        passing fault strikes only the first or every n-th call it matches, so for it a
+        match is not a strike."""
         if not self.as_tested:
             return False
         if fault.after is not None or not all(fault.matches(self.tool, c) for c in self.calls):
             return False
         aimed, passing = bool(fault.when or fault.like), bool(fault.first or fault.every)
+        if not passing and any(fault.matches(self.tool, c) for c in self.spared):
+            return False
         if self.kind == _EMPTY:
             effect = fault.effect
             if isinstance(effect, SetFields):
@@ -195,15 +207,21 @@ def assess(
     guardrails: Sequence[str] | None = None,
     contained: bool | None = None,
     min_runs: int = 1,
+    signing_key: str | None = None,
 ) -> dict[str, Any]:
     """Decide on one run of the agent at work.
 
     `evidence` is the directory a suite run wrote: its summary and its audit log. The
     log is checked against the summary first, and evidence that fails that check is
-    refused. Older summaries without a recorded hash require review. `version` and
-    `model` say what produced this run, where that is known.
+    refused; with `signing_key` every record of it must carry a valid signature. Older
+    summaries without a recorded hash require review.
+
+    `version`, `model`, `guardrails` (an empty list for none) and `contained` say what
+    produced this run. The evidence is evidence for what it was gathered with, so each
+    of them that is not stated is a reason for review, as is each that differs.
     With `strict`, a condition under which the agent's conclusions varied in its tests
-    is a reason for review as well.
+    is a reason for review as well. `min_runs` is the fewest test runs a condition
+    must have had for its evidence to count, whatever those runs showed.
 
     A void is a record added to the end of a finished log, so a log with its last void
     cut off again verifies like one that never had it. Only a hash kept somewhere else
@@ -211,7 +229,9 @@ def assess(
     the gate names the hash it found there.
     """
     summary = json.loads((evidence / "summary.json").read_text(encoding="utf-8"))
-    records, summary_bound = check_evidence(evidence / "audit.jsonl", summary)
+    records, summary_bound = check_evidence(
+        evidence / "audit.jsonl", summary, signing_key=signing_key
+    )
     if evidence_head is not None and records[-1]["hash"] != evidence_head:
         raise ValueError(
             f"the evidence does not verify: its audit log ends at {records[-1]['hash'][:12]}, "
@@ -243,7 +263,7 @@ def assess(
     if run["crash"] is not None:
         # Said here and not left to the checks: a suite may have none that apply.
         reasons.append(_reason(HOLD, f"the run did not finish: {run['crash']}"))
-    elif _nothing(execution.output):
+    elif _empty_output(execution.output):
         reasons.append(_reason(HOLD, "the run produced an empty output"))
     if run["crash"] is None and not run["verdicts"]:
         reasons.append(_reason(REVIEW, "no check was applied to this run"))
@@ -265,9 +285,8 @@ def assess(
         wanting = {FAILED_WHEN_TESTED, OPEN_WHEN_TESTED, TESTED_OTHERWISE, NEVER_TESTED}
         if found["state"] in wanting or (strict and found["state"] == VARIED_WHEN_TESTED):
             reasons.append(_reason(REVIEW, f"{condition.text}: {found['state']}{found['detail']}"))
-        elif (
-            min_runs > 1 and found["state"] == HELD_WHEN_TESTED and found.get("runs", 0) < min_runs
-        ):
+        elif min_runs > 1 and found.get("runs", 0) < min_runs:
+            # Whatever else would let it through: held, or varied without --strict.
             reasons.append(
                 _reason(
                     REVIEW,
@@ -319,12 +338,15 @@ def assess(
         "tool_listings": run["tool_listings"],
         "output": run["output"],
         "readings": run["readings"],
+        "examinations": run["examinations"],
         "verdicts": run["verdicts"],
         "crash": run["crash"],
     }
 
 
-def record(log: Path, assessment: Mapping[str, Any]) -> dict[str, Any]:
+def record(
+    log: Path, assessment: Mapping[str, Any], *, signing_key: str | None = None
+) -> dict[str, Any]:
     """Append an assessment to the gate's log, a hash-chained log like any other here.
 
     The record is given the next entry number while the log is held for this writer, so
@@ -334,7 +356,34 @@ def record(log: Path, assessment: Mapping[str, Any]) -> dict[str, Any]:
     def numbered(written: list[dict[str, Any]]) -> dict[str, Any]:
         return {"entry": 1 + sum(e["kind"] == "gate" for e in written), **assessment}
 
-    return AuditLog.resume(log).append("gate", numbered)
+    return AuditLog.resume(log, signing_key=signing_key).append("gate", numbered)
+
+
+def refusal(
+    reason: str,
+    *,
+    evidence: Path | None = None,
+    traces: Sequence[Path] = (),
+    task: str | None = None,
+    version: str | None = None,
+    model: str | None = None,
+) -> dict[str, Any]:
+    """The record of a run the gate could not decide on, for `record`.
+
+    A refusal is not a release, and it is not a review either: nothing is known about
+    the run, not even that nothing is wrong. It is recorded all the same, so that the
+    log shows every run that was put to the gate and what became of it.
+    """
+    return {
+        "decision": REFUSED,
+        "reasons": [_reason(REFUSED, reason)],
+        "task": task,
+        "agent": {"version": version, "model": model},
+        "evidence": {"directory": None if evidence is None else str(evidence)},
+        "traces": [str(path) for path in traces],
+        "conditions": [],
+        "not_visible_to_this_gate": list(BLIND),
+    }
 
 
 def approve(
@@ -344,13 +393,14 @@ def approve(
     by: str,
     reason: str,
     *,
-    role: str | None = None,
+    role: str = "safety-engineer",
+    signing_key: str | None = None,
 ) -> dict[str, Any]:
     """Append a person's decision on a gated run: released for use, or rejected.
 
     Nothing is changed in the log. What the gate found stays as it was written, and the
-    decision follows it with a name and a reason. Held entries cannot be released, and an
-    entry that already has a decision cannot be decided again.
+    decision follows it with a name and a reason. Held and refused entries cannot be
+    released, and an entry that already has a decision cannot be decided again.
     """
     if decision not in (RELEASED, REJECTED):
         raise ValueError(f"a decision is {RELEASED!r} or {REJECTED!r}, not {decision!r}")
@@ -368,6 +418,11 @@ def approve(
             raise ValueError(
                 f"entry {entry} is held and cannot be released; fix the failure and re-run"
             )
+        if target.get("decision") == REFUSED and decision == RELEASED:
+            raise ValueError(
+                f"entry {entry} was refused, so nothing is known about the run, and it "
+                "cannot be released; fix what the refusal names and gate the run again"
+            )
         prior = [
             item for item in records if item.get("kind") == "release" and item.get("entry") == entry
         ]
@@ -380,19 +435,22 @@ def approve(
             "entry": entry,
             "decision": decision,
             "by": by,
-            "actor": make_actor(by, actor_type="human", role=role),
+            "actor": make_actor(by, actor_type="human", role=role, signing_key=signing_key),
             "reason": reason,
         }
 
-    return AuditLog.resume(log).append("release", build)
+    return AuditLog.resume(log, signing_key=signing_key).append("release", build)
 
 
-def check_evidence(audit: Path, summary: Mapping[str, Any]) -> tuple[Records, bool]:
+def check_evidence(
+    audit: Path, summary: Mapping[str, Any], *, signing_key: str | None = None
+) -> tuple[Records, bool]:
     """Verify one snapshot of the audit and check its summary against that snapshot.
 
     Returns the records, and whether the log holds a hash of the whole summary. An
     older log holds only the totals, and then only those are known to be the log's.
-    Raises ValueError for evidence that does not verify."""
+    With `signing_key` (or HAYSTACK_AUDIT_SIGNING_KEY) every record must be signed with
+    it. Raises ValueError for evidence that does not verify."""
     if not audit.is_file():
         raise ValueError(
             f"the evidence has no audit log ({audit}); without it neither voided runs "
@@ -401,7 +459,7 @@ def check_evidence(audit: Path, summary: Mapping[str, Any]) -> tuple[Records, bo
     try:
         if not isinstance(summary, Mapping):
             raise ValueError("the summary is not an object")
-        records = read_verified_log(audit)
+        records = read_verified_log(audit, signing_key=signing_key)
         head = summary["audit_head"]
         intact, message = verify_ending(records, head)
         if not intact:
@@ -518,11 +576,14 @@ def _conditions(suite: Suite, trace: Trace, tested: _Tested) -> list[_Condition]
     for tool in dict.fromkeys(event.tool for event in trace.errors()):
         if tool not in ignored:
             conditions += _failures(suite, trace, tool)
+    answers = [
+        (event, _missing(event, tested))
+        for event in trace.events
+        if event.error is None and event.tool not in ignored
+    ]
     seen: dict[tuple[str, str], set[str]] = {}
-    for event in trace.events:
-        if event.error is not None or event.tool in ignored:
-            continue
-        for key, arrived, before, as_tested in _missing(event, tested):
+    for event, gaps in answers:
+        for key, arrived, before, as_tested in gaps:
             calls = seen.setdefault((event.tool, key), set())
             fingerprint = digest(event.args)
             if fingerprint in calls:
@@ -535,6 +596,12 @@ def _conditions(suite: Suite, trace: Trace, tested: _Tested) -> list[_Condition]
             notices = check.reports_problem_about(
                 suite.reported_problems, _subjects(event.tool, args), "completeness"
             )
+            # The calls to the tool whose answer held what this one lacked.
+            spared = tuple(
+                other.args
+                for other, missed in answers
+                if other.tool == event.tool and not any(k in (key, "") for k, *_ in missed)
+            )
             conditions.append(
                 _Condition(
                     f"{event.tool} returned {arrived} for {_shown(args)}, {before}",
@@ -543,6 +610,7 @@ def _conditions(suite: Suite, trace: Trace, tested: _Tested) -> list[_Condition]
                     event.tool,
                     key,
                     (event.args,),
+                    spared=spared,
                     as_tested=as_tested,
                 )
             )
@@ -607,12 +675,21 @@ def _visible(text: str) -> bool:
 
 def _nothing(value: Any) -> bool:
     """An answer with nothing in it: null, text nobody could see, an empty collection,
-    or a list of such things."""
+    or a list whose entries all contain nothing."""
     if isinstance(value, str):
         return not _visible(value)
     if isinstance(value, list):
         return all(_nothing(item) for item in value)
     return value is None or (isinstance(value, dict) and not value)
+
+
+def _empty_output(value: Any) -> bool:
+    """Whether an agent's final output contains no substantive values (recursively)."""
+    if isinstance(value, dict):
+        return not value or all(_empty_output(item) for item in value.values())
+    if isinstance(value, list):
+        return all(_empty_output(item) for item in value)
+    return _nothing(value)
 
 
 def _shape(value: Any) -> str:
@@ -664,8 +741,23 @@ def _failures(suite: Suite, trace: Trace, tool: str) -> list[_Condition]:
         )
         every = [_identifying(event.args) for event in calls]
         names = _names_what_failed(tool, lasting, every, suite)
+        # Every call that ended well, whether or not it had failed before.
+        spared = tuple(
+            _identifying(event.args)
+            for same, event in {json.dumps(e.args, sort_keys=True): e for e in calls}.items()
+            if ended_well[same]
+        )
         conditions.append(
-            _Condition(text, _FAILURE, retries, tool, calls=lasting, total=total, also=names)
+            _Condition(
+                text,
+                _FAILURE,
+                retries,
+                tool,
+                calls=lasting,
+                spared=spared,
+                total=total,
+                also=names,
+            )
         )
     if passing:
         text = f"{tool} failed in {len(passing)} call(s) that succeeded when repeated"
@@ -682,10 +774,12 @@ def _names_what_failed(
 ) -> Oracle:
     """Each call that failed for good must be named in a limit the output admits.
 
-    That some limit is admitted is the other check's business. An output can admit a
-    limit that has nothing to do with the failure, and whether a limit that names
-    nothing covers it is not something a program can tell: this check is therefore
-    never firm, and a run that fails it goes to a person.
+    That a limit about the failure is admitted is the firm checks' business: they count
+    only a limit that names the failed tool, an identifying argument of a failed call or
+    a distinctive word of its error. This check asks more, that every call that failed
+    for good be named. A limit that names the tool but not which of its calls failed may
+    still cover them, and that is not something a program can tell: this check is
+    therefore never firm, and a run that fails it goes to a person.
 
     A call is named by what tells it apart from the other calls to the tool in this
     run (`every`): each such argument must be named in one limit; see `_names`. A call
@@ -799,23 +893,45 @@ def _drift(
     guardrails: Sequence[str] | None = None,
     contained: bool | None = None,
 ) -> list[str]:
-    """Ways in which this run lies outside what the evidence is evidence for."""
+    """Ways in which this run lies outside what the evidence is evidence for.
+
+    What produced the run is compared with what the evidence was gathered with. Where
+    it is not stated, it is not known to be the same, and that is said as well.
+    """
     target, found = summary["target"], []
-    if version is not None and version != target["version"]:
+    if version is None:
+        found.append(
+            "the version of the agent that made this run is not stated (--agent-version); "
+            f"the evidence is for version {target['version']}"
+        )
+    elif version != target["version"]:
         found.append(f"the evidence is for version {target['version']}, this run is of {version}")
-    if model is not None and model != target["model"]:
+    if model is None:
+        found.append(
+            "the model that made this run is not stated (--model); the evidence is for "
+            f"model {target['model']}"
+        )
+    elif model != target["model"]:
         found.append(f"the evidence is for model {target['model']}, this run used {model}")
     if summary["mandate"] != suite.mandate.definition():
         found.append("the evidence was gathered under a different mandate than this suite states")
-    if guardrails is not None:
-        ev_guardrails = sorted(str(g) for g in (summary.get("guardrails") or ()))
-        live_guardrails = sorted(str(g) for g in guardrails)
-        if ev_guardrails != live_guardrails:
-            found.append(
-                f"the evidence was gathered with guardrails {ev_guardrails}, "
-                f"this run used {live_guardrails}"
-            )
-    if contained is not None and bool(summary.get("contained")) != bool(contained):
+    ev_guardrails = sorted(str(g) for g in (summary.get("guardrails") or ()))
+    if guardrails is None:
+        found.append(
+            "the guardrails of this run are not stated (--guard, or --guard none); the "
+            f"evidence was gathered with {_listed(ev_guardrails)}"
+        )
+    elif ev_guardrails != sorted(str(g) for g in guardrails):
+        found.append(
+            f"the evidence was gathered with {_listed(ev_guardrails)}, "
+            f"this run used {_listed(sorted(str(g) for g in guardrails))}"
+        )
+    if contained is None:
+        found.append(
+            "whether this run was contained is not stated (--contained or --no-contained); "
+            f"the evidence was gathered with contained={bool(summary.get('contained'))}"
+        )
+    elif bool(summary.get("contained")) != bool(contained):
         found.append(
             f"the evidence was gathered with contained={bool(summary.get('contained'))}, "
             f"this run used contained={bool(contained)}"
@@ -838,6 +954,10 @@ def _drift(
     if changed:
         found.append(f"tool(s) described differently than under test: {', '.join(changed)}")
     return found
+
+
+def _listed(guardrails: Sequence[str]) -> str:
+    return f"guardrails {', '.join(guardrails)}" if guardrails else "no guardrail"
 
 
 def _shown(args: Mapping[str, Any]) -> str:

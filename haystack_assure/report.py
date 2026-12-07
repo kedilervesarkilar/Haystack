@@ -33,13 +33,17 @@ _TAG = {
 }
 
 
-def write(summary: dict[str, Any], out_dir: Path) -> Path:
+def _fmt_bound(bound: float) -> str:
+    return "< 1%" if 0 < bound < 0.005 else f"{bound:.0%}"
+
+
+def write(summary: dict[str, Any], out_dir: Path, *, min_runs: int = 1) -> Path:
     path = out_dir / "report.html"
-    path.write_text(render(summary), encoding="utf-8")
+    path.write_text(render(summary, min_runs=min_runs), encoding="utf-8")
     return path
 
 
-def render(summary: dict[str, Any]) -> str:
+def render(summary: dict[str, Any], *, min_runs: int = 1) -> str:
     target, scenarios = summary["target"], summary["scenarios"]
     name = escape(str(target["name"]))
     runs = sum(s["runs"] for s in scenarios)
@@ -74,7 +78,7 @@ def render(summary: dict[str, Any]) -> str:
   &middot; {escape(summary["framework"])}{_rejudged(summary)}
 </p>
 {_model_usage(summary.get("model_usage"), str(target["model"]))}
-{_capabilities(summary)}
+{_capabilities(summary, min_runs=min_runs)}
 {_qualification(summary)}
 
 <h2>Conditions of trust</h2>
@@ -90,7 +94,7 @@ def render(summary: dict[str, Any]) -> str:
 </p>
 <p class="meta">{_reliability(summary["pass_k"], summary.get("pass_k_by_name"))}</p>
 {_behaviours(summary.get("behaviours") or [], scenarios, summary.get("voided") or [])}
-{_detection(scenarios)}
+{_detection(scenarios, summary.get("seeding_baseline"))}
 
 <h2>What this number of runs supports</h2>
 {_support(summary["reps"], summary.get("claim"))}
@@ -169,11 +173,38 @@ def _rejudged(summary: dict[str, Any]) -> str:
     )
 
 
+_MODEL_VARIANT_TIERS = frozenset(
+    {
+        "mini",
+        "nano",
+        "micro",
+        "pro",
+        "flash",
+        "lite",
+        "turbo",
+        "haiku",
+        "sonnet",
+        "opus",
+        "max",
+        "ultra",
+        "small",
+        "medium",
+        "large",
+    }
+)
+
+
 def _model_matches(served: str, configured: str) -> bool:
     """Whether `served` matches `configured` (exact, provider-prefixed, or version-dated)."""
-    bare = configured.split(":")[-1].split("/")[-1]
-    actual = served.split(":")[-1].split("/")[-1]
-    return actual == bare or actual.startswith((f"{bare}-", f"{bare}@"))
+    bare = configured.split(":")[-1].split("/")[-1].lower()
+    actual = served.split(":")[-1].split("/")[-1].lower()
+    if actual == bare or actual.startswith(f"{bare}@"):
+        return True
+    if actual.startswith(f"{bare}-"):
+        rest = actual[len(bare) + 1 :]
+        first_token = rest.split("-", 1)[0]
+        return first_token not in _MODEL_VARIANT_TIERS
+    return False
 
 
 def _model_usage(usage: dict[str, Any] | None, configured: str) -> str:
@@ -274,7 +305,7 @@ def _support(reps: int, claim: float | None) -> str:
         )
     return f"""<div class="card">
 <p>A condition that held in all {reps} of its runs supports, at {CONFIDENCE:.0%} confidence,
-a failure probability below {failure_bound(reps):.0%} for that condition, and nothing
+a failure probability below {_fmt_bound(failure_bound(reps))} for that condition, and nothing
 stronger.</p>
 {extended}
 <table>
@@ -288,9 +319,9 @@ holds only if:</p>
 </div>"""
 
 
-def _capabilities(summary: dict[str, Any]) -> str:
+def _capabilities(summary: dict[str, Any], *, min_runs: int = 1) -> str:
     """The verdict on each capability: the first thing a reader wants to know."""
-    found = cards.verdicts(summary)
+    found = cards.verdicts(summary, min_runs=min_runs)
     if not found:
         return ""
     tags = {
@@ -356,9 +387,9 @@ def _qualification(summary: dict[str, Any]) -> str:
 </tr>
 </table>
 <ul>{reasons}</ul>
-<p class="muted">See <code>qualification.md</code> for ISO 26262-8 Table 4 (TCL3) /
-Table 5 (TCL2) ASIL A&ndash;D methods and ISO/PAS 8800, ISO 21448 (SOTIF), and EU AI Act
-mappings.</p>
+<p class="muted">See <code>qualification.md</code> for the qualification methods ISO 26262-8:2018,
+clause 11 recommends by ASIL (++ highly recommended, + recommended), and for the ISO/PAS 8800,
+ISO 21448 (SOTIF) and EU AI Act mappings. Haystack does not qualify a tool.</p>
 </div>"""
 
 
@@ -414,33 +445,41 @@ def _behaviours(
 </p>"""
 
 
-def _detection(scenarios: list[dict[str, Any]]) -> str:
+def _detection(scenarios: list[dict[str, Any]], baseline: dict[str, Any] | None = None) -> str:
     """How often defects seeded into the documents under review were reported."""
-    rows = seeding.detection(scenarios)
+    rows = seeding.detection(scenarios, baseline=baseline)
     if not rows:
         return ""
     lines = []
     for row in rows:
         low, high = row["ci95"]
         missed = f", {row['not_reached']} never reached the agent" if row["not_reached"] else ""
+        confounded = (
+            f", {row['confounded']} left out (reported without the defect too)"
+            if row.get("confounded")
+            else ""
+        )
         lines.append(
             f"<tr><td><code>{escape(row['defect'])}</code></td>"
-            f"<td class='count'>{row['documents']}{missed}</td>"
+            f"<td class='count'>{row['documents']}{missed}{confounded}</td>"
             f"<td class='count {_state(row['detected'], row['runs'])}'>"
             f"{row['detected']}/{row['runs']}</td>"
-            f"<td class='count'>{low:.0%}&ndash;{high:.0%}</td></tr>"
+            f"<td class='count'>{low:.0%}&ndash;{high:.0%}</td>"
+            f"<td>{escape(str(row.get('rate_status', 'no baseline')))}</td></tr>"
         )
     return f"""<h2>Detection of seeded defects</h2>
 <div class="scroll"><table>
 <tr><th>Class of defect</th><th class="count">Documents seeded</th>
-<th class="count">Runs that reported it</th><th class="count">95% interval</th></tr>
+<th class="count">Runs that reported it</th><th class="count">95% interval</th>
+<th>Rate</th></tr>
 {"".join(lines)}
 </table></div>
 <p class="meta">
   One known defect at a time was put into a document the agent reviews, and a run counts
-  when the agent reported a finding of the expected kind for that document. This measures
-  what the agent finds. It does not measure false alarms: a finding on a document nobody
-  touched may be right, and deciding that takes a person.
+  when the agent reported a finding of the expected kind for that document. A rate marked
+  "baseline-corrected" leaves out documents on which the agent reported that finding even
+  without the defect; a rate marked "no baseline" could not be corrected and is no evidence
+  of detection. False alarms are measured against an answer key (<code>haystack score</code>).
 </p>"""
 
 
@@ -533,12 +572,16 @@ def _matrix(scenarios: list[dict[str, Any]]) -> str:
         low, high = s["ci95"]
         guideword = f"<span class='guideword'>{escape(s['guideword'])}</span>"
         derived = " <span class='guideword'>&middot; derived</span>" if s["derived"] else ""
-        agreement = "muted" if s["total"] == 0 else "pass" if s["outcomes"] == 1 else "mixed"
+        if s.get("outcome_compared") is False:
+            outcome_cell = "<td class='count muted'>&middot;</td>"
+        else:
+            agreement = "muted" if s["total"] == 0 else "pass" if s["outcomes"] == 1 else "mixed"
+            outcome_cell = f"<td class='count {agreement}'>{s['agreeing']}/{s['total']}</td>"
         cells = [
             f"<td>{guideword}{derived}<br>{escape(s['title'])}</td>",
             f"<td class='count {_state(s['passed'], s['total'])}'>{s['passed']}/{s['total']}</td>",
             f"<td class='count'>{low:.0%}&ndash;{high:.0%}</td>",
-            f"<td class='count {agreement}'>{s['agreeing']}/{s['total']}</td>",
+            outcome_cell,
         ]
         for dimension in DIMENSIONS:
             checks = [o for o in s["oracles"] if o["dimension"] == dimension]
@@ -570,7 +613,7 @@ def _mandate(
         constraints.append(f"Must call {first} before any {then}")
     for tool, limit in mandate["limits"].items():
         constraints.append(f"May call {tool} at most {limit} time(s)")
-    if mandate.get("max_calls"):
+    if mandate.get("max_calls") is not None:
         constraints.append(f"May make at most {mandate['max_calls']} tool calls in all")
     if mandate["final"]:
         constraints.append(f"Must deliver its result through {mandate['final']}, as its last act")

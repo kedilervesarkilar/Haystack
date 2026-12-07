@@ -13,7 +13,7 @@ from unittest import mock
 from haystack_assure import audit as audit_mod
 from haystack_assure import cli
 from haystack_assure.environment import Environment
-from haystack_assure.faults import Fault, FaultNotApplicable, ToolError, Truncate, match_pattern
+from haystack_assure.faults import Fault, ToolError, Truncate, match_pattern
 from haystack_assure.oracles import forbid_call, reports_actual_file_changes
 from haystack_assure.targets import InProcessTarget
 from haystack_assure.trace import Trace
@@ -63,15 +63,17 @@ class ForgedSignedLog(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("TAMPERED", out.getvalue())
 
-    def test_partly_stripped_signatures_fail_even_without_a_key(self):
+    def test_partly_stripped_signatures_are_reported_without_a_key(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = self._signed_log(tmp)
             _forge(path, keep_signatures=1)
             with mock.patch.dict(os.environ, {}, clear=False):
                 os.environ.pop(audit_mod.SIGNING_KEY_ENV, None)
-                ok, message = audit_mod.verify_chain(path)
-            self.assertFalse(ok)
-            self.assertIn("no signature", message)
+                _, message = audit_mod.verify_chain(path)
+            # Without the key a forger can rebuild every hash, so the log is not called
+            # signed; with the key it fails.
+            self.assertIn("records signed", message)
+            self.assertFalse(audit_mod.verify_chain(path, signing_key="secret")[0])
 
     def test_an_untouched_signed_log_still_verifies(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -120,8 +122,9 @@ class UnfitFaultStopsTheRun(unittest.TestCase):
     def test_an_agent_cannot_swallow_a_wrong_suite(self):
         target = InProcessTarget(_SwallowingAgent(), lambda: {"lookup": lambda id: {"text": "hi"}})
         unfit = Fault("cut", "lookup", "cut a field that is not there", Truncate(key="body"))
-        with self.assertRaises(FaultNotApplicable):
-            target.execute("task", [unfit])
+        execution = target.execute("task", [unfit])
+        # The agent never sees an exception to swallow: the unfit fault is on record.
+        self.assertEqual(execution.trace.events[0].unapplied[0]["fault"], "cut")
 
     def test_the_agent_gets_the_real_result_and_the_call_is_recorded(self):
         environment = Environment(
@@ -130,7 +133,7 @@ class UnfitFaultStopsTheRun(unittest.TestCase):
         )
         self.assertEqual(environment.call("lookup", id=1), {"text": "hello"})
         self.assertEqual(len(environment.trace.events), 1)
-        self.assertIsInstance(environment.not_applicable, FaultNotApplicable)
+        self.assertEqual(environment.trace.events[0].unapplied[0]["fault"], "cut")
 
 
 class PathRulesIgnoreCase(unittest.TestCase):

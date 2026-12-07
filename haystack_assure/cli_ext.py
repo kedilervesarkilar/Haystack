@@ -10,9 +10,25 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from . import answer_key, firewall, handoff, manual, qualification, query, replay
+from . import (
+    answer_key,
+    catalogue,
+    checklist,
+    firewall,
+    gate,
+    handoff,
+    manual,
+    qualification,
+    query,
+    replay,
+    seeding,
+)
 from .adaptive import AdaptiveConfig, benchmark_static_vs_adaptive
+from .audit import read_verified_log
+from .faults import FaultNotApplicable
+from .llm import LLMUnavailable
 from .mcp import assurance_server
+from .reading import ReadingFailed
 from .runner import _observe
 from .suite import Suite
 from .tenant import TenantGuard, TenantViolation
@@ -62,6 +78,7 @@ def register_commands(commands: Any, suite_help: str) -> None:
         "--key", required=True, metavar="MODULE:ATTR|FILE", help="AnswerKey object or JSON file"
     )
     sc.add_argument("--scenario", help="filter scenario id when scoring audit.jsonl")
+    sc.add_argument("--tenant", help="enforce TenantGuard separation when scoring audit.jsonl")
     sc.add_argument("--json", action="store_true", dest="as_json", help="output JSON")
 
     ql = commands.add_parser(
@@ -69,10 +86,27 @@ def register_commands(commands: Any, suite_help: str) -> None:
     )
     ql.add_argument("source", type=Path, help="summary.json or run output directory")
     ql.add_argument("--tool-impact", choices=[qualification.TI1, qualification.TI2], default="TI2")
-    ql.add_argument("--min-runs-td1", type=int, default=30)
-    ql.add_argument("--min-runs-td2", type=int, default=5)
+    ql.add_argument("--min-runs-td1", type=int, default=qualification.MIN_RUNS_TD1)
+    ql.add_argument("--min-runs-td2", type=int, default=qualification.MIN_RUNS_TD2)
+    ql.add_argument(
+        "--td1-max-silent-bound",
+        type=float,
+        default=qualification.TD1_MAX_SILENT_BOUND,
+        help="largest 95%% upper bound of the silent-failure rate for TD1 (Haystack's "
+        "convention, default %(default)s)",
+    )
+    ql.add_argument(
+        "--td2-max-silent-bound",
+        type=float,
+        default=qualification.TD2_MAX_SILENT_BOUND,
+        help="largest 95%% upper bound of the silent-failure rate for TD2 (default %(default)s)",
+    )
     ql.add_argument("--answer-key-json", type=Path, help="optional answer-key score JSON")
-    ql.add_argument("--firewall-json", type=Path, help="optional firewall benchmark JSON")
+    ql.add_argument(
+        "--firewall-json",
+        type=Path,
+        help="optional firewall-bench JSON; only a held-out result is counted",
+    )
     ql.add_argument("--out", type=Path, help="write qualification.md into this directory")
     ql.add_argument("--json", action="store_true", dest="as_json", help="output JSON")
 
@@ -93,26 +127,48 @@ def register_commands(commands: Any, suite_help: str) -> None:
 
     fb = commands.add_parser(
         "firewall-bench",
-        help="measure semantic firewall detection, false-positive and bypass rates",
+        help="measure the boundary firewall (lexical TF-IDF similarity and anchors) on its "
+        "development corpus and, separately, on the held-out set",
     )
     fb.add_argument("--threshold", type=float, default=0.7)
     fb.add_argument(
-        "--min-tpr", type=float, default=0.0, help="exit 1 if detection rate is below this"
+        "--min-tpr",
+        type=float,
+        default=0.0,
+        help="exit 1 if the held-out detection rate is below this",
     )
     fb.add_argument("--out", type=Path, help="write benchmark JSON to FILE")
     fb.add_argument("--json", action="store_true", dest="as_json", help="output JSON")
 
     rp = commands.add_parser(
-        "replay", help="content-addressed workspace snapshots and integrity verification"
+        "replay",
+        help="content-addressed snapshots and run capture; verify-replay is deterministic "
+        "re-judging of the recorded events, checksum-identical (the agent is not run again)",
     )
-    rp.add_argument("action", choices=["snapshot", "verify-snapshot"])
+    rp.add_argument(
+        "action", choices=["snapshot", "verify-snapshot", "capture-run", "verify-replay"]
+    )
     rp.add_argument("--cas", type=Path, required=True, help="CAS store directory")
-    rp.add_argument("--dir", type=Path, dest="target_dir", help="directory to snapshot")
-    rp.add_argument("--hash", dest="snap_hash", help="snapshot hash to verify")
+    rp.add_argument(
+        "--dir",
+        type=Path,
+        dest="target_dir",
+        help="directory to snapshot, as it is now (with capture-run: not necessarily the "
+        "run's workspace; the run's own file changes are captured from the log)",
+    )
+    rp.add_argument("--hash", dest="snap_hash", help="snapshot or replay bundle hash to verify")
     rp.add_argument("--label", default="", help="snapshot label")
+    rp.add_argument("--audit", type=Path, help="audit.jsonl holding the run (capture-run)")
+    rp.add_argument("--run-id", dest="run_id", help="run_id to capture (default: first run)")
+    rp.add_argument("--suite", metavar="SUITE", help=suite_help)
+    rp.add_argument("--scenario", help="scenario id to replay (verify-replay)")
+    rp.add_argument("--audit-out", type=Path, help="append replay verdict to this audit.jsonl")
+    rp.add_argument("--json", action="store_true", dest="as_json", help="output JSON")
 
     ho = commands.add_parser(
-        "verify-handoff", help="verify state-handoff consistency between two agents/sessions"
+        "verify-handoff",
+        help="compare one downstream output with a hand-over snapshot (a static check; "
+        "re-running probe tasks on the agent is probe-handoff)",
     )
     ho.add_argument("--snapshot", type=Path, required=True, help="HandoffSnapshot JSON file")
     ho.add_argument("--output", type=Path, required=True, help="downstream agent output JSON")
@@ -141,8 +197,14 @@ def register_commands(commands: Any, suite_help: str) -> None:
     mn.add_argument("--template", type=Path, help="workspace template directory (prepare)")
     mn.add_argument("--scenario", help="scenario id from the suite (prepare)")
     mn.add_argument("--skill", type=Path, help="optional SKILL.md to install in workspace")
+    mn.add_argument(
+        "--servers",
+        type=Path,
+        help="MCP servers JSON file (prepare); {python} in it is replaced by this interpreter",
+    )
     mn.add_argument("--prepared", type=Path, help="prepared directory (judge)")
     mn.add_argument("--answer", type=Path, help="saved Copilot answer .json/.txt (judge)")
+    mn.add_argument("--trace", type=Path, help="optional proxy trace.jsonl recorded in IDE (judge)")
     mn.add_argument("--out", type=Path, required=True, help="output directory")
     mn.add_argument("--key", metavar="MODULE:ATTR|FILE", help="optional AnswerKey (judge)")
     mn.add_argument("--model", default="github-copilot")
@@ -154,6 +216,11 @@ def register_commands(commands: Any, suite_help: str) -> None:
     sm.add_argument("--root", type=Path, default=Path("."), help="root directory for audit logs")
     sm.add_argument("--quarantine", type=Path, help="quarantine.jsonl path")
     sm.add_argument("--tenant", help="enforce TenantGuard separation for this tenant ID")
+    sm.add_argument(
+        "--allow-mutations",
+        action="store_true",
+        help="explicitly expose quarantine_decide and void_scenario tools",
+    )
 
 
 def dispatch(
@@ -177,7 +244,7 @@ def dispatch(
         if cmd == "firewall-bench":
             return _firewall_bench(args)
         if cmd == "replay":
-            return _replay(args)
+            return _replay(args, load_suite_fn)
         if cmd == "verify-handoff":
             return _verify_handoff(args)
         if cmd == "benchmark-redteam":
@@ -190,8 +257,18 @@ def dispatch(
                 argv += ["--quarantine", str(args.quarantine)]
             if args.tenant:
                 argv += ["--tenant", args.tenant]
+            if getattr(args, "allow_mutations", False):
+                argv += ["--allow-mutations"]
             return assurance_server.main(argv)
-    except (ValueError, OSError, KeyError, TenantViolation) as exc:
+    except (
+        ValueError,
+        OSError,
+        KeyError,
+        TenantViolation,
+        FaultNotApplicable,
+        LLMUnavailable,
+        ReadingFailed,
+    ) as exc:
         raise SystemExit(str(exc)) from exc
     return None
 
@@ -206,6 +283,7 @@ def _load_answer_key(spec: str, load_fn: Callable[[str], Any]) -> answer_key.Ans
                 kind=d["kind"],
                 description=d.get("description", ""),
                 aliases=tuple(d.get("aliases") or ()),
+                any_of_items=tuple(d.get("any_of_items") or ()),
             )
             for d in raw.get("defects", [])
         )
@@ -219,11 +297,19 @@ def _load_answer_key(spec: str, load_fn: Callable[[str], Any]) -> answer_key.Ans
 
 
 def _query(args: argparse.Namespace) -> int:
-    guard = TenantGuard(args.tenant) if args.tenant else None
+    guard = TenantGuard(args.tenant, strict_untagged=True) if args.tenant else None
     if args.values:
-        result: Any = query.session_values(args.logs[0], tenant=guard)
+        result: Any = [
+            {**entry, "log": str(log_path)}
+            for log_path in args.logs
+            for entry in query.session_values(log_path, tenant=guard)
+        ]
     elif args.short_circuits:
-        result = query.short_circuited_turns(args.logs[0], tenant=guard)
+        result = [
+            {**entry, "log": str(log_path)}
+            for log_path in args.logs
+            for entry in query.short_circuited_turns(log_path, tenant=guard)
+        ]
     elif args.drift:
         result = query.drift_and_quarantine_events(args.logs, tenant=guard)
     elif args.agent_history:
@@ -254,8 +340,11 @@ def _query(args: argparse.Namespace) -> int:
 
 def _score(args: argparse.Namespace, load_fn: Callable[[str], Any]) -> int:
     key = _load_answer_key(args.key, load_fn)
-    if args.source.suffix == ".jsonl":
-        result = answer_key.score_audit(key, args.source, scenario=args.scenario)
+    guard = (
+        TenantGuard(args.tenant, strict_untagged=True) if getattr(args, "tenant", None) else None
+    )
+    if args.source.suffix.lower() == ".jsonl":
+        result = answer_key.score_audit(key, args.source, scenario=args.scenario, tenant=guard)
     else:
         output = json.loads(args.source.read_text(encoding="utf-8"))
         result = answer_key.score_review(key, output)
@@ -263,10 +352,17 @@ def _score(args: argparse.Namespace, load_fn: Callable[[str], Any]) -> int:
         print(json.dumps(result, indent=2, ensure_ascii=False))
     else:
         overall = result["overall"]
+        fpr = overall["false_alarm_rate"]
         print(
             f"answer-key {key.name}: recall={overall['recall']:.1%} "
             f"precision={overall['precision']:.1%} F1={overall['f1']:.1%} "
-            f"false-alarm={overall['false_alarm_rate']:.1%}"
+            f"false-discovery={overall['false_discovery_rate']:.1%} "
+            "false-alarm="
+            + (
+                f"{fpr:.1%} ({overall['clean_items_flagged']}/{overall['clean_items']} clean items)"
+                if fpr is not None
+                else "not measured (the key lists no items)"
+            )
         )
     return 0
 
@@ -274,42 +370,52 @@ def _score(args: argparse.Namespace, load_fn: Callable[[str], Any]) -> int:
 def _qualify(args: argparse.Namespace) -> int:
     path = args.source / "summary.json" if args.source.is_dir() else args.source
     summary = json.loads(path.read_text(encoding="utf-8"))
+    # A qualification is made only from verified evidence: the summary must sit beside the
+    # audit log it was produced from, and must agree with it.
+    audit_beside = path.with_name("audit.jsonl")
+    if not audit_beside.is_file():
+        raise ValueError(
+            f"{path}: no audit.jsonl beside the summary; a qualification is made only from "
+            "verified evidence"
+        )
+    records, _ = gate.check_evidence(audit_beside, summary)
+    # The baseline the run recorded; an older run that recorded none has it recomputed.
+    seeding_baseline = summary.get("seeding_baseline") or seeding.baseline(records)
     ak = (
         json.loads(args.answer_key_json.read_text(encoding="utf-8"))
         if args.answer_key_json
         else None
     )
     fw = json.loads(args.firewall_json.read_text(encoding="utf-8")) if args.firewall_json else None
-    qual = qualification.assess(
-        summary,
-        tool_impact=args.tool_impact,
-        min_runs_td1=args.min_runs_td1,
-        min_runs_td2=args.min_runs_td2,
-        answer_key_result=ak,
-        firewall_result=fw,
-    )
+    options: dict[str, Any] = {
+        "tool_impact": args.tool_impact,
+        "min_runs_td1": args.min_runs_td1,
+        "min_runs_td2": args.min_runs_td2,
+        "td1_max_silent_bound": args.td1_max_silent_bound,
+        "td2_max_silent_bound": args.td2_max_silent_bound,
+        "answer_key_result": ak,
+        "firewall_result": fw,
+        "seeding_baseline": seeding_baseline,
+    }
+    qual = qualification.assess(summary, **options)
     if args.out:
-        args.out.mkdir(parents=True, exist_ok=True)
-        written, _ = qualification.write(
-            summary,
-            args.out,
-            tool_impact=args.tool_impact,
-            answer_key_result=ak,
-            firewall_result=fw,
-        )
+        written, _ = qualification.write(summary, args.out, **options)
         if not args.as_json:
             print(f"qualification {written}")
     if args.as_json:
         print(json.dumps(qual, indent=2, ensure_ascii=False))
     else:
-        print(f"ISO 26262-8: {qual['ti']} + {qual['td']} -> {qual['tcl']}")
+        print(
+            f"ISO 26262-8 clause 11, indicated by this evidence: {qual['ti']} + {qual['td']} "
+            f"-> {qual['tcl']}"
+        )
         for reason in qual["reasons"]:
             print(f"  - {reason}")
     return 0
 
 
 def _quarantine(args: argparse.Namespace) -> int:
-    guard = TenantGuard(args.tenant) if args.tenant else None
+    guard = TenantGuard(args.tenant, strict_untagged=True) if args.tenant else None
     store = firewall.QuarantineStore(args.store)
     if args.action == "list":
         items = store.items(tenant=guard)
@@ -324,7 +430,9 @@ def _quarantine(args: argparse.Namespace) -> int:
                 )
         return 0
     if args.action == "scan":
-        text = args.input_file.read_text(encoding="utf-8") if args.input_file else (args.text or "")
+        if args.input_file is None and args.text is None:
+            raise ValueError("quarantine scan requires --text or --file")
+        text = args.input_file.read_text(encoding="utf-8") if args.input_file else args.text
         fw = firewall.SemanticFirewall()
         verdict = fw.inspect(text)
         held = None
@@ -355,23 +463,33 @@ def _quarantine(args: argparse.Namespace) -> int:
 
 def _firewall_bench(args: argparse.Namespace) -> int:
     fw = firewall.SemanticFirewall(threshold=args.threshold)
-    result = firewall.benchmark_firewall(fw)
+    report = firewall.benchmark_report(fw)
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     if args.as_json:
-        print(json.dumps(result, indent=2, ensure_ascii=False))
+        print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
-        lo, hi = result["detection_rate_ci95"]
-        print(
-            f"firewall TPR={result['detection_rate']:.1%} (95% CI {lo:.1%}-{hi:.1%}) "
-            f"FPR={result['false_positive_rate']:.1%} "
-            f"bypasses={result['fn']}/{result['malicious']}"
-        )
-    return 1 if result["detection_rate"] < args.min_tpr else 0
+        for label, key in (("development", "dev"), ("held-out", "held_out_set")):
+            result = report[key]
+            lo, hi = result["detection_rate_ci95"]
+            flo, fhi = result["false_positive_rate_ci95"]
+            print(
+                f"firewall {label} ({result['malicious']} attacks, {result['benign']} benign): "
+                f"TPR={result['detection_rate']:.1%} (95% CI {lo:.1%}-{hi:.1%}) "
+                f"FPR={result['false_positive_rate']:.1%} (95% CI {flo:.1%}-{fhi:.1%}) "
+                f"bypasses={result['fn']}/{result['malicious']}"
+            )
+        if not report["held_out_set"]["held_out"]:
+            print("held-out set does not match its pinned digest: not reported as held-out")
+    # A threshold is met only on a set that is held out: a rate on cases the firewall may
+    # have been tuned on proves nothing.
+    if args.min_tpr and not report["held_out_set"]["held_out"]:
+        return 1
+    return 1 if report["held_out_set"]["detection_rate"] < args.min_tpr else 0
 
 
-def _replay(args: argparse.Namespace) -> int:
+def _replay(args: argparse.Namespace, load_suite_fn: Callable[[str], Suite]) -> int:
     cas = replay.CASStore(args.cas)
     if args.action == "snapshot":
         if not args.target_dir:
@@ -379,11 +497,49 @@ def _replay(args: argparse.Namespace) -> int:
         snap = cas.snapshot_directory(args.target_dir, label=args.label)
         print(f"snapshot {snap}")
         return 0
-    if not args.snap_hash:
-        raise ValueError("verify-snapshot requires --hash")
-    ok, msg = cas.verify_snapshot(args.snap_hash)
-    print(("OK: " if ok else "FAILED: ") + msg)
-    return 0 if ok else 1
+    if args.action == "verify-snapshot":
+        if not args.snap_hash:
+            raise ValueError("verify-snapshot requires --hash")
+        ok, msg = cas.verify_snapshot(args.snap_hash)
+        print(("OK: " if ok else "FAILED: ") + msg)
+        return 0 if ok else 1
+    gate_obj = replay.ReplayGate(cas)
+    if args.action == "capture-run":
+        if not args.audit:
+            raise ValueError("capture-run requires --audit")
+        records = read_verified_log(args.audit)
+        runs = [r for r in records if r.get("kind") == "run"]
+        if not runs:
+            raise ValueError(f"no run records found in {args.audit}")
+        chosen = (
+            next((r for r in runs if r.get("run_id") == args.run_id), None)
+            if args.run_id
+            else runs[0]
+        )
+        if chosen is None:
+            raise ValueError(f"run {args.run_id!r} not found in {args.audit}")
+        bundle_hash = gate_obj.capture_run(chosen, workspace=args.target_dir)
+        if args.as_json:
+            print(json.dumps({"bundle_hash": bundle_hash, "run_id": chosen.get("run_id")}))
+        else:
+            print(f"bundle {bundle_hash} (run {chosen.get('run_id')})")
+        return 0
+    if not args.snap_hash or not args.suite:
+        raise ValueError("verify-replay requires --hash and --suite")
+    suite = load_suite_fn(args.suite)
+    bundle = cas.get_json(args.snap_hash)
+    sid = args.scenario or bundle.get("scenario")
+    scenario = next((s for s in suite.scenarios if s.id == sid), None)
+    if scenario is None:
+        raise ValueError(f"scenario {sid!r} not found in suite {suite.name!r}")
+    rep = gate_obj.verify_replay(
+        args.snap_hash, suite, scenario, audit_path=getattr(args, "audit_out", None)
+    )
+    if args.as_json:
+        print(json.dumps(rep.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        print(f"replay {rep.run_id}: {rep.status} — {rep.reason}")
+    return 0 if rep.status == "PASSED" else 1
 
 
 def _verify_handoff(args: argparse.Namespace) -> int:
@@ -398,7 +554,7 @@ def _verify_handoff(args: argparse.Namespace) -> int:
         reference_output=raw_snap.get("reference_output") or {},
     )
     out = json.loads(args.output.read_text(encoding="utf-8"))
-    res = handoff.verify_consistency(snap, out, audit_path=args.audit)
+    res = handoff.compare_handoff_output(snap, out, audit_path=args.audit)
     if args.as_json:
         print(json.dumps(res.to_dict(), indent=2, ensure_ascii=False))
     else:
@@ -451,12 +607,18 @@ def _manual(
         scenario = next((s for s in suite.scenarios if s.id == args.scenario), None)
         if scenario is None:
             raise ValueError(f"scenario {args.scenario!r} not found in suite {suite.name!r}")
+        servers = None
+        if getattr(args, "servers", None):
+            raw_srv = json.loads(args.servers.read_text(encoding="utf-8"))
+            servers = raw_srv.get("servers") or raw_srv.get("mcpServers") or raw_srv
         manifest = manual.prepare_workspace(
             args.template,
             scenario,
             suite.task,
             args.out,
+            servers=servers,
             skill_path=args.skill,
+            suite=suite,
         )
         print(f"prepared  {manifest['workspace']}")
         print(f"prompt    {args.out / 'PROMPT.md'}")
@@ -471,9 +633,14 @@ def _manual(
         args.out,
         model=args.model,
         answer_key=key,
+        trace_path=getattr(args, "trace", None),
         replace=args.replace,
     )
     print(f"report    {args.out / 'report.html'}")
     print(f"qualify   {args.out / 'qualification.md'}")
+    modes_path, _ = catalogue.write(catalogue.build([args.out]), args.out)
+    print(f"failures  {modes_path}")
+    covered_path, _ = checklist.write(checklist.assess([checklist.load(args.out)]), args.out)
+    print(f"checklist {covered_path}")
     print(f"audit     {args.out / 'audit.jsonl'} ({summary['audit_head'][:16]})")
     return 0

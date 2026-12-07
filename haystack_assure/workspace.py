@@ -58,8 +58,8 @@ def prepare(root: Path, faults: Sequence[Fault]) -> list[dict[str, Any]]:
 
 
 def _apply(file: Path, fault: Fault) -> dict[str, Any] | None:
-    if not file.is_file():
-        return None  # removed by an earlier fault of the same scenario
+    if file.is_symlink() or not file.is_file():
+        return None  # never follow symlinks or modify removed files
     before = file.read_bytes()
     effect = type(fault.effect).__name__
     if isinstance(fault.effect, Remove):

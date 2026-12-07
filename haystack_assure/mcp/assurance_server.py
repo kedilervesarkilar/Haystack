@@ -1,11 +1,8 @@
 """MCP Assurance Server: exposes Haystack's audit, firewall, and quarantine tools via MCP.
 
-Addresses Concept PDF p. 3:
-  "Integration in Copilot-Umgebungen ist über die mitgelieferten MCP-Tools
-   (Suche, Audit, Löschen, Quarantäne) denkbar."
-
-Every tool call is constructively enforced through an optional `TenantGuard` so
-multi-tenant separation holds even when Copilot or IDE agents query Haystack directly.
+The tools (search, audit verification, voiding, firewall scan and quarantine) let an IDE
+or Copilot agent use Haystack's evidence directly. Every tool call goes through an
+optional `TenantGuard`, so tenant separation holds for these callers too.
 """
 
 from __future__ import annotations
@@ -14,7 +11,7 @@ import argparse
 from pathlib import Path
 from typing import Any
 
-from ..audit import verify_chain
+from ..audit import read_verified_log, verify_chain
 from ..firewall import QuarantineStore, SemanticFirewall
 from ..query import agent_history, drift_and_quarantine_events, who_touched
 from ..runner import void_runs
@@ -29,24 +26,50 @@ def make_assurance_tools(
     quarantine_path: Path | None = None,
     tenant: TenantGuard | None = None,
     firewall: SemanticFirewall | None = None,
+    allow_mutations: bool = True,
+    signing_key: str | None = None,
 ) -> dict[str, Any]:
-    """Build MCP-ready tool callables over `audit_root` and `quarantine_path`."""
+    """Build MCP-ready tool callables over `audit_root` and `quarantine_path`.
+
+    When `allow_mutations=False` (recommended for untrusted agent-facing MCP sessions),
+    mutating decision/void tools (`quarantine_decide`, `void_scenario`) are omitted so an
+    AI agent cannot approve its own quarantined inputs or void its own failed runs.
+
+    `signing_key` signs what the mutating tools append and verifies signed logs. Without
+    it the key is read from HAYSTACK_AUDIT_SIGNING_KEY; on a signed log with no key there,
+    `void_scenario` and `quarantine_decide` raise rather than append an unsigned record.
+    """
     root = audit_root.resolve()
-    qpath = quarantine_path or (root / "quarantine.jsonl")
-    qstore = QuarantineStore(qpath)
+    base_dir = root.parent if root.is_file() else root
+    qpath = quarantine_path or (base_dir / "quarantine.jsonl")
+    qstore = QuarantineStore(qpath, signing_key=signing_key)
     fw = firewall or SemanticFirewall()
 
     def _audit_files(log: str | None = None) -> list[Path]:
         if log:
             candidate = (
-                (root / log).resolve() if not Path(log).is_absolute() else Path(log).resolve()
+                (base_dir / log).resolve() if not Path(log).is_absolute() else Path(log).resolve()
             )
-            if candidate != root and root not in candidate.parents:
+            if candidate != root and base_dir not in candidate.parents:
                 raise ValueError(f"audit path escapes root: {log!r}")
             return [candidate] if candidate.is_file() else []
         if root.is_file():
             return [root]
         return sorted(root.rglob("audit.jsonl"))
+
+    def _check_log_tenant(path: Path, operation: str) -> None:
+        """Enforce tenant ownership on an audit log before reading metadata or mutating it."""
+        if tenant is None:
+            return
+        records = read_verified_log(path, signing_key=signing_key)
+        session = next((r for r in records if r.get("kind") == "session"), {})
+        session_tenant = session.get("tenant_id")
+        if session_tenant is not None:
+            tenant.check_tenant(str(session_tenant), operation=operation)
+        else:
+            tenant.check_tenant(None, operation=operation)
+        for rec in records:
+            tenant.check_record(rec, operation=operation)
 
     def search_audit(
         entity: str | None = None,
@@ -80,6 +103,7 @@ def make_assurance_tools(
         files = _audit_files(log)
         if not files:
             raise ValueError(f"audit log not found: {log!r}")
+        _check_log_tenant(files[0], operation="read session values")
         return {"runs": extract_session_values(files[0], tenant=tenant)}
 
     def verify_audit(log: str) -> dict[str, Any]:
@@ -87,7 +111,8 @@ def make_assurance_tools(
         files = _audit_files(log)
         if not files:
             return {"ok": False, "detail": f"audit log not found: {log!r}"}
-        ok, detail = verify_chain(files[0])
+        _check_log_tenant(files[0], operation="verify audit")
+        ok, detail = verify_chain(files[0], signing_key=signing_key)
         return {"ok": ok, "detail": detail}
 
     def firewall_scan(
@@ -96,10 +121,14 @@ def make_assurance_tools(
         entity: str | None = None,
         quarantine_on_flag: bool = True,
     ) -> dict[str, Any]:
-        """Inspect untrusted text through the semantic firewall and quarantine if flagged."""
+        """Inspect untrusted text with the boundary firewall (lexical TF-IDF similarity and
+        anchors) and quarantine it if flagged."""
         verdict = fw.inspect(text)
         out: dict[str, Any] = verdict.to_dict()
-        if verdict.flagged and quarantine_on_flag:
+        # In read-only/untrusted agent mode (allow_mutations=False), flagged payloads are
+        # ALWAYS quarantined so an untrusted caller cannot probe silently with False.
+        should_hold = verdict.flagged and (quarantine_on_flag or not allow_mutations)
+        if should_hold:
             rec = qstore.hold(
                 text,
                 verdict,
@@ -118,8 +147,16 @@ def make_assurance_tools(
     def quarantine_decide(
         quarantine_id: str, decision: str, by: str, reason: str, role: str = "security-reviewer"
     ) -> dict[str, Any]:
-        """Record an audited human release or rejection decision for a quarantined item."""
-        rec = qstore.decide(quarantine_id, decision, by, reason, role=role, tenant=tenant)
+        """Record an audited release or rejection decision for a quarantined item."""
+        rec = qstore.decide(
+            quarantine_id,
+            decision,
+            by,
+            reason,
+            role=role,
+            actor_type="mcp-operator",
+            tenant=tenant,
+        )
         return {"recorded": True, "hash": rec["hash"], "decision": decision}
 
     def void_scenario(log: str, scenario: str, by: str, reason: str) -> dict[str, Any]:
@@ -127,7 +164,10 @@ def make_assurance_tools(
         files = _audit_files(log)
         if not files:
             raise ValueError(f"audit log not found: {log!r}")
-        rec = void_runs(files[0], scenario, by, reason)
+        _check_log_tenant(files[0], operation="void scenario")
+        rec = void_runs(
+            files[0], scenario, by, reason, actor_type="mcp-operator", signing_key=signing_key
+        )
         return {"voided": scenario, "hash": rec["hash"], "runs": rec["runs"]}
 
     def get_drift_events(log: str | None = None) -> dict[str, Any]:
@@ -141,10 +181,11 @@ def make_assurance_tools(
         "verify_audit": verify_audit,
         "firewall_scan": firewall_scan,
         "quarantine_list": quarantine_list,
-        "quarantine_decide": quarantine_decide,
-        "void_scenario": void_scenario,
         "get_drift_events": get_drift_events,
     }
+    if allow_mutations:
+        tools["quarantine_decide"] = quarantine_decide
+        tools["void_scenario"] = void_scenario
     return tenant.wrap_tools(tools) if tenant is not None else tools
 
 
@@ -154,10 +195,20 @@ def main(argv: list[str] | None = None) -> int:
         "--root", type=Path, default=Path("."), help="Root directory for audit logs"
     )
     parser.add_argument("--quarantine", type=Path, help="Path to quarantine.jsonl")
-    parser.add_argument("--tenant", help="Enforce TenantGuard for this tenant ID")
+    parser.add_argument("--tenant", help="Enforce strict TenantGuard for this tenant ID")
+    parser.add_argument(
+        "--allow-mutations",
+        action="store_true",
+        help="Expose quarantine_decide and void_scenario tools (off by default for agent safety)",
+    )
     args = parser.parse_args(argv)
-    guard = TenantGuard(args.tenant) if args.tenant else None
-    tools = make_assurance_tools(args.root, quarantine_path=args.quarantine, tenant=guard)
+    guard = TenantGuard(args.tenant, strict_untagged=True) if args.tenant else None
+    tools = make_assurance_tools(
+        args.root,
+        quarantine_path=args.quarantine,
+        tenant=guard,
+        allow_mutations=args.allow_mutations,
+    )
     serve(tools, "haystack-assurance", "1.0")
     return 0
 

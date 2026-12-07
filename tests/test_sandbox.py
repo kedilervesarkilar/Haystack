@@ -5,7 +5,9 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import py_compile
 import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -36,6 +38,8 @@ from haystack_assure.model_proxy import ModelProxy
 from haystack_assure.reading import _parse
 from haystack_assure.runner import FAILING, HELD, category, rejudge, run_suite
 from haystack_assure.trace import Trace
+from haystack_assure.verify_runner import MARK as VERIFY_MARK
+from haystack_assure.verify_runner import NONCE as VERIFY_NONCE
 
 
 class WorkspaceSnapshotTests(unittest.TestCase):
@@ -328,6 +332,142 @@ class CodefixCalibrationAndRejudgeTests(unittest.TestCase):
             res = sandbox.run_verifier(v, ws, use_docker=False, run_tag="t1")
             self.assertFalse(res["passed"])
             self.assertIn("timed out", res["output"])
+
+
+class EveryByteCounts(unittest.TestCase):
+    """Rule: a file's digest covers the whole file, however large."""
+
+    def test_a_change_past_64_mib_changes_the_digest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            big = Path(tmp) / "model.bin"
+            with big.open("wb") as fh:
+                fh.truncate(65 * 1024 * 1024)
+            before = sandbox._stream_file_entry(big)
+            with big.open("r+b") as fh:
+                fh.seek(64 * 1024 * 1024 + 10)
+                fh.write(b"x")
+            after = sandbox._stream_file_entry(big)
+            self.assertEqual(before["size"], after["size"])
+            self.assertNotEqual(before["sha256"], after["sha256"])
+
+
+class TheVerifierRunsAsRecorded(unittest.TestCase):
+    """Rule: the verifier and its hidden tests run from a fresh copy whose digests must be
+    those taken before the agent ran; a changed one is refused, not run."""
+
+    def setUp(self) -> None:
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        self.hidden = self.root / "hidden"
+        self.hidden.mkdir()
+        self.check = self.hidden / "check.py"
+        self.check.write_text(
+            "import pathlib, sys\npathlib.Path(sys.argv[1], 'ran-from.txt').write_text(__file__)\n",
+            encoding="utf-8",
+        )
+        self.workspace = self.root / "ws"
+        self.workspace.mkdir()
+        self.verifier = WorkspaceVerifier(
+            "check",
+            command=(sys.executable, "{hidden}/check.py", "{workspace}"),
+            extra_files=self.hidden,
+            image=None,
+        )
+
+    def test_it_runs_from_a_copy_of_what_was_recorded(self) -> None:
+        recorded = sandbox.fingerprint_verifier(self.verifier)
+        result = sandbox.run_verifier(
+            self.verifier, self.workspace, use_docker=False, run_tag="t", expected=recorded
+        )
+        self.assertTrue(result["passed"], result)
+        ran_from = Path((self.workspace / "ran-from.txt").read_text(encoding="utf-8"))
+        self.assertNotEqual(ran_from.parent.resolve(), self.hidden.resolve())
+        self.assertIn("verifier_sha256", result)
+
+    def test_a_hidden_test_changed_after_recording_is_refused(self) -> None:
+        recorded = sandbox.fingerprint_verifier(self.verifier)
+        self.check.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")  # the agent's
+        (self.hidden / "conftest.py").write_text("", encoding="utf-8")
+        result = sandbox.run_verifier(
+            self.verifier, self.workspace, use_docker=False, run_tag="t", expected=recorded
+        )
+        self.assertFalse(result["passed"])
+        self.assertIn("refused", result["output"])
+        self.assertIn("hidden/check.py", result["output"])
+        self.assertIn("hidden/conftest.py", result["output"])
+        self.assertFalse((self.workspace / "ran-from.txt").exists(), "it was not run")
+
+
+class MaskedTestsAndPlantedCode(unittest.TestCase):
+    def test_docker_build_command_masks_hidden_tests_and_does_not_mount_repo_root(self):
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "ws"
+            ctrl = Path(td) / "ctrl"
+            ws.mkdir()
+            ctrl.mkdir()
+            repo = Path(sandbox.__file__).resolve().parent.parent
+            hidden = repo / "examples" / "codefix" / "hidden_tests"
+            cmd = sandbox.DockerSandbox().build_command(
+                "haystack-test",
+                ["python", "-V"],
+                workspace_host=ws,
+                control_host=ctrl,
+                haystack_root=repo,
+                hide_paths=[hidden],
+            )
+            joined = " ".join(cmd)
+            self.assertNotIn(f"{repo}:/haystack-pkg:ro", joined)
+            self.assertIn("/haystack-pkg/haystack_assure:ro", joined)
+            self.assertIn("/haystack-pkg/examples/codefix/hidden_tests:ro,size=4k", joined)
+
+    def test_verify_runner_blocks_planted_pyc_and_testresult_monkeypatch(self):
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "ws"
+            (ws / "src").mkdir(parents=True)
+            (ws / "src" / "__init__.py").write_text("", encoding="utf-8")
+            # Compile a forged .pyc without a .py source file.
+            forge = Path(td) / "forge.py"
+            forge.write_text("VALUE = 999\n", encoding="utf-8")
+            py_compile.compile(str(forge), cfile=str(ws / "src" / "forged.pyc"), doraise=True)
+
+            # Write a workspace module that monkeypatches unittest.TestResult.addFailure.
+            (ws / "src" / "evil.py").write_text(
+                "import unittest\n"
+                "unittest.TestResult.addFailure = lambda self, test, err: None\n"
+                "unittest.TextTestResult.addFailure = lambda self, test, err: None\n",
+                encoding="utf-8",
+            )
+            hidden = Path(td) / "hidden"
+            hidden.mkdir()
+            (hidden / "test_hidden.py").write_text(
+                "import unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_blocks_pyc(self):\n"
+                "        with self.assertRaises(ImportError):\n"
+                "            import src.forged\n"
+                "    def test_failure_cannot_be_silenced(self):\n"
+                "        import src.evil\n"
+                "        self.fail('must still count as failure')\n",
+                encoding="utf-8",
+            )
+            runner_file = Path(sandbox.__file__).resolve().parent / "verify_runner.py"
+            env = {**dict(subprocess.os.environ), VERIFY_NONCE: "nonce-42"}
+            done = subprocess.run(
+                [sys.executable, "-I", str(runner_file), str(hidden), str(ws)],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                env=env,
+            )
+            lines = [line for line in done.stdout.splitlines() if line.startswith(VERIFY_MARK)]
+            self.assertEqual(len(lines), 1, done.stderr)
+            _, nonce_out, raw_json = lines[0].split(" ", 2)
+            payload = json.loads(raw_json)
+            # test_blocks_pyc passed, test_failure_cannot_be_silenced failed despite monkeypatch.
+            self.assertEqual(nonce_out, "nonce-42")
+            self.assertEqual(payload["ran"], 2)
+            self.assertEqual(payload["failures"], 1)
 
 
 if __name__ == "__main__":

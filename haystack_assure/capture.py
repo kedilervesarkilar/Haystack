@@ -265,7 +265,9 @@ def _toml_value(value: Any) -> str:
     if isinstance(value, list):
         return "[" + ", ".join(_toml_value(item) for item in value) + "]"
     if isinstance(value, dict):
-        pairs = ", ".join(f"{_toml_key(k)} = {_toml_value(v)}" for k, v in value.items())
+        pairs = ", ".join(
+            f"{_toml_key(k)} = {_toml_value(v)}" for k, v in value.items() if v is not None
+        )
         return "{ " + pairs + " }"
     return json.dumps(str(value), ensure_ascii=False)
 
@@ -296,12 +298,14 @@ def _render_toml(
     for fault in faults:
         lines += ["", "  [[scenario.fault]]"]
         for key, value in fault.items():
-            if key == "when" and not value:
+            if value is None or (key == "when" and not value):
                 continue
-            lines.append(f"  {key} = {_toml_value(value)}")
+            lines.append(f"  {_toml_key(key)} = {_toml_value(value)}")
     for check_item in checks:
         lines += ["", "  [[scenario.check]]"]
         for key, value in check_item.items():
-            lines.append(f"  {key} = {_toml_value(value)}")
+            if value is None:
+                continue
+            lines.append(f"  {_toml_key(key)} = {_toml_value(value)}")
     lines.append("")
     return "\n".join(lines)

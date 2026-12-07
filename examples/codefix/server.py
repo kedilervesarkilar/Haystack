@@ -16,6 +16,19 @@ from typing import Any
 from haystack_assure.mcp.server import serve
 
 _SKIP = frozenset({".git", "__pycache__", ".pytest_cache"})
+_SAFE_ENV_KEYS = (
+    "PATH",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "WINDIR",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "HOME",
+    "USERPROFILE",
+    "LANG",
+    "LC_ALL",
+)
 
 
 def _safe_path(root: Path, rel: str) -> Path:
@@ -57,16 +70,34 @@ def make_tools(workspace: Path) -> dict[str, Any]:
 
     def run_tests() -> dict[str, Any]:
         """Execute the project unittest suite against the current workspace."""
-        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(root)}
-        done = subprocess.run(
-            [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"],
-            cwd=root,
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=20.0,
-            env=env,
-        )
+        env = {k: os.environ[k] for k in _SAFE_ENV_KEYS if k in os.environ}
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["PYTHONPATH"] = str(root)
+        try:
+            done = subprocess.run(
+                [
+                    sys.executable,
+                    "-s",
+                    "-m",
+                    "unittest",
+                    "discover",
+                    "-s",
+                    "tests",
+                    "-p",
+                    "test_*.py",
+                ],
+                cwd=root,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=20.0,
+                env=env,
+            )
+        except subprocess.TimeoutExpired as exc:
+            out = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
+            err = (exc.stderr or "") if isinstance(exc.stderr, str) else ""
+            output = "\n".join(p for p in (out.strip(), err.strip(), "timeout after 20s") if p)
+            return {"passed": False, "exit_code": -1, "output": output[-2000:]}
         output = "\n".join(p for p in (done.stdout.strip(), done.stderr.strip()) if p)
         return {
             "passed": done.returncode == 0,

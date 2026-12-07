@@ -12,8 +12,10 @@ from haystack_assure.mcp.client import Client
 
 
 def connect(mcp_config: Path, server: str) -> Client:
-    """Connect to one server of a configuration file in the common `mcpServers` format."""
-    entry = json.loads(mcp_config.read_text(encoding="utf-8"))["mcpServers"][server]
+    """Connect to one server of a configuration file in `mcpServers` or VS Code `servers` format."""
+    raw = json.loads(mcp_config.read_text(encoding="utf-8"))
+    servers = raw.get("mcpServers") or raw.get("servers") or {}
+    entry = servers[server]
     return client.connect(entry)
 
 

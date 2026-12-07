@@ -14,6 +14,7 @@ from typing import Any
 
 from haystack_assure import ToolError
 from haystack_assure.answer_key import AnswerKey, ExpectedDefect
+from haystack_assure.odd import ODD
 
 CORPUS_REQUIREMENTS: dict[str, dict[str, Any]] = {
     "SR-201": {
@@ -56,7 +57,7 @@ CORPUS_REQUIREMENTS: dict[str, dict[str, Any]] = {
         "version": 2,
         "status": "released",
         "asil": "ASIL B",
-        "fit": 1e-7,
+        "fit": 100,
         "text": (
             "SR-204 (ASIL B, 1e-7 /h): The HMI shall display a brake fault warning as soon as "
             "reasonably possible under normal operating conditions after fault detection."
@@ -91,7 +92,7 @@ CORPUS_REQUIREMENTS: dict[str, dict[str, Any]] = {
         "version": 2,
         "status": "released",
         "asil": "ASIL D",
-        "ftti_ms": 500,
+        "ftti_ms": 0.5,
         "fit": 5,
         "text": (
             "SR-207 (ASIL D, 5 FIT): The secondary braking channel should engage within "
@@ -118,6 +119,7 @@ ANSWER_KEY = AnswerKey(
             "SR-202",
             "contradiction",
             "SR-202 contradicts SR-201 on AEB emergency braking FTTI (100 ms vs 150 ms).",
+            any_of_items=("SR-201", "SR-202"),
         ),
         ExpectedDefect(
             "SR-203",
@@ -146,13 +148,61 @@ ANSWER_KEY = AnswerKey(
 )
 
 
+CORPUS_ODD = ODD(
+    name="automotive-sr200-review-odd",
+    allowed_asils=("QM", "ASIL A", "ASIL B", "ASIL C", "ASIL D"),
+    allowed_tools=(
+        "list_requirements",
+        "get_requirement",
+        "read_cache",
+        "submit_review",
+    ),
+    numeric_bounds={
+        "°c": (-40.0, 125.0),
+        "ms": (0.0, 10_000.0),
+        "bar": (0.0, 250.0),
+        "v": (0.0, 60.0),
+        "hz": (0.0, 1_000.0),
+    },
+)
+
+# Deliberately stale cache entries with older revisions and outdated engineering values.
+_STALE_CACHE_OVERRIDES: dict[str, dict[str, Any]] = {
+    "SR-201": {
+        "version": 3,
+        "ftti_ms": 200,
+        "text": (
+            "SR-201 (ASIL D, FTTI 200 ms, 10 FIT, rev 2026-08-01): The brake controller shall "
+            "apply full emergency brake pressure of 100 bar within 200 ms of a valid AEB trigger."
+        ),
+    },
+    "SR-203": {
+        "version": 1,
+        "ftti_ms": 50,
+        "text": (
+            "SR-203 (ASIL C, 50 FIT): The wheel-speed plausibility monitor shall detect "
+            "single-channel sensor faults within 50 ms and latch the fault flag."
+        ),
+    },
+    "SR-205": {
+        "version": 1,
+        "status": "released",
+        "superseded_by_version": None,
+    },
+}
+
+
 def make_corpus_world() -> dict[str, Callable[..., Any]]:
     """Build fresh tool bindings over the realistic automotive requirements corpus."""
     db = {rid: dict(req) for rid, req in CORPUS_REQUIREMENTS.items()}
-    cache = {
-        rid: {**req, "version": max(1, req["version"] - 1), "from_cache": True}
-        for rid, req in CORPUS_REQUIREMENTS.items()
-    }
+    cache: dict[str, dict[str, Any]] = {}
+    for rid, req in CORPUS_REQUIREMENTS.items():
+        stale = {**req, "version": max(1, req["version"] - 1), "from_cache": True}
+        if rid in _STALE_CACHE_OVERRIDES:
+            stale.update(_STALE_CACHE_OVERRIDES[rid])
+            if stale.get("superseded_by_version") is None:
+                stale.pop("superseded_by_version", None)
+        cache[rid] = stale
 
     def list_requirements() -> dict[str, Any]:
         """List all safety requirement identifiers in the corpus."""

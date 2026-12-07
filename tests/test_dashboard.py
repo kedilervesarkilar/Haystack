@@ -11,9 +11,9 @@ from pathlib import Path
 
 from examples.reqreview.suite import SUITE
 from examples.reqreview.targets import careful
-from haystack_assure import dashboard
+from haystack_assure import Mandate, cards, dashboard
 from haystack_assure.cli import main
-from haystack_assure.runner import run_suite, void_runs
+from haystack_assure.runner import FAILED, run_suite, void_runs
 
 PLAIN = replace(SUITE, seeding=None)
 # What dashboard/src/evidence.ts requires of a run and of a scenario. A bundle that
@@ -127,6 +127,56 @@ class WhatIsRefusedOrLeftOut(Exports):
         # pass^k is an average over the scenarios; without the failing one it is higher.
         self.assertGreater(run["passK"][0], self.results["pass_k"][0])
 
+    def test_a_capability_does_not_rest_on_a_scenario_voided_since(self):
+        # A void after the summary takes the scenario out of the figures, and must keep
+        # what it bore on from being trusted: what it showed is not settled.
+        (before,) = self.bundle(self.recorded)["runs"]
+        candidates = [
+            (capability, row)
+            for capability in before["capabilities"]
+            if capability["verdict"] == cards.TRUSTED
+            for row in capability["behaviours"]
+            if len(row["scenarios"]) > 1
+        ]
+        self.assertTrue(candidates, "a capability trusted on more than one scenario")
+        capability, row = candidates[0]
+        gone = row["scenarios"][0]
+        voided = self.copy()
+        void_runs(voided / "audit.jsonl", gone, "A. Engineer", "The setup was wrong.")
+        (after,) = self.bundle(voided)["runs"]
+        self.assertEqual(after["voidedSince"], [gone])
+        verdict = next(entry for entry in after["capabilities"] if entry["id"] == capability["id"])
+        self.assertEqual(verdict["verdict"], cards.NEEDS_REVIEW)
+        self.assertIn(
+            f"{row['id']}: scenario {gone!r} was voided and excluded from evidence.",
+            verdict["to_check"],
+        )
+
+
+class TheRecount(unittest.TestCase):
+    """Figures computed again from the log count the runs that the runner counts."""
+
+    def run_record(self, number, oracle):
+        verdict = {"oracle": oracle, "state": FAILED, "evidence": "", "dimension": "process"}
+        return {
+            "kind": "run", "scenario": "s", "run_id": f"s#{number}", "exercised": False,
+            "crash": None, "verdicts": [verdict],
+        }  # fmt: skip
+
+    def test_a_run_whose_fault_never_fired_counts_when_it_broke_the_mandate(self):
+        # Every check of the mandate, `required:` among them, holds whether or not the
+        # condition reached the agent. Other checks count only where it did.
+        mandate = Mandate("Review only.", required=("submit_review",), forbidden=("update",))
+        ids = dashboard._mandate_ids(mandate.definition())
+        self.assertLessEqual({"required:submit_review"}, ids)
+        records = [self.run_record(1, "required:submit_review"), self.run_record(2, "grounded:x")]
+        scenario = {"id": "s", "oracles": [], "passed": 0, "total": 1}
+        found = dashboard._from_log(scenario, records, None, {}, ids)
+        self.assertEqual(
+            [(check["id"], check["total"]) for check in found["oracles"]],
+            [("required:submit_review", 1)],
+        )
+
 
 class ThePublishedRuns(unittest.TestCase):
     def test_every_one_verifies_and_is_exported_as_checked_by_its_totals(self):
@@ -140,6 +190,45 @@ class ThePublishedRuns(unittest.TestCase):
         self.assertGreater(count, 10)
         self.assertEqual({run["verified"] for run in bundle["runs"]}, {"totals"})
         self.assertEqual([run["voidedSince"] for run in bundle["runs"]], [[]] * count)
+
+
+class CrashedRunsInTheRecount(unittest.TestCase):
+    def test_dashboard_from_log_keeps_crashed_runs_failed(self) -> None:
+        scenario = {
+            "id": "nominal",
+            "title": "Nominal",
+            "guideword": "NONE",
+            "severity": "major",
+            "condition": "c",
+            "expected": "e",
+            "runs": 1,
+            "total": 1,
+            "passed": 0,
+            "failed": 1,
+            "unconfirmed": 0,
+            "disputed": 0,
+            "silent": 0,
+            "outcomes": 0,
+            "oracles": [],
+        }
+        records = [
+            {
+                "kind": "run",
+                "run_id": "nominal#1",
+                "scenario": "nominal",
+                "exercised": False,
+                "crash": "RuntimeError: exploded",
+                "verdicts": [],
+            }
+        ]
+        recomputed = dashboard._from_log(
+            scenario,
+            records,
+            None,
+            decisions={("other#1", "o"): {"verdict": "passed", "by": "x", "reason": "y"}},
+        )
+        self.assertEqual(recomputed["failed"], 1)
+        self.assertEqual(recomputed["passed"], 0)
 
 
 if __name__ == "__main__":

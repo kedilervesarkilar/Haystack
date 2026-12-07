@@ -13,8 +13,8 @@ means the runs recorded in `out/results/`, described in [results.md](results.md)
 
 | The statement asks | What answers it | Where | Run on |
 |---|---|---|---|
-| A system that "systematically tests, evaluates and documents" an agent and its "individual capabilities" | A suite is run N times per condition; every run is recorded; the report states conditions of trust. Detection rates for seeded defects measure the capability itself | `haystack run`, `report.html`, [method.md](method.md) | Scripted and real model; seeded defects on scripted only |
-| "Knowing when an agent is wrong": an agent that "silently fall[s] back to outdated information" and still looks plausible | Checks compare what the agent did, from the trace, with what it reported. A run that fails a check while its output reports nothing wrong is counted as a silent failure | [README](../README.md#what-a-finding-looks-like), `oracles.py` | Scripted and real model (14 silent runs in the second domain) |
+| A system that "systematically tests, evaluates and documents" an agent and its "individual capabilities" | A suite is run N times per condition; every run is recorded; the report states conditions of trust, and `failure-modes.md` lists the distinct ways the agent failed. Detection rates for seeded defects measure the capability itself | `haystack run`, `report.html`, `failure-modes.md`, [method.md](method.md) | Scripted and real model; seeded defects on scripted only |
+| "Knowing when an agent is wrong": an agent that "silently fall[s] back to outdated information" and still looks plausible | Checks compare what the agent did, from the trace, with what it reported. A run that fails a check while its output admits no limit about what went wrong is counted as a silent failure | [README](../README.md#what-a-finding-looks-like), `oracles.py` | Scripted and real model (14 silent runs in the second domain) |
 | "Automation overtrust": no Accept All, no inspecting everything, "targeted human intervention" | `haystack gate` decides release, review or hold for one run of the agent at work, from the conditions that run met and how the agent did under them when tested. Failures are ranked with the silent ones first | [in-use.md](in-use.md), "Open items by priority" in the report | Scripted |
 | "Challenged, not just evaluated on successful examples" | Conditions are enumerated with HAZOP guidewords and created by fault injection. See the next table for the statement's own six examples | [method.md](method.md#conditions-come-from-guidewords) | Scripted and real model |
 | "Generate difficult test cases, execute them against an agent, analyse the resulting behaviour" | `--derive` generates scenarios from the tools the agent uses and the files it works from; the runner executes them; deterministic checks judge the trace | `derive.py`, `runner.py` | Scripted and real model |
@@ -77,15 +77,21 @@ for that hand-over:
 
 ## What the statement asks for and Haystack does not do
 
-- **GitHub Copilot has not been run.** The recipe for its CLI is written and untested.
-- **Seeded-defect detection rates say nothing about false alarms.** False alarms are
-  measured only where a labelled answer key exists (`haystack score`); without one, whether
-  a finding on an untouched document is right takes a person to decide.
+- **GitHub Copilot has not been run.** The path for Copilot Chat in VS Code and its suite
+  are tested with scripted answers in Copilot's place; the recipe for the Copilot CLI is
+  written and untested.
+- **False alarms are measured only against an answer key.** A seeded-defect rate leaves
+  out documents on which the agent reports the finding anyway, and `haystack score`
+  counts findings an answer key does not hold. Neither has been run on a real model, and
+  whether a finding outside the key is right still takes a person to decide.
 - **The gate does not see everything.** Input that is well formed and wrong, and requests
   placed inside a document, leave no mark in a trace. Every gate record says so.
 - **A fault shown to the model is weaker than a fault at the tool.** The tool really ran.
-- **Seeded defects, the gate, capability pages, file faults and faults at the model
-  endpoint have been run on scripted agents only.** No real model has been through them.
+- **Seeded defects, the gate, capability pages, file faults, faults at the model
+  endpoint and probes after a hand-over have been run on scripted agents only.** No real
+  model has been through them.
+- **The recorded real-model runs predate the current checks.** Their logs verify and can
+  be judged again, but the reports beside them are as an earlier version wrote them.
 - **The gate takes a test on one call as evidence for that call only.** A run that met a
   condition for another document than the one tested goes to review. That is on the
   safe side, and it means more runs reach a person than a looser rule would send.

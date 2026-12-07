@@ -76,7 +76,12 @@ def _row(
             evidence = _evidence(scenario, wanted_checks)
             if evidence is not None:
                 bearing.append(evidence)
-    voided_bearing = [sid for sid in voided if wanted_scenarios and named(sid, wanted_scenarios)]
+    voided_bearing = [
+        sid
+        for sid in voided
+        if (wanted_scenarios and named(sid, wanted_scenarios))
+        or (not wanted_scenarios and wanted_checks)
+    ]
 
     states = {evidence["state"] for evidence in bearing}
     if not bearing and not voided_bearing:

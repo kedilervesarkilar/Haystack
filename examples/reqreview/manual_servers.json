@@ -1,0 +1,8 @@
+{
+  "servers": {
+    "requirements-db": {
+      "command": "{python}",
+      "args": ["-m", "examples.reqreview.mcp_server", "--corpus"]
+    }
+  }
+}

@@ -3,7 +3,6 @@ its tools."""
 
 from __future__ import annotations
 
-import io
 import json
 import os
 import subprocess
@@ -58,7 +57,7 @@ class Client:
         pass
 
     def _initialize(self) -> None:
-        self._request(
+        result = self._request(
             "initialize",
             {
                 "protocolVersion": wire.PROTOCOL_VERSION,
@@ -66,23 +65,37 @@ class Client:
                 "clientInfo": {"name": "haystack-assure", "version": __version__},
             },
         )
+        version = result.get("protocolVersion") if isinstance(result, dict) else None
+        self._negotiated(str(version or wire.PROTOCOL_VERSION))
         self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def _negotiated(self, version: str) -> None:
+        """The protocol version both sides now speak."""
 
     def _request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         self._last_id += 1
-        request = {"jsonrpc": "2.0", "id": self._last_id, "method": method, "params": params}
+        request_id = self._last_id
+        request = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
         for message in self._send(request):
-            if (
-                isinstance(message, dict)
-                and message.get("method") == "notifications/tools/list_changed"
-            ):
+            if not isinstance(message, dict):
+                continue
+            if message.get("method") == "notifications/tools/list_changed":
                 self.tools_changed = True
                 continue
-            if not isinstance(message, dict) or message.get("id") != self._last_id:
-                continue  # a notification, or something we did not ask for
+            if "method" in message:
+                if "id" in message:  # the server asks something of us; it must get an answer
+                    self._send(_answer_server(message))
+                continue
+            if message.get("id") != request_id:
+                continue  # something we did not ask for
             if "error" in message:
-                raise McpError(f"{method}: {message['error'].get('message')}")
-            return message["result"]
+                error = message["error"]
+                detail = error.get("message") if isinstance(error, dict) else error
+                raise McpError(f"{method}: {detail}")
+            result = message.get("result")
+            if not isinstance(result, dict):
+                raise McpError(f"{method}: the answer carries no result object")
+            return result
         raise McpError(f"{method}: server closed the connection")
 
     def _send(self, message: dict[str, Any]) -> Any:
@@ -127,23 +140,48 @@ class HttpClient(Client):
         }
         self._initialize()
 
+    def _negotiated(self, version: str) -> None:
+        # Every request after initialisation must name the version over HTTP.
+        self._headers["MCP-Protocol-Version"] = version
+
     def _send(self, message: dict[str, Any]) -> Any:
         body = json.dumps(message).encode("utf-8")
         request = urllib.request.Request(self._url, data=body, headers=self._headers)
+        want_id = message.get("id") if "id" in message else None
         try:
             with urllib.request.urlopen(request, timeout=self._timeout) as response:
                 session = response.headers.get("Mcp-Session-Id")
                 streamed = "event-stream" in (response.headers.get("Content-Type") or "")
+                if session:
+                    self._headers["Mcp-Session-Id"] = session
+                if streamed:
+                    events: list[Any] = []
+                    for _, carried in wire.read_events(response):
+                        if carried is None:
+                            continue
+                        events.append(carried)
+                        if (
+                            want_id is not None
+                            and isinstance(carried, dict)
+                            and "method" not in carried
+                            and carried.get("id") == want_id
+                        ):
+                            break
+                    return events
                 answer = response.read()
         except urllib.error.HTTPError as error:
             raise McpError(f"the server answered HTTP {error.code}") from error
         except (urllib.error.URLError, OSError) as error:
             raise McpError(f"the server could not be reached: {error}") from error
-        if session:
-            self._headers["Mcp-Session-Id"] = session
-        if streamed:
-            return [carried for _, carried in wire.read_events(io.BytesIO(answer))]
         if not answer.strip():
             return []
         received = json.loads(answer)
         return received if isinstance(received, list) else [received]
+
+
+def _answer_server(message: dict[str, Any]) -> dict[str, Any]:
+    """The answer to a request the server made: `ping` is answered, nothing else is offered."""
+    if message.get("method") == "ping":
+        return {"jsonrpc": "2.0", "id": message["id"], "result": {}}
+    error = {"code": -32601, "message": f"method not supported: {message.get('method')}"}
+    return {"jsonrpc": "2.0", "id": message["id"], "error": error}

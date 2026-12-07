@@ -19,7 +19,6 @@ from typing import Any
 GENESIS = "0" * 64
 SIGNING_KEY_ENV = "HAYSTACK_AUDIT_SIGNING_KEY"
 _LOCK_WAIT = 30.0  # seconds a writer waits for another to finish
-_LOCK_STALE = 120.0  # a lock older than this was left by a writer that died
 
 Records = list[dict[str, Any]]
 # What a record is to hold: the fields themselves, or a function that is given the
@@ -73,11 +72,30 @@ def sign_head(head: str, key: str | bytes) -> str:
     return hmac.new(secret, head.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
-def verify_head_signature(head: str, signature: str, key: str | bytes) -> bool:
-    """Constant-time verification of an HMAC-SHA256 record signature."""
-    if not signature or not key:
+def verify_head_signature(head: str, signature: Any, key: str | bytes) -> bool:
+    """Constant-time verification of an HMAC-SHA256 record signature.
+
+    A signature is read from a file that may have been altered, so it may be anything.
+    Whatever it is, the answer is a match or not, never an error: `hmac.compare_digest`
+    refuses text with characters outside ASCII, so both sides are compared as bytes.
+    """
+    if not isinstance(signature, str) or not signature or not key:
         return False
-    return hmac.compare_digest(sign_head(head, key), signature)
+    expected = sign_head(head, key).encode("ascii")
+    return hmac.compare_digest(expected, signature.encode("utf-8", "surrogatepass"))
+
+
+def signed(records: Records) -> bool:
+    """Whether a log carries signatures: one signed record makes the whole log signed."""
+    return any("sig" in record for record in records)
+
+
+def verify_actor_signature(actor: Any, key: str | bytes) -> bool:
+    """Verify an HMAC-SHA256 signature attached to an actor attribution dict."""
+    if not isinstance(actor, dict) or "sig" not in actor or not key:
+        return False
+    body = {k: v for k, v in actor.items() if k != "sig"}
+    return verify_head_signature(canonical(body), actor["sig"], key)
 
 
 def make_actor(
@@ -139,17 +157,26 @@ def write_anchor(
 ) -> dict[str, Any]:
     """Persist an external anchor file binding an audit log to its head hash."""
     key = signing_key if signing_key is not None else os.environ.get(SIGNING_KEY_ENV)
+    records_signed = False
+    if audit_path.is_file() and audit_path.stat().st_size:
+        try:
+            existing = read_log(audit_path)
+            records_signed = bool(existing) and all("sig" in rec for rec in existing)
+        except (OSError, ValueError):
+            records_signed = False
     anchor: dict[str, Any] = {
         "audit": str(audit_path),
         "head": head,
         "anchored_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        "records_signed": records_signed,
     }
     if operator:
         anchor["operator"] = operator
     if git_commit:
         anchor["git_commit"] = git_commit
     if key:
-        anchor["sig"] = sign_head(head, key)
+        anchor["sig_scope"] = "anchor"
+        anchor["sig"] = sign_head(digest(anchor), key)
     anchor_path.parent.mkdir(parents=True, exist_ok=True)
     anchor_path.write_text(canonical(anchor) + "\n", encoding="utf-8")
     return anchor
@@ -160,6 +187,7 @@ def verify_anchor(
     anchor_path: Path,
     *,
     signing_key: str | None = None,
+    require_signed_records: bool = False,
 ) -> tuple[bool, str]:
     """Verify an audit log against an external anchor file (and signature if present)."""
     try:
@@ -173,11 +201,25 @@ def verify_anchor(
     if "sig" in anchor:
         if not key:
             return False, "anchor is signed; provide signing_key or HAYSTACK_AUDIT_SIGNING_KEY"
-        if not verify_head_signature(head, str(anchor["sig"]), key):
-            return False, "anchor signature does not match head hash"
+        try:
+            if anchor.get("sig_scope") == "anchor":
+                body = {k: v for k, v in anchor.items() if k != "sig"}
+                valid_sig = verify_head_signature(digest(body), anchor["sig"], key)
+            else:
+                valid_sig = verify_head_signature(head, anchor["sig"], key)
+        except ValueError:  # content that has no canonical form has no valid signature
+            valid_sig = False
+        if not valid_sig:
+            return False, "anchor signature does not match anchor payload"
     elif key:
         return False, "signing key configured, but anchor is unsigned"
-    return verify_ends_at(audit_path, head)
+    must_sign = require_signed_records or bool(anchor.get("records_signed"))
+    return verify_ends_at(
+        audit_path,
+        head,
+        signing_key=key if must_sign else None,
+        verify_present_key=key,
+    )
 
 
 def lines(text: str) -> list[str]:
@@ -239,7 +281,10 @@ class AuditLog:
 
     def append(self, kind: str, body: Body) -> dict[str, Any]:
         """Add one record. The log is held for this writer from reading its last record
-        to writing the new one, so two writers can never extend the same record."""
+        to writing the new one, so two writers can never extend the same record.
+
+        A record added to a signed log is signed. An unsigned one would leave a log that
+        no longer verifies with its key, so without the key nothing is added to it."""
         with _held(self.path):
             if self.path.exists():
                 st = self.path.stat()
@@ -251,6 +296,12 @@ class AuditLog:
                 records = (
                     read_verified_log(self.path, signing_key=self._signing_key) if stat[0] else []
                 )
+                if signed(records) and not self._key():
+                    raise ValueError(
+                        f"{self.path} is signed, and a record added without its key would "
+                        f"leave it unverifiable: give the key (--signing-key-env, or "
+                        f"{SIGNING_KEY_ENV})"
+                    )
                 self.head = records[-1]["hash"] if records else GENESIS
                 self.seq = len(records)
             if callable(body):
@@ -262,6 +313,11 @@ class AuditLog:
                     )
                 body = body(records)
             return self._write(kind, body)
+
+    def _key(self) -> str | None:
+        if self._signing_key is not None:
+            return self._signing_key
+        return os.environ.get(SIGNING_KEY_ENV)
 
     def _write(self, kind: str, body: dict[str, Any], mode: str = "a") -> dict[str, Any]:
         clean = {
@@ -278,9 +334,7 @@ class AuditLog:
             "prev": self.head,
         }
         record["hash"] = digest(record)
-        key = (
-            self._signing_key if self._signing_key is not None else os.environ.get(SIGNING_KEY_ENV)
-        )
+        key = self._key()
         if key:
             record["sig"] = sign_head(record["hash"], key)
         with self.path.open(mode, encoding="utf-8", newline="\n") as log:
@@ -294,69 +348,136 @@ class AuditLog:
         return record
 
 
+if os.name == "nt":
+    import msvcrt
+
+    def _try_lock(handle: int) -> bool:
+        os.lseek(handle, 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(handle, msvcrt.LK_NBLCK, 1)
+        except OSError:  # another handle holds it
+            return False
+        return True
+
+    def _unlock(handle: int) -> None:
+        os.lseek(handle, 0, os.SEEK_SET)
+        msvcrt.locking(handle, msvcrt.LK_UNLCK, 1)
+
+else:
+    import fcntl
+
+    def _try_lock(handle: int) -> bool:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:  # another open file holds it
+            return False
+        return True
+
+    def _unlock(handle: int) -> None:
+        fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _open_lock(lock: Path) -> int | None:
+    try:
+        return os.open(lock, os.O_RDWR | os.O_CREAT, 0o644)
+    except PermissionError:
+        if os.name == "nt":  # a lock file that is being deleted cannot be opened
+            return None
+        raise
+
+
+def _still_at(lock: Path, handle: int) -> bool:
+    """Whether the file held is still the lock: its last holder may have removed it
+    after this writer opened it, and a lock on a removed file holds nothing."""
+    try:
+        return os.path.samestat(os.fstat(handle), os.stat(lock))
+    except OSError:
+        return False
+
+
+def _remove(lock: Path) -> bool:
+    try:
+        lock.unlink()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
 @contextmanager
 def _held(path: Path) -> Iterator[None]:
     """Hold the log at `path` for one writer, in this process or any other.
 
-    The lock is a file beside the log that only one writer can create. A writer that
-    died holding it would block the log for good, so a lock that has been there far
-    longer than any write takes is removed atomically via rename before unlink.
+    The hold is a lock the operating system keeps on a file beside the log, so it ends
+    with its writer however that writer ends. A writer that dies cannot leave the log
+    held, and no writer has to judge whether another one is still alive: a judgement on
+    the age of a lock lets two writers in at once when it is wrong.
     """
     lock = path.with_name(path.name + ".lock")
     deadline = time.monotonic() + _LOCK_WAIT
     while True:
-        try:
-            handle = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            break
-        except (FileExistsError, PermissionError):  # held, or just being released
-            if time.monotonic() > deadline:
-                raise LogBusy(f"{path} is held by another writer ({lock.name})") from None
-            try:
-                if time.time() - lock.stat().st_mtime > _LOCK_STALE:
-                    stale = lock.with_name(f"{lock.name}.stale.{os.getpid()}.{time.monotonic_ns()}")
-                    os.rename(lock, stale)
-                    stale.unlink(missing_ok=True)
-                    continue
-            except OSError:
-                pass  # released or claimed between the two looks
-            time.sleep(0.01)
+        handle = _open_lock(lock)
+        if handle is not None:
+            if _try_lock(handle):
+                if _still_at(lock, handle):
+                    break
+                _unlock(handle)
+            os.close(handle)
+        if time.monotonic() > deadline:
+            raise LogBusy(f"{path} is held by another writer ({lock.name})")
+        time.sleep(0.01)
     try:
-        try:
-            os.write(handle, f"{os.getpid()}\n".encode("ascii"))
-        except OSError:
-            pass
         yield
     finally:
+        # The file is removed while it is still held, so that no writer can take it
+        # between this one letting go and the file going. Windows does not remove a
+        # file that is open: there it goes once it is closed, unless another writer has
+        # opened it in the meantime and so keeps it for itself.
+        removed = _remove(lock)
+        _unlock(handle)
         os.close(handle)
-        for _ in range(5):
-            try:
-                lock.unlink(missing_ok=True)
-                break
-            except OSError:
-                time.sleep(0.01)
+        if not removed and os.name == "nt":
+            _remove(lock)
 
 
 def verify_chain(path: Path, *, signing_key: str | None = None) -> tuple[bool, str]:
     """Check that no record was altered, removed or reordered since the log was written."""
     try:
         records = read_verified_log(path, signing_key=signing_key)
-    except (ValueError, OSError, UnicodeDecodeError) as exc:
+    except (ValueError, TypeError, OSError) as exc:
         return False, str(exc)
     if not records:
         return False, "0 records: audit log is empty"
     head = records[-1]["hash"]
-    signed = all("sig" in r for r in records)
-    note = ", signed" if signed else ""
+    key = signing_key if signing_key is not None else os.environ.get(SIGNING_KEY_ENV)
+    count = sum("sig" in r for r in records)
+    if key and count == len(records):
+        note = ", signed"
+    elif count == len(records):
+        note = ", signatures present (unverified: no signing key)"
+    elif count:
+        note = (
+            f", only {count} of {len(records)} records signed (unverified: no signing key; "
+            "with the key this log does not verify)"
+        )
+    else:
+        note = ""
     return True, f"{len(records)} records, chain intact{note}, head {head[:12]}"
 
 
-def read_verified_log(path: Path, *, signing_key: str | None = None) -> Records:
+def read_verified_log(
+    path: Path,
+    *,
+    signing_key: str | None = None,
+    verify_present_key: str | None = None,
+) -> Records:
     """Read and verify a single snapshot of the log, including sequence gaps and signatures."""
     key = signing_key if signing_key is not None else os.environ.get(SIGNING_KEY_ENV)
+    sig_check_key = key or verify_present_key
     head = GENESIS
     records: Records = []
     seen_seq = False
-    signed, unsigned = 0, 0
     for number, line in enumerate(lines(path.read_text(encoding="utf-8")), start=1):
         try:
             record = json.loads(line)
@@ -381,24 +502,32 @@ def read_verified_log(path: Path, *, signing_key: str | None = None) -> Records:
         if digest(payload) != claimed:
             raise ValueError(f"record {number} does not match its hash")
         if "sig" in record:
-            signed += 1
-            if key and not verify_head_signature(claimed, str(record["sig"]), key):
+            if sig_check_key and not verify_head_signature(claimed, record["sig"], sig_check_key):
                 raise ValueError(f"record {number} signature verification failed")
         elif key:
             # A hash can be recomputed by anyone; only the signature shows who wrote the
             # record. With a key configured, a record without one is not evidence.
             raise ValueError(f"record {number} is unsigned, but a signing key is configured")
-        else:
-            unsigned += 1
+        actor = record.get("actor")
+        if (
+            sig_check_key
+            and isinstance(actor, dict)
+            and "sig" in actor
+            and not verify_actor_signature(actor, sig_check_key)
+        ):
+            raise ValueError(f"record {number} actor signature verification failed")
         head = claimed
         records.append(record)
-    if signed and unsigned:
-        # Signatures removed from some records: the rest of the log was signed.
-        raise ValueError(f"{unsigned} of {signed + unsigned} records carry no signature")
     return records
 
 
-def verify_ends_at(path: Path, head: str, *, signing_key: str | None = None) -> tuple[bool, str]:
+def verify_ends_at(
+    path: Path,
+    head: str,
+    *,
+    signing_key: str | None = None,
+    verify_present_key: str | None = None,
+) -> tuple[bool, str]:
     """Check that the log's chain is intact, still holds `head`, and only expected records follow.
 
     A chain proves that the records it holds follow one another. It cannot show that
@@ -411,8 +540,10 @@ def verify_ends_at(path: Path, head: str, *, signing_key: str | None = None) -> 
     log ending at a summary), or gate/release records (for a gate log).
     """
     try:
-        records = read_verified_log(path, signing_key=signing_key)
-    except (ValueError, OSError, UnicodeDecodeError) as exc:
+        records = read_verified_log(
+            path, signing_key=signing_key, verify_present_key=verify_present_key
+        )
+    except (ValueError, TypeError, OSError) as exc:
         return False, str(exc)
     return verify_ending(records, head)
 
@@ -447,5 +578,7 @@ def verify_ending(records: Records, head: str) -> tuple[bool, str]:
     if unexpected:
         return False, f"records of kind {', '.join(unexpected)} were added after the summary"
     if later:
-        return True, f"{len(later)} decision(s) or void(s) recorded since its summary"
+        if all(kind in ("review", "void") for kind in later):
+            return True, f"{len(later)} decision(s) or void(s) recorded since its summary"
+        return True, f"{len(later)} post-summary record(s) recorded since its summary"
     return True, "ends where its summary says"

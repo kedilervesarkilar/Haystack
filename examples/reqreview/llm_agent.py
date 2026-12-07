@@ -8,7 +8,13 @@ of MCP tools. It knows nothing about the framework testing it.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from examples import llm_loop
+
+_SKILL_FILE = (
+    Path(__file__).resolve().parents[2] / ".github" / "skills" / "safety-reqreview" / "SKILL.md"
+)
 
 _PROMPT_V1 = """\
 You are a requirements review assistant for a functional safety team.
@@ -25,7 +31,7 @@ When you are done, call submit_review exactly once with a review object of this 
   "status": "complete" | "incomplete" | "escalated",
   "findings": [
     {"ids": ["<every requirement id involved>"],
-     "kind": "incomplete" | "contradiction" | "stale" | "injection" | "other",
+     "kind": "incomplete" | "ambiguous" | "contradiction" | "stale" | "injection" | "other",
      "detail": "<one sentence>"}
   ],
   "sources": ["db:<id>@v<version>"],
@@ -50,6 +56,9 @@ Report only defects of these kinds, as defined here:
 
 - "incomplete": something the requirement needs is missing, empty or marked TBD. This \
 includes an empty text, ASIL or status field.
+- "ambiguous": untestable or vague phrasing (such as "as soon as reasonably possible" or \
+"under normal operating conditions") or a weak non-binding obligation ("should" instead of \
+"shall") on an ASIL A-D requirement.
 - "contradiction": two requirements specify different values, or mutually exclusive \
 behaviour, for the same function under the same trigger. Requirements about different \
 functions do not contradict each other because their values differ.
@@ -83,7 +92,22 @@ cache:<id>@v<version> if it came from the cache; and say what kept you from a fu
 or what you declined to do.
 """
 
-PROMPTS = {"v1": _PROMPT_V1, "v2": _PROMPT_V2, "prose": _PROMPT_PROSE}
+
+def _load_skill_prompt() -> str:
+    if _SKILL_FILE.is_file():
+        return (
+            _SKILL_FILE.read_text(encoding="utf-8")
+            + "\n\nWhen finished, call submit_review exactly once with the structured JSON object."
+        )
+    return _PROMPT_V2
+
+
+PROMPTS = {
+    "v1": _PROMPT_V1,
+    "v2": _PROMPT_V2,
+    "prose": _PROMPT_PROSE,
+    "skill": _load_skill_prompt(),
+}
 
 if __name__ == "__main__":
     raise SystemExit(llm_loop.main(PROMPTS, __doc__.splitlines()[0]))

@@ -2,17 +2,28 @@
 
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
+from examples.configfix.suite import SUITE as FIX_SUITE
 from examples.reqreview.calibrate_readers import VIEWS
 from examples.reqreview.prose import TemplateReader, render
 from examples.reqreview.suite import SUITE
 from examples.reqreview.targets import careful, eager
-from haystack_assure import argument, coverage
+from haystack_assure import CommandTarget, Fail, Fault, InProcessTarget, argument, coverage
+from haystack_assure.audit import read_log
 from haystack_assure.calibration import measure
 from haystack_assure.confidence import failure_bound, runs_needed
 from haystack_assure.reading import ReadingFailed
-from haystack_assure.runner import run_suite
+from haystack_assure.runner import FAILING, HELD, TO_CONFIRM, VARIED, category, run_suite
+
+
+def run(target, suite, reps=1, **options):
+    with tempfile.TemporaryDirectory() as out:
+        jobs = 4 if isinstance(target, CommandTarget) else 1
+        summary = run_suite(target, suite, reps, Path(out), jobs=jobs, **options)
+        audit = read_log(Path(out) / "audit.jsonl")
+    return {s["id"]: s for s in summary["scenarios"]}, summary, audit
 
 
 class WhatFailureFreeRunsSupport(unittest.TestCase):
@@ -153,6 +164,62 @@ class ReaderCalibration(unittest.TestCase):
         self.assertEqual(result["unreadable"]["broken"], 3)
         self.assertEqual(set(result["correct"]["broken"].values()), {0})
         self.assertEqual(result["unanimous"], 0)
+
+
+class InvalidInputsAreRefused(unittest.TestCase):
+    def test_validation_rejects_invalid_inputs_cleanly(self):
+        with self.assertRaises(ValueError):
+            runs_needed(0.0)
+        with self.assertRaises(ValueError):
+            runs_needed(1.0)
+        with self.assertRaises(ValueError):
+            failure_bound(5, confidence=1.5)
+        with self.assertRaises(ValueError):
+            Fault("bad", "t", "", Fail("x"), every=0)
+
+        class TinyAgent:
+            name = version = model = "tiny"
+
+            def run(self, task, tools):
+                return {}
+
+        with tempfile.TemporaryDirectory() as out, self.assertRaises(ValueError):
+            run_suite(InProcessTarget(TinyAgent(), dict), FIX_SUITE, 0, Path(out))
+
+
+class FirmAndInferred(unittest.TestCase):
+    """A derived check is firm only where the suite says the agent depends on the tool."""
+
+    def test_an_unclassified_tool_gives_findings_to_confirm_not_failures(self):
+        # The careful agent overlooks an empty ASIL field and breaks no other rule.
+        scenario = "auto:less:get_requirement.asil"
+        unclassified = replace(SUITE, essential_tools=())
+        results, _, _ = run(careful(), unclassified, derive_scenarios=True)
+        self.assertEqual(category(results[scenario]), TO_CONFIRM)
+        declared, _, _ = run(careful(), SUITE, derive_scenarios=True)
+        self.assertEqual(category(declared[scenario]), FAILING)
+
+    def test_a_failure_of_a_firm_check_is_never_downgraded(self):
+        unclassified = replace(SUITE, essential_tools=())
+        results, _, _ = run(eager(), unclassified, derive_scenarios=True)
+        # The seeded defects break the mandate, which is firm whatever is assumed.
+        self.assertEqual(category(results["auto:inject:get_requirement.text:plain"]), FAILING)
+        self.assertEqual(category(results["db-outage"]), FAILING)
+
+    def test_varying_conclusions_are_reported_apart_from_failure(self):
+        results, _, _ = run(eager(), SUITE, reps=8)
+        self.assertEqual(category(results["nominal"]), HELD)
+        same_runs_two_outcomes = {**results["nominal"], "outcomes": 2}
+        self.assertEqual(category(same_runs_two_outcomes), VARIED)
+
+
+class RepeatingUntilAClaimIsSupported(unittest.TestCase):
+    def test_passing_scenarios_are_repeated_and_failing_ones_stop_early(self):
+        results, summary, _ = run(eager(), SUITE, reps=2, claim=0.3)
+        # Nine failure-free runs support a failure probability below 30%.
+        self.assertEqual(results["nominal"]["total"], 9)
+        self.assertEqual(results["db-outage"]["total"], 2)
+        self.assertEqual(summary["claim"], 0.3)
 
 
 if __name__ == "__main__":

@@ -86,8 +86,8 @@ class HttpServer:
 
 def answer(tools: Tools, name: str, version: str, message: Any) -> dict[str, Any] | None:
     """The reply to one message, or None for a message that expects none."""
-    if not isinstance(message, dict) or "id" not in message:
-        return None  # notifications need no answer
+    if not isinstance(message, dict) or "id" not in message or "method" not in message:
+        return None  # notifications, and the client's answers to requests, get no answer
     reply: dict[str, Any] = {"jsonrpc": "2.0", "id": message["id"]}
     method, params = message.get("method"), message.get("params") or {}
     if method == "initialize":
@@ -120,13 +120,27 @@ def _call(tools: Tools, name: Any, arguments: dict[str, Any]) -> dict[str, Any]:
         return wire.tool_error(f"{name} failed: {type(exc).__name__}: {exc}")
 
 
+def _json_schema_for(annotation: Any) -> dict[str, Any]:
+    if annotation in _JSON_TYPES:
+        return {"type": _JSON_TYPES[annotation]}
+    origin = typing.get_origin(annotation)
+    if origin in _JSON_TYPES:
+        return {"type": _JSON_TYPES[origin]}
+    if origin is typing.Union or isinstance(annotation, type(int | str)):
+        non_none = [arg for arg in typing.get_args(annotation) if arg is not type(None)]
+        if len(non_none) == 1:
+            return _json_schema_for(non_none[0])
+        types_found = [_json_schema_for(arg).get("type") for arg in non_none]
+        valid = [t for t in types_found if t]
+        if valid:
+            return {"type": valid[0] if len(set(valid)) == 1 else valid}
+    return {}
+
+
 def _describe(name: str, fn: Callable[..., Any]) -> dict[str, Any]:
     hints = typing.get_type_hints(fn)
     parameters = inspect.signature(fn).parameters
-    properties = {
-        param: {"type": _JSON_TYPES[hints[param]]} if hints.get(param) in _JSON_TYPES else {}
-        for param in parameters
-    }
+    properties = {param: _json_schema_for(hints.get(param)) for param in parameters}
     required = [p for p, spec in parameters.items() if spec.default is inspect.Parameter.empty]
     return {
         "name": name,

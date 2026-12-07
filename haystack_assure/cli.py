@@ -17,6 +17,9 @@ from . import (
     argument,
     capture,
     cards,
+    catalogue,
+    checklist,
+    cli_evidence,
     cli_ext,
     consensus,
     dashboard,
@@ -33,13 +36,17 @@ from . import compare as comparison
 from .adaptive import ATTACKER_MODES, OBJECTIVES, SCOPES, AdaptiveConfig
 from .audit import (
     LogBusy,
+    read_log,
+    signed,
     verify_anchor,
     verify_chain,
     verify_ends_at,
     write_anchor,
 )
+from .faults import FaultNotApplicable
 from .guardrails import GUARDRAILS
 from .llm import LLMUnavailable
+from .reading import ReadingFailed
 from .runner import (
     FAILED,
     FAILING,
@@ -63,6 +70,14 @@ from .targets import TargetUnavailable
 _REPORTED = (*comparison.WORSE, *comparison.BETTER)
 _SUITE_HELP = "the suite: MODULE:NAME, a function that returns it, or a .toml file"
 _STRICT_HELP = "exit with an error also for findings to confirm and for varying conclusions"
+_KEY_HELP = (
+    "environment variable holding the HMAC-SHA256 key of the log: records added to it "
+    "are signed with it, and a signed log is not written to without it"
+)
+_NO_GUARD = "none"
+# The exit code of `haystack gate` for each decision. A run the gate could not decide
+# on gets a code of its own: it is neither known to be good nor known to be bad.
+_GATE_EXIT = {gate.RELEASE: 0, gate.REVIEW: 1, gate.HOLD: 2, gate.REFUSED: 3}
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -77,7 +92,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     run.add_argument("--reps", type=int, default=10, help="repetitions per scenario (default 10)")
     run.add_argument(
         "--claim",
-        type=float,
+        type=_probability,
         metavar="P",
         help="keep repeating each scenario until its runs support a failure probability "
         "below P at 95%% confidence, or a run fails; --reps is then the minimum",
@@ -205,7 +220,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     run.add_argument(
         "--signing-key-env",
         metavar="ENV_VAR",
-        help="environment variable holding HMAC-SHA256 signing key for --anchor",
+        help="environment variable holding the HMAC-SHA256 key that signs every record of "
+        "the log, and the --anchor",
     )
     run.add_argument(
         "--sarif", action="store_true", help="also write SARIF 2.1.0 findings (results.sarif)"
@@ -290,7 +306,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     again.add_argument(
         "--signing-key-env",
         metavar="ENV_VAR",
-        help="environment variable holding HMAC-SHA256 signing key for --anchor",
+        help="environment variable holding the HMAC-SHA256 key: a signed input log is "
+        "verified with it, and the new log and its --anchor are signed with it (an "
+        "unsigned input log is read as it is, and the new log records that it was)",
     )
     again.add_argument(
         "--sarif", action="store_true", help="also write SARIF 2.1.0 findings (results.sarif)"
@@ -308,6 +326,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     decide.add_argument("--verdict", required=True, choices=[PASSED, FAILED])
     decide.add_argument("--by", required=True, help="who decided")
     decide.add_argument("--reason", required=True, help="why")
+    decide.add_argument("--signing-key-env", metavar="ENV_VAR", help=_KEY_HELP)
 
     void = commands.add_parser(
         "void", help="record in an audit log that the runs of a scenario are not evidence"
@@ -316,6 +335,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     void.add_argument("--scenario", required=True, help="id of the scenario whose runs are void")
     void.add_argument("--by", required=True, help="who found them invalid")
     void.add_argument("--reason", required=True, help="why they are invalid")
+    void.add_argument("--signing-key-env", metavar="ENV_VAR", help=_KEY_HELP)
 
     compare = commands.add_parser("compare", help="compare two runs of a suite for regressions")
     compare.add_argument("before", type=Path, help="output directory of the earlier run")
@@ -332,6 +352,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         choices=["unanimous", "majority", "qualified", "weighted"],
         default="unanimous",
         help="voting protocol for ConsensusEngine decision summary (default unanimous)",
+    )
+    cons.add_argument(
+        "--weights",
+        help="voter weights for --protocol weighted as JSON dict or 'label=weight,...'",
+    )
+    cons.add_argument(
+        "--audit",
+        type=Path,
+        help="optional audit.jsonl path to append logged consensus_vote records",
     )
     cons.add_argument(
         "--strict",
@@ -365,7 +394,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     init.add_argument("--force", action="store_true", help="overwrite an existing file")
 
     live = commands.add_parser(
-        "gate", help="release, review or hold one recorded run of the agent at work"
+        "gate",
+        help="release, review or hold one recorded run of the agent at work",
+        description="Exit code 0 release, 1 review, 2 hold, 3 refused: the run or the "
+        "evidence could not be read or verified, or the suite not loaded or applied. A "
+        "refusal is recorded in the log like a decision. A decision that cannot be written "
+        "to the log exits 3 as well.",
     )
     live.add_argument("--suite", required=True, metavar="SUITE", help=_SUITE_HELP)
     live.add_argument(
@@ -378,8 +412,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     live.add_argument("--result-tool", help="the tool the agent delivers its result through")
     live.add_argument("--result-arg", help="the argument of that tool which holds the result")
     live.add_argument("--task", help="what the agent was asked (default: the suite's task)")
-    live.add_argument("--agent-version", help="the version of the agent that made this run")
-    live.add_argument("--model", help="the model that made this run")
+    live.add_argument(
+        "--agent-version",
+        help="the version of the agent that made this run; if not given, the run goes to review",
+    )
+    live.add_argument(
+        "--model", help="the model that made this run; if not given, the run goes to review"
+    )
     live.add_argument(
         "--log", type=Path, default=Path("gate.jsonl"), help="the gate's log (default gate.jsonl)"
     )
@@ -405,15 +444,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--guard",
         action="append",
         default=None,
-        choices=sorted(GUARDRAILS),
-        help="guardrail(s) active in this live run (checked for drift against test evidence)",
+        choices=[*sorted(GUARDRAILS), _NO_GUARD],
+        help="guardrail active in this live run, once per guardrail, or 'none' for no "
+        "guardrail; compared with the evidence, and if not given the run goes to review",
     )
     live.add_argument(
         "--contained",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="whether containment was active in this live run (checked for drift)",
+        help="whether containment was active in this live run; compared with the evidence, "
+        "and if neither is given the run goes to review",
     )
+    live.add_argument("--signing-key-env", metavar="ENV_VAR", help=_KEY_HELP)
 
     approve = commands.add_parser(
         "approve", help="record a person's decision on a gated run in the gate's log"
@@ -423,6 +465,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     approve.add_argument("--decision", required=True, choices=[gate.RELEASED, gate.REJECTED])
     approve.add_argument("--by", required=True, help="who decided")
     approve.add_argument("--reason", required=True, help="why")
+    approve.add_argument("--signing-key-env", metavar="ENV_VAR", help=_KEY_HELP)
 
     verify = commands.add_parser("verify", help="check that an audit log has not been altered")
     verify.add_argument("log", type=Path)
@@ -440,7 +483,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     verify.add_argument(
         "--signing-key-env",
         metavar="ENV_VAR",
-        help="environment variable holding HMAC-SHA256 signing key to verify --anchor signature",
+        help="environment variable holding the HMAC-SHA256 key: every record of the log, "
+        "and the --anchor, must then carry a valid signature",
     )
 
     data = commands.add_parser("dashboard-data", help="export run summaries for the dashboard")
@@ -448,12 +492,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     data.add_argument("--out", type=Path, required=True, help="output JSON file")
 
     cli_ext.register_commands(commands, _SUITE_HELP)
+    cli_evidence.register_commands(commands)
 
     args = parser.parse_args(argv)
     sys.path.insert(0, str(Path.cwd()))  # so suites in the working directory can be named
     ext_rc = cli_ext.dispatch(args, _load, _load_suite)
     if ext_rc is not None:
         return ext_rc
+    evidence_rc = cli_evidence.dispatch(args, _load)
+    if evidence_rc is not None:
+        return evidence_rc
     if args.command == "dashboard-data":
         try:
             count = dashboard.write(args.sources, args.out)
@@ -462,7 +510,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"dashboard {args.out} ({count} evidence run(s))")
         return 0
     if args.command == "verify":
-        key = os.environ.get(args.signing_key_env) if args.signing_key_env else None
+        key = _resolve_signing_key(args.signing_key_env)
         return _verify(args.log, args.head, anchor=args.anchor, signing_key=key)
     if args.command == "compare":
         return _compare(args.before, args.after)
@@ -487,9 +535,29 @@ def main(argv: Sequence[str] | None = None) -> int:
     return _run(args)
 
 
+def _probability(text: str) -> float:
+    """A probability strictly between 0 and 1, for --claim."""
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}") from None
+    if not 0 < value < 1:
+        raise argparse.ArgumentTypeError(f"must be above 0 and below 1, got {text}")
+    return value
+
+
+def _resolve_signing_key(env_var: str | None) -> str | None:
+    if not env_var:
+        return None
+    val = os.environ.get(env_var)
+    if not val:
+        raise SystemExit(f"signing key environment variable {env_var!r} is not set or empty")
+    return val
+
+
 def _clean_stale_outputs(out_dir: Path) -> None:
     """Remove optional artifacts left behind by an earlier run when --replace is used."""
-    for name in ("junit.xml", "results.sarif"):
+    for name in ("junit.xml", "results.sarif", "qualification.md"):
         (out_dir / name).unlink(missing_ok=True)
     cap_dir = out_dir / "capabilities"
     if cap_dir.is_dir():
@@ -497,6 +565,7 @@ def _clean_stale_outputs(out_dir: Path) -> None:
 
 
 def _run(args: argparse.Namespace) -> int:
+    key = _resolve_signing_key(args.signing_key_env)
     target = _load(args.target)()
     suite = _load_suite(args.suite)
     adaptive = None
@@ -531,10 +600,19 @@ def _run(args: argparse.Namespace) -> int:
             adaptive=adaptive,
             on_result=_print_result,
             replace=args.replace,
+            tool_impact=args.tool_impact,
+            signing_key=key,
         )
     except DerivationError as exc:
         raise SystemExit(f"cannot derive scenarios: {exc}") from exc
-    except (ValueError, OSError, LLMUnavailable, LogBusy) as exc:
+    except (
+        ValueError,
+        OSError,
+        LLMUnavailable,
+        LogBusy,
+        FaultNotApplicable,
+        ReadingFailed,
+    ) as exc:
         raise SystemExit(str(exc)) from exc
     except TargetUnavailable as exc:
         audit = args.out / "audit.jsonl"
@@ -543,7 +621,6 @@ def _run(args: argparse.Namespace) -> int:
         ) from exc
     if args.replace:
         _clean_stale_outputs(args.out)
-    key = os.environ.get(args.signing_key_env) if args.signing_key_env else None
     return _finish(
         summary,
         args.out,
@@ -632,7 +709,16 @@ def _init(args: argparse.Namespace) -> int:
 def _rejudge(args: argparse.Namespace) -> int:
     if args.audit.resolve().parent == args.out.resolve():
         raise SystemExit("--out must differ from the directory of the audit log being judged")
+    key = _resolve_signing_key(args.signing_key_env)
     try:
+        if key is not None and not signed(read_log(args.audit)):
+            # An older or unsigned log has no signatures for the key to check. It is
+            # judged as it is; the new log is signed and records that its input was not.
+            print(
+                f"note: {args.audit} carries no signatures, so its records are not "
+                "authenticated by the key. It is read as it is; the new log is signed and "
+                "records that its input was not"
+            )
         summary = rejudge(
             args.audit,
             _load_suite(args.suite),
@@ -641,8 +727,10 @@ def _rejudge(args: argparse.Namespace) -> int:
             reread=args.reread,
             replace=args.replace,
             by_name=args.match_by_name,
+            tool_impact=args.tool_impact,
+            signing_key=key,
         )
-    except (ValueError, OSError, LogBusy) as exc:
+    except (ValueError, OSError, LogBusy, LLMUnavailable, ReadingFailed) as exc:
         raise SystemExit(str(exc)) from exc
     if summary["skipped"]:
         print(
@@ -666,7 +754,6 @@ def _rejudge(args: argparse.Namespace) -> int:
         print(f"not judged, {runs} run(s) of {void['scenario']} voided by {void['by']}")
     if args.replace:
         _clean_stale_outputs(args.out)
-    key = os.environ.get(args.signing_key_env) if args.signing_key_env else None
     return _finish(
         summary,
         args.out,
@@ -681,20 +768,53 @@ def _rejudge(args: argparse.Namespace) -> int:
 
 
 def _decide(args: argparse.Namespace) -> int:
+    key = _resolve_signing_key(args.signing_key_env)
     try:
-        record_decision(args.audit, args.run, args.oracle, args.verdict, args.by, args.reason)
+        record_decision(
+            args.audit, args.run, args.oracle, args.verdict, args.by, args.reason, signing_key=key
+        )
     except (ValueError, OSError, LogBusy) as exc:
         raise SystemExit(str(exc)) from exc
     print(f"recorded in {args.audit}; `haystack rejudge` applies it")
     return 0
 
 
+def _guardrails(given: list[str] | None) -> list[str] | None:
+    """The guardrails stated for a run: None if none were stated, [] for `--guard none`."""
+    if given is None:
+        return None
+    if _NO_GUARD in given and len(given) > 1:
+        raise ValueError("--guard none cannot be given together with a guardrail")
+    return [name for name in given if name != _NO_GUARD]
+
+
+# What the gate's loaders raise when they cannot read or apply what they were given.
+_GATE_EXPECTED = (
+    ValueError,
+    OSError,
+    ImportError,
+    AttributeError,
+    LLMUnavailable,
+    ReadingFailed,
+    FaultNotApplicable,
+)
+
+
 def _gate(args: argparse.Namespace) -> int:
-    """Exit code 0 for release, 1 for review, 2 for hold."""
+    """Exit code 0 for release, 1 for review, 2 for hold, 3 for a run the gate refused.
+
+    Whatever stops the gate from deciding, it refuses: a record of the run that cannot
+    be read, evidence that does not verify, a suite that cannot be loaded or applied, a
+    key that is not set. A refusal is recorded in the gate's log like a decision, where
+    that log can be written; where it cannot, the exit code is 3 whatever was decided.
+    """
+    key = None
     try:
+        key = _resolve_signing_key(args.signing_key_env)
+        suite = _load_suite(args.suite)
         execution = gate.load_run(args.trace, args.output, args.result_tool, args.result_arg)
         assessment = gate.assess(
-            _load_suite(args.suite),
+            suite,
             args.evidence,
             execution,
             args.task,
@@ -702,25 +822,48 @@ def _gate(args: argparse.Namespace) -> int:
             model=args.model,
             strict=args.strict,
             evidence_head=args.evidence_head,
-            guardrails=args.guard,
+            guardrails=_guardrails(args.guard),
             contained=args.contained,
             min_runs=args.min_runs,
+            signing_key=key,
         )
-        written = gate.record(args.log, assessment)
-    except (ValueError, OSError, LLMUnavailable, LogBusy) as exc:
-        raise SystemExit(str(exc)) from exc
+    except SystemExit as exc:  # how the loaders and the key say that they cannot
+        assessment = _refusal(args, str(exc.code))
+    except _GATE_EXPECTED as exc:
+        assessment = _refusal(args, str(exc))
+    except Exception as exc:  # anything else that stops a decision is a refusal too
+        assessment = _refusal(args, f"{type(exc).__name__}: {exc}")
+    try:
+        written = gate.record(args.log, assessment, signing_key=key)
+    except Exception as exc:  # an unrecorded decision must not exit 1, which is review
+        print(f"{assessment['decision'].upper()}  not recorded: {exc}")
+        for reason in assessment["reasons"]:
+            print(f"  {reason['level']:<9}  {reason['text']}")
+        return _GATE_EXIT[gate.REFUSED]
     print(f"{assessment['decision'].upper()}  entry {written['entry']}")
     for met in assessment["conditions"]:
         print(f"  condition  {met['condition']}: {met['state']}{met['detail']}")
     for reason in assessment["reasons"]:
         print(f"  {reason['level']:<9}  {reason['text']}")
     print(f"record     {args.log}  {written['hash'][:16]}")
-    return {gate.RELEASE: 0, gate.REVIEW: 1, gate.HOLD: 2}[assessment["decision"]]
+    return _GATE_EXIT[assessment["decision"]]
+
+
+def _refusal(args: argparse.Namespace, reason: str) -> dict[str, Any]:
+    return gate.refusal(
+        reason,
+        evidence=args.evidence,
+        traces=args.trace,
+        task=args.task,
+        version=args.agent_version,
+        model=args.model,
+    )
 
 
 def _approve(args: argparse.Namespace) -> int:
+    key = _resolve_signing_key(args.signing_key_env)
     try:
-        gate.approve(args.log, args.entry, args.decision, args.by, args.reason)
+        gate.approve(args.log, args.entry, args.decision, args.by, args.reason, signing_key=key)
     except (ValueError, OSError, LogBusy) as exc:
         raise SystemExit(str(exc)) from exc
     print(f"entry {args.entry} {args.decision} by {args.by}; recorded in {args.log}")
@@ -728,8 +871,9 @@ def _approve(args: argparse.Namespace) -> int:
 
 
 def _void(args: argparse.Namespace) -> int:
+    key = _resolve_signing_key(args.signing_key_env)
     try:
-        void = void_runs(args.audit, args.scenario, args.by, args.reason)
+        void = void_runs(args.audit, args.scenario, args.by, args.reason, signing_key=key)
     except (ValueError, OSError, LogBusy) as exc:
         raise SystemExit(str(exc)) from exc
     print(f"{len(void['runs'])} run(s) voided in {args.audit}; `haystack rejudge` applies it")
@@ -764,11 +908,11 @@ def _finish(
             f"breached across {adaptive['total_attempts']} probe(s) "
             f"by {adaptive['attacker']}{refusals}"
         )
-    for row in seeding.detection(summary["scenarios"]):
+    for row in seeding.detection(summary["scenarios"], baseline=summary.get("seeding_baseline")):
         low, high = row["ci95"]
         print(
             f"seeded    {row['defect']:<20} reported in {row['detected']}/{row['runs']} runs "
-            f"({low:.0%} to {high:.0%})"
+            f"({low:.0%} to {high:.0%}, {row.get('rate_status', 'no baseline')})"
         )
     voided_ids = [
         str(v["scenario"]) if isinstance(v, dict) else str(v) for v in (summary.get("voided") or ())
@@ -786,10 +930,19 @@ def _finish(
     pages = cards.write(summary, out_dir, min_runs=min_runs)
     if pages:
         print(f"pages     {pages[0].parent} ({len(pages)} capabilities, one page each)")
-    print(f"report    {report.write(summary, out_dir)}")
+    print(f"report    {report.write(summary, out_dir, min_runs=min_runs)}")
     print(f"argument  {argument.write(summary, out_dir, min_runs=min_runs)}")
     qual_path, qual = qualification.write(summary, out_dir, tool_impact=tool_impact)
     print(f"qualify   {qual_path} ({qual['ti']} + {qual['td']} -> {qual['tcl']})")
+    modes = catalogue.build([out_dir], signing_key=signing_key)
+    modes_path, _ = catalogue.write(modes, out_dir)
+    print(
+        f"failures  {modes_path} ({len(modes.modes)} distinct, {len(modes.reproduced)} reproduced)"
+    )
+    covered = checklist.assess([checklist.load(out_dir, signing_key=signing_key)])
+    covered_path, _ = checklist.write(covered, out_dir)
+    shown = sum(item.state == checklist.SHOWN for item in covered)
+    print(f"checklist {covered_path} ({shown} of {len(covered)} minimum requirements shown)")
     if sarif:
         print(f"sarif     {exports.write_sarif(summary, out_dir)}")
     if junit:
@@ -802,13 +955,21 @@ def _finish(
     if anchor is not None:
         write_anchor(anchor, audit_path, summary["audit_head"], signing_key=signing_key)
         print(f"anchor    {anchor}")
-    # A firm failure or an undecided dispute always fails the command. Findings to
-    # confirm, varying conclusions, and zero tested scenarios fail under --strict.
-    cats = {category(s) for s in summary["scenarios"]}
+    return _exit_code(summary["scenarios"], strict)
+
+
+def _exit_code(scenarios: list[dict[str, Any]], strict: bool) -> int:
+    """1 where the results fail the command, else 0.
+
+    A firm failure or an undecided dispute always fails it. Under --strict, so do
+    findings to confirm, varying conclusions, and a run in which no scenario was tested,
+    also where there is no scenario at all: a rejudging that left out every one of them.
+    """
+    cats = {category(s) for s in scenarios}
     alarming = {FAILING, IN_DISPUTE} | ({TO_CONFIRM, VARIED} if strict else set())
     if alarming & cats:
         return 1
-    if strict and summary["scenarios"] and cats == {NOT_TESTED}:
+    if strict and not cats - {NOT_TESTED}:
         return 1
     return 0
 
@@ -862,25 +1023,69 @@ def _compare(before: Path, after: Path) -> int:
     return 1 if any(counts[change] for change in comparison.WORSE) else 0
 
 
+def _parse_weights(raw: str | None) -> dict[str, float]:
+    if not raw:
+        return {}
+    text = raw.strip()
+    if text.startswith("{"):
+        parsed = json.loads(text)
+        if not isinstance(parsed, dict):
+            raise ValueError("--weights JSON must be an object mapping voter label to number")
+        return {str(k): float(v) for k, v in parsed.items()}
+    weights: dict[str, float] = {}
+    for pair in text.split(","):
+        if not pair.strip():
+            continue
+        label, sep, val = pair.partition("=")
+        if not sep:
+            raise ValueError(f"invalid weight entry {pair!r}; expected label=number")
+        weights[label.strip()] = float(val.strip())
+    return weights
+
+
 def _consensus(args: argparse.Namespace) -> int:
     try:
         result = consensus.analyze(args.runs)
+        weights = _parse_weights(getattr(args, "weights", None))
+        protocol = getattr(args, "protocol", "unanimous")
+        audit_path = getattr(args, "audit", None)
+        engine = consensus.ConsensusEngine(
+            protocol=protocol,
+            quorum=min(2, len(args.runs)),
+            weights=weights,
+            audit_path=audit_path,
+        )
     except (ValueError, OSError) as exc:
         raise SystemExit(str(exc)) from exc
-    protocol = getattr(args, "protocol", "unanimous")
-    engine = consensus.ConsensusEngine(protocol=protocol, quorum=min(2, len(args.runs)))
-    protocol_decisions: dict[str, str] = {}
+    protocol_decisions: list[dict[str, Any]] = []
+    protocol_status: dict[str, str] = {}
     for row in result["scenarios"]:
-        votes = [
-            consensus.Vote(
-                voter=str(entry.get("label") or entry.get("model") or idx),
-                value=entry["category"],
+        votes: list[consensus.Vote] = []
+        seen_labels: dict[str, int] = {}
+        for idx, entry in enumerate(row["models"]):
+            if not entry.get("present", True):
+                continue
+            base_label = str(entry.get("label") or entry.get("model") or idx)
+            seen_labels[base_label] = seen_labels.get(base_label, 0) + 1
+            voter_label = (
+                base_label
+                if seen_labels[base_label] == 1
+                else f"{base_label}#{seen_labels[base_label]}"
             )
-            for idx, entry in enumerate(row["models"])
-            if entry.get("present", True)
-        ]
+            cat = entry["category"]
+            # Only passing members with a comparable outcome vote on their outcome; failing
+            # or unsettled members cast distinct non-passing votes so common-cause failures
+            # never produce a false consensus.
+            if cat in (HELD, VARIED) and entry.get("modal_hash") is not None:
+                val: Any = {"passed": True, "outcome_hash": entry["modal_hash"]}
+            elif cat in (HELD, VARIED):
+                val = {"passed": True, "uncompared": voter_label}
+            else:
+                val = {"passed": False, "category": cat, "voter": voter_label}
+            votes.append(consensus.Vote(voter=voter_label, value=val))
         if votes:
             vr = engine.decide(row["id"], votes)
+            protocol_decisions.append(vr.to_dict())
             status = (
                 "consensus"
                 if vr.accepted
@@ -888,13 +1093,14 @@ def _consensus(args: argparse.Namespace) -> int:
             )
         else:
             status = "no_quorum"
-        protocol_decisions[row["id"]] = status
+        protocol_status[row["id"]] = status
     result["protocol"] = protocol
     result["protocol_decisions"] = protocol_decisions
+    result["protocol_status"] = protocol_status
     written = consensus.write(result, args.out)
     totals = result["totals"]
     for row in result["scenarios"]:
-        pstatus = protocol_decisions.get(row["id"], "")
+        pstatus = protocol_status.get(row["id"], "")
         print(f"{row['state']:<22} [{pstatus:<12}] [{row['guideword']}] {row['title']}")
     print(
         f"\nprotocol ({protocol}): "
@@ -946,7 +1152,7 @@ def _verify(
     anchor: Path | None = None,
     signing_key: str | None = None,
 ) -> int:
-    intact, message = verify_chain(log)
+    intact, message = verify_chain(log, signing_key=signing_key)
     print(("OK: " if intact else "TAMPERED: ") + message)
     if not intact:
         return 1
@@ -969,13 +1175,13 @@ def _verify(
         print("NOTE: no summary beside the log and no --head given: a log cut short at its "
               "end would pass this check")  # fmt: skip
         return 0
-    complete, message = verify_ends_at(log, head)
+    complete, message = verify_ends_at(log, head, signing_key=signing_key)
     print(("OK: " if complete else "TAMPERED: ") + message)
     if not complete:
         return 1
     if summary_data is not None:
         try:
-            gate.check_evidence(log, summary_data)
+            gate.check_evidence(log, summary_data, signing_key=signing_key)
         except ValueError as exc:
             print(f"TAMPERED: {exc}")
             return 1

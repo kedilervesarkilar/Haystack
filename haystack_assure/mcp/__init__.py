@@ -13,6 +13,9 @@ def proxy_command(
     plan: Path | str | None = None,
     *,
     python_exe: str | None = None,
+    tenant: str | None = None,
+    agent_id: str | None = None,
+    agent_role: str | None = None,
 ) -> list[str]:
     """The command line that runs the MCP server `server` behind the fault-injecting proxy.
 
@@ -21,4 +24,10 @@ def proxy_command(
     options = ["--trace", str(trace)]
     if plan is not None:
         options += ["--plan", str(plan)]
+    if tenant is not None:
+        options += ["--tenant", tenant]
+    if agent_id is not None:
+        options += ["--agent-id", agent_id]
+    if agent_role is not None:
+        options += ["--agent-role", agent_role]
     return [python_exe or sys.executable, "-m", f"{__name__}.proxy", *options, "--", *server]

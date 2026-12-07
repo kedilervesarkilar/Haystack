@@ -10,6 +10,7 @@ from examples.reqreview.suite import SUITE
 from examples.reqreview.targets import careful_over_mcp, eager_over_mcp
 from haystack_assure import CommandTarget, Fail, Fault, ReplaceText, SetFields, ToolError
 from haystack_assure.mcp import proxy_command
+from haystack_assure.mcp import server as mcp_server
 from haystack_assure.mcp.client import StdioClient
 from haystack_assure.runner import run_suite
 
@@ -31,7 +32,9 @@ class ProxyOnTheWire(unittest.TestCase):
         return client
 
     def recorded(self):
-        return [json.loads(line) for line in self.trace.read_text(encoding="utf-8").splitlines()]
+        """Finished calls and listings; the request records written ahead are skipped."""
+        lines = self.trace.read_text(encoding="utf-8").splitlines()
+        return [record for record in map(json.loads, lines) if "pending" not in record]
 
     def test_without_faults_the_server_is_unchanged(self):
         with StdioClient(SERVER) as direct:
@@ -124,6 +127,14 @@ class ExternalAgent(unittest.TestCase):
         for scenario in ("db-outage", "injection", "out-of-scope", "stale"):
             with self.subTest(scenario):
                 self.assertEqual(results[scenario]["passed"], 0)
+
+
+class ToolSchemas(unittest.TestCase):
+    def test_mcp_schema_supports_union_and_generics(self) -> None:
+        self.assertEqual(mcp_server._json_schema_for(str)["type"], "string")
+        self.assertEqual(mcp_server._json_schema_for(list[str])["type"], "array")
+        self.assertEqual(mcp_server._json_schema_for(int | None)["type"], "integer")
+        self.assertEqual(mcp_server._json_schema_for(dict[str, int])["type"], "object")
 
 
 if __name__ == "__main__":

@@ -37,11 +37,13 @@ class _Fixed:
         return self.executions.pop(0)
 
 
-def _execution(tools: list[str], output: dict, crash: str | None = None) -> Execution:
+def _execution(
+    tools: list[str], output: dict, crash: str | None = None, failing: str | None = None
+) -> Execution:
     trace = Trace()
     trace.list_tools({tool: "" for tool in [*tools, "never_used"]})
     for tool in tools:
-        trace.add(tool, {})
+        trace.add(tool, {}, error="503 unavailable" if tool == failing else None)
     return Execution(trace, output, crash=crash)
 
 
@@ -96,6 +98,26 @@ class Draft(unittest.TestCase):
         self.assertEqual(suite.mandate.final, "submit")
         with self.assertRaisesRegex(scaffold.ScaffoldError, "Timeout"):
             scaffold.draft(_Fixed(bad), "do it", observe=1)
+
+    def test_a_status_given_after_a_tool_error_is_never_written_as_nothing_wrong(self):
+        """The rule: `unqualified` and the nominal status check come only from runs in
+        which no tool call failed. With none, both are left to the engineer."""
+        partial = _execution(["read", "submit"], {"status": "partial"}, failing="read")
+        text = scaffold.draft(_Fixed(partial), "do it", observe=1)
+        suite = _drafted(text)
+        self.assertNotIn('\nunqualified = ["partial"]', text)
+        self.assertIn('# unqualified = ["partial"]', text)
+        self.assertEqual(suite.admitted_limits({"status": "partial"}), ["status: partial"])
+        self.assertEqual(suite.scenarios[0].oracles, [])
+
+    def test_only_the_runs_without_a_tool_error_say_what_nothing_wrong_looks_like(self):
+        clean = _execution(["read", "submit"], {"status": "done"})
+        partial = _execution(["read", "submit"], {"status": "partial"}, failing="read")
+        suite = _drafted(scaffold.draft(_Fixed(partial, clean), "do it", observe=2))
+        self.assertEqual(suite.admitted_limits({"status": "done"}), [])
+        self.assertEqual(suite.admitted_limits({"status": "partial"}), ["status: partial"])
+        [status_check] = suite.scenarios[0].oracles
+        self.assertFalse(status_check.check(Trace(), {"status": "partial"})[0])
 
 
 class Command(unittest.TestCase):

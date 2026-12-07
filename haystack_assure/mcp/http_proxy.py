@@ -10,6 +10,11 @@ a server by hand:
 
     python -m haystack_assure.mcp.http_proxy --trace trace.jsonl [--plan plan.json] URL
 
+A notification the proxy itself has to send, `notifications/tools/list_changed`, goes to
+the agent the way the transport allows: in the stream of events that answers its request,
+the proxy turning a plain JSON answer into such a stream when the agent accepts one, and
+otherwise at the start of the next stream of events the agent opens.
+
 Credentials an agent sends are passed on to the server and are never stored. The older
 transport with separate endpoints for sending and receiving (HTTP+SSE, protocol revision
 2024-11-05) is not handled.
@@ -18,31 +23,51 @@ transport with separate endpoints for sending and receiving (HTTP+SSE, protocol 
 from __future__ import annotations
 
 import argparse
+import gzip
+import ipaddress
 import json
+import posixpath
 import threading
 import urllib.error
 import urllib.request
+import zlib
 from collections.abc import Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from ..refusal import refuse
+from ..tenant import TenantGuard
 from . import wire
 from .intercept import Interceptor, Pending, is_response, load_plan
 
 UNREACHABLE = "the tool server could not be reached"
-_NEVER_ANSWERED = "the tool server gave no answer before the run ended"
+_MAX_BODY_BYTES = 16 * 1024 * 1024
 _NOT_FORWARDED = {
     "host",
     "content-length",
+    "content-encoding",
     "transfer-encoding",
     "accept-encoding",
     "connection",
 }
 _NOT_RETURNED = {"content-length", "transfer-encoding", "connection", "content-encoding"}
 _SESSION = "Mcp-Session-Id"
+
+
+class _DaemonThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+
+class _PayloadTooLarge(ValueError):
+    pass
+
+
+def _id_key(request_id: Any) -> tuple[str, Any]:
+    if isinstance(request_id, (str, int, float, bool)) or request_id is None:
+        return (type(request_id).__name__, request_id)
+    return ("json", json.dumps(request_id, sort_keys=True, default=str))
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -57,45 +82,140 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirect())
 
 
-def _read_request_body(handler: BaseHTTPRequestHandler) -> bytes:
+def _read_request_body(handler: BaseHTTPRequestHandler, max_bytes: int = _MAX_BODY_BYTES) -> bytes:
     """Read an HTTP request body whether framed by Content-Length or chunked encoding."""
     if "chunked" in (handler.headers.get("Transfer-Encoding") or "").lower():
         chunks = bytearray()
         while True:
-            header = handler.rfile.readline()
+            header = handler.rfile.readline(4096)
             if not header:
                 break
             size_hex = header.split(b";", 1)[0].strip()
             try:
                 size = int(size_hex, 16)
-            except ValueError:
-                break
+            except ValueError as exc:
+                raise ValueError("invalid chunk size") from exc
+            if size < 0:
+                raise ValueError("negative chunk size")
             if size == 0:
-                while handler.rfile.readline() not in (b"", b"\r\n", b"\n"):
+                while handler.rfile.readline(4096) not in (b"", b"\r\n", b"\n"):
                     pass
                 break
-            chunks += handler.rfile.read(size)
-            handler.rfile.readline()  # trailing CRLF
+            if len(chunks) + size > max_bytes:
+                raise _PayloadTooLarge("request body exceeds maximum size")
+            chunk = handler.rfile.read(size)
+            chunks += chunk
+            handler.rfile.readline(4096)  # trailing CRLF
         return bytes(chunks)
-    return handler.rfile.read(int(handler.headers.get("Content-Length") or 0))
+    raw_len = handler.headers.get("Content-Length")
+    if raw_len is None:
+        return b""
+    try:
+        length = int(raw_len.strip())
+    except ValueError as exc:
+        raise ValueError("invalid Content-Length") from exc
+    if length < 0:
+        raise ValueError("negative Content-Length")
+    if length > max_bytes:
+        raise _PayloadTooLarge("request body exceeds maximum size")
+    return handler.rfile.read(length)
 
 
-_METADATA_HOSTS = frozenset({"169.254.169.254", "metadata.google.internal", "fd00:ec2::254"})
+def _decode_content_encoding(body: bytes, encoding: str) -> bytes:
+    """Decompress supported Content-Encoding with a strict output size cap."""
+    enc = encoding.strip().lower()
+    if not enc or enc == "identity":
+        return body
+    if enc == "gzip":
+        try:
+            with gzip.GzipFile(fileobj=_BytesView(body)) as gz:
+                out = gz.read(_MAX_BODY_BYTES + 1)
+        except (OSError, EOFError, zlib.error) as exc:
+            raise ValueError("malformed gzip body") from exc
+        if len(out) > _MAX_BODY_BYTES:
+            raise _PayloadTooLarge("decompressed body exceeds maximum size")
+        return out
+    raise LookupError(f"unsupported Content-Encoding: {encoding!r}")
+
+
+class _BytesView:
+    """Minimal read-only BytesIO adapter avoiding extra imports."""
+
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+        self._pos = 0
+
+    def read(self, n: int = -1) -> bytes:
+        if n < 0:
+            chunk = self._data[self._pos :]
+            self._pos = len(self._data)
+            return chunk
+        chunk = self._data[self._pos : self._pos + n]
+        self._pos += len(chunk)
+        return chunk
+
+
+_METADATA_HOSTS = frozenset(
+    {
+        "169.254.169.254",
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata",
+        "fd00:ec2::254",
+        "100.100.100.200",
+    }
+)
+_BLOCKED_NETWORKS = (
+    ipaddress.ip_network("169.254.0.0/16"),  # AWS/GCP/Azure/ECS link-local metadata
+    ipaddress.ip_network("fe80::/10"),  # IPv6 link-local
+    ipaddress.ip_network("fd00:ec2::/32"),  # AWS IPv6 IMDS
+    ipaddress.ip_network("100.100.100.200/32"),  # Alibaba Cloud metadata
+)
+
+
+def _parse_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    # Handle integer / hex / octal single-number IPv4 representations (e.g. 2852039166).
+    try:
+        numeric = int(host, 0)
+        if 0 <= numeric <= 0xFFFFFFFF:
+            return ipaddress.IPv4Address(numeric)
+    except ValueError:
+        pass
+    return None
+
+
+def _is_blocked_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    candidates = [addr]
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        candidates.append(addr.ipv4_mapped)
+    return any(
+        candidate.version == net.version and candidate in net
+        for candidate in candidates
+        for net in _BLOCKED_NETWORKS
+    )
 
 
 def _validate_upstream(url: str) -> Any:
     """Validate that an upstream proxy URL uses http/https and is not a cloud metadata endpoint."""
     address = urlsplit(url)
-    host = (address.hostname or "").lower()
+    host = (address.hostname or "").rstrip(".").lower()
     if address.scheme not in ("http", "https") or not host:
         raise ValueError(f"upstream URL must use http:// or https:// with a host, got {url!r}")
     if host in _METADATA_HOSTS:
         raise ValueError(f"refusing cloud metadata endpoint as upstream: {url!r}")
+    parsed = _parse_ip(host)
+    if parsed is not None and _is_blocked_ip(parsed):
+        raise ValueError(f"refusing cloud metadata or link-local endpoint as upstream: {url!r}")
     return address
 
 
-def _safe_upstream_url(origin: str, path: str) -> str | None:
-    """Join `origin` and `path` only if the resulting URL stays strictly on `origin`."""
+def _safe_upstream_url(origin: str, path: str, base_path: str = "") -> str | None:
+    """Join `origin` and `path` only if the resulting URL stays strictly on `origin`
+    and within `base_path`."""
     if not path.startswith("/") or path.startswith("//"):
         return None
     target = origin + path
@@ -103,6 +223,12 @@ def _safe_upstream_url(origin: str, path: str) -> str | None:
     tgt_parts = urlsplit(target)
     if (tgt_parts.scheme, tgt_parts.netloc) != (orig_parts.scheme, orig_parts.netloc):
         return None
+    if base_path and base_path != "/":
+        base_norm = posixpath.normpath(base_path)
+        decoded_path = unquote(tgt_parts.path or "/")
+        tgt_norm = posixpath.normpath(decoded_path)
+        if tgt_norm != base_norm and not tgt_norm.startswith(base_norm + "/"):
+            return None
     return target
 
 
@@ -119,6 +245,7 @@ class HttpProxy:
     ) -> None:
         address = _validate_upstream(upstream)
         self._origin = f"{address.scheme}://{address.netloc}"
+        self._base_path = address.path or ""
         self._path = address.path + (f"?{address.query}" if address.query else "")
         self._bind_host = bind_host
         self._advertise_host = advertise_host or (
@@ -127,8 +254,10 @@ class HttpProxy:
         self._prefix = f"/{path_token}" if path_token else ""
         self._interceptor = interceptor
         self._timeout = timeout
-        self._pending: dict[tuple[str, Any], Pending] = {}  # by session and request id
+        self._pending: dict[tuple[str, tuple[str, Any]], Pending] = {}
         self._open: set[Any] = set()  # answers of the server still being relayed
+        # Notifications of the proxy's own that wait, by session, for a stream to go in.
+        self._queued: dict[str, list[dict[str, Any]]] = {}
         self._lock = threading.Lock()
         self._server: ThreadingHTTPServer | None = None
 
@@ -148,7 +277,7 @@ class HttpProxy:
             def log_message(self, *args: Any) -> None:
                 pass  # the trace is the record; the console stays quiet
 
-        self._server = ThreadingHTTPServer((self._bind_host, port), Handler)
+        self._server = _DaemonThreadingHTTPServer((self._bind_host, port), Handler)
         threading.Thread(target=self._server.serve_forever, daemon=True).start()
         return (
             f"http://{self._advertise_host}:{self._server.server_address[1]}"
@@ -162,12 +291,12 @@ class HttpProxy:
             self._server.server_close()
             self._server = None
         with self._lock:
-            waiting, self._pending = self._pending, {}
+            self._pending = {}
             still_open, self._open = self._open, set()
         for response in still_open:
             response.close()
-        for pending in waiting.values():
-            self._interceptor.unanswered(pending, _NEVER_ANSWERED)
+        # Every call still open, one held up by a delay included, is recorded unanswered.
+        self._interceptor.abandon()
 
     def _strip_prefix(self, handler: BaseHTTPRequestHandler) -> str | None:
         path = handler.path
@@ -175,6 +304,8 @@ class HttpProxy:
             return path
         if path == self._prefix:
             return "/"
+        if path.startswith(self._prefix + "?"):
+            return "/" + path[len(self._prefix) :]
         if path.startswith(self._prefix + "/"):
             return path[len(self._prefix) :]
         refuse(handler)  # before anything of the request is read
@@ -184,32 +315,50 @@ class HttpProxy:
         upstream_path = self._strip_prefix(handler)
         if upstream_path is None:
             return
-        if _safe_upstream_url(self._origin, upstream_path) is None:
+        if _safe_upstream_url(self._origin, upstream_path, self._base_path) is None:
             refuse(handler)
             return
-        body = _read_request_body(handler)
+        try:
+            body = _read_request_body(handler)
+            body = _decode_content_encoding(body, handler.headers.get("Content-Encoding") or "")
+        except _PayloadTooLarge:
+            handler.send_error(413, "request entity too large")
+            return
+        except LookupError as exc:
+            handler.send_error(415, str(exc))
+            return
+        except ValueError as exc:
+            handler.send_error(400, str(exc))
+            return
         session = handler.headers.get(_SESSION) or ""
         try:
             sent = json.loads(body)
         except ValueError:
             sent = None
         batch = isinstance(sent, list)
-        answers, forwarded, rewritten = [], [], False
+        answers, forwarded, rewritten, dropped = [], [], False, False
         for message in sent if batch else [sent]:
             answer, pending = self._interceptor.request(message)
             if answer is not None:
                 answers.append(answer)
                 continue
+            if pending is not None and pending.blocked:
+                dropped = True
+                continue
             if pending is not None:
-                with self._lock:
-                    self._pending[session, message["id"]] = pending
+                if isinstance(message, dict) and "id" in message:
+                    with self._lock:
+                        self._pending[session, _id_key(message["id"])] = pending
                 if pending.rewritten is not None:
                     message, rewritten = pending.rewritten, True
             forwarded.append(message)
         if not forwarded:
+            if not answers and dropped:
+                _send(handler, 202, {}, b"")
+                return
             _send_json(handler, answers if batch else (answers[0] if answers else {}))
             return
-        if answers or rewritten:  # the server gets what is left, as it is to see it
+        if answers or rewritten or dropped:  # the server gets what is left, as it is to see it
             encoded = json.dumps(forwarded if batch else forwarded[0])
             body = encoded.encode("utf-8", errors="replace")
         self._forward(handler, body, forwarded, answers, batch)
@@ -223,12 +372,13 @@ class HttpProxy:
         upstream_path = self._strip_prefix(handler)
         if upstream_path is None:
             return
-        target_url = _safe_upstream_url(self._origin, upstream_path)
+        target_url = _safe_upstream_url(self._origin, upstream_path, self._base_path)
         if target_url is None:
             refuse(handler)
             return
         session = handler.headers.get(_SESSION) or ""
         headers = {k: v for k, v in handler.headers.items() if k.lower() not in _NOT_FORWARDED}
+        headers["Accept-Encoding"] = "identity"
         request = urllib.request.Request(
             target_url, data=body, headers=headers, method=handler.command
         )
@@ -249,8 +399,9 @@ class HttpProxy:
                 for message in forwarded
                 if isinstance(message, dict) and "id" in message
             ]
-            if lost:
-                _send_json(handler, lost + answers if batch else lost[0])
+            combined = lost + answers
+            if combined:
+                _send_json(handler, combined if batch else combined[0])
             else:
                 handler.send_error(502, UNREACHABLE)
             return
@@ -282,12 +433,19 @@ class HttpProxy:
         else:
             messages = received if isinstance(received, list) else [received]
         completed = []
-        changed = False
+        notes: list[dict[str, Any]] = []
         for message in messages:
             item, notification = self._complete_with_note(session, message)
             completed.append(item)
             if notification is not None:
-                changed = True
+                notes.append(notification)
+        # An answer the client takes as a stream of events can carry notifications, the
+        # ones held back from an earlier answer it took as plain JSON first.
+        streamable = _accepts_events(handler) and response.status in (200, 202)
+        if streamable and (completed or answers):
+            with self._lock:
+                notes = self._queued.pop(session, []) + notes
+        changed = bool(notes)
         if completed == messages and not answers and not changed:
             _send(handler, response.status, response.headers, raw)  # nothing was changed
             return
@@ -295,9 +453,23 @@ class HttpProxy:
         status = 200 if response.status == 202 and completed else response.status
         headers = dict(response.headers)
         if status != response.status:
-            headers["Content-Type"] = "application/json"
+            _set_header(headers, "Content-Type", "application/json")
         if changed:
+            # Not a part of MCP; a hint for a reader of the exchange, beside the real thing.
             headers["X-Haystack-Tools-Changed"] = "true"
+            if streamable and completed and status == 200:
+                # A server may answer a request with a stream of events, notifications
+                # first. That is how the agent is told here.
+                _set_header(headers, "Content-Type", "text/event-stream")
+                _start(handler, status, headers)
+                for note in notes:
+                    handler.wfile.write(wire.event(note))
+                answer = completed if batch else completed[0]
+                handler.wfile.write(wire.event(answer))
+                handler.wfile.flush()
+                return
+            with self._lock:
+                self._queued.setdefault(session, []).extend(notes)
         if completed == messages and not answers:
             _send(handler, status, headers, raw)
             return
@@ -310,9 +482,32 @@ class HttpProxy:
     ) -> None:  # fmt: skip
         """Pass a stream of events on as each arrives, completing the answers in it."""
         _start(handler, response.status, response.headers)
+        with self._lock:
+            waiting = self._queued.pop(session, [])
+        for note in waiting:
+            handler.wfile.write(wire.event(note))
         for answer in answers:
             handler.wfile.write(wire.event(answer))
         for lines, message in wire.read_events(response):
+            if isinstance(message, list):
+                replied = []
+                notes = []
+                changed_batch = False
+                for item in message:
+                    comp, note = self._complete_with_note(session, item)
+                    if comp is not item:
+                        changed_batch = True
+                    replied.append(comp)
+                    if note is not None:
+                        notes.append(note)
+                for note in notes:
+                    handler.wfile.write(wire.event(note))
+                if not changed_batch:
+                    handler.wfile.write(b"".join(lines) + b"\n")
+                else:
+                    handler.wfile.write(wire.event(replied, lines))
+                handler.wfile.flush()
+                continue
             completed, notification = self._complete_with_note(session, message)
             if notification is not None:
                 handler.wfile.write(wire.event(notification))
@@ -339,7 +534,17 @@ class HttpProxy:
         if not isinstance(message, dict) or "id" not in message:
             return None
         with self._lock:
-            return self._pending.pop((session, message["id"]), None)
+            return self._pending.pop((session, _id_key(message["id"])), None)
+
+
+def _set_header(headers: dict[str, Any], name: str, value: str) -> None:
+    for key in [key for key in headers if key.lower() == name.lower()]:
+        del headers[key]
+    headers[name] = value
+
+
+def _accepts_events(handler: BaseHTTPRequestHandler) -> bool:
+    return "text/event-stream" in (handler.headers.get("Accept") or "").lower()
 
 
 def _send_json(handler: BaseHTTPRequestHandler, payload: Any) -> None:
@@ -374,9 +579,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--trace", type=Path, required=True, help="JSONL file to record calls to")
     parser.add_argument("--plan", type=Path, help="JSON file listing the faults to inject")
     parser.add_argument("--port", type=int, default=0, help="local port (default: any free one)")
+    parser.add_argument("--tenant", default=None, help="Enforce tenant isolation for this tenant")
+    parser.add_argument("--agent-id", default=None, help="Stamp agent_id on every trace event")
+    parser.add_argument("--agent-role", default=None, help="Stamp agent_role on every trace event")
     args = parser.parse_args(argv)
 
-    proxy = HttpProxy(args.upstream, Interceptor(load_plan(args.plan), args.trace))
+    tenant = TenantGuard(args.tenant, strict_untagged=True) if args.tenant else None
+    interceptor = Interceptor(
+        load_plan(args.plan),
+        args.trace,
+        tenant=tenant,
+        agent_id=args.agent_id,
+        agent_role=args.agent_role,
+    )
+    proxy = HttpProxy(args.upstream, interceptor)
     print(f"give the agent this address in place of the server's: {proxy.start(args.port)}")
     try:
         threading.Event().wait()

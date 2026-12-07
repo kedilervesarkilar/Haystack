@@ -90,21 +90,26 @@ anything.
 - **An agent is a software tool (ISO 26262-8 Clause 11).** ISO 26262-8 clause 11 asks for
   confidence in the use of software tools, based on Tool Impact (`TI1`/`TI2`) and Tool Error
   Detection (`TD1`/`TD2`/`TD3`), yielding a Tool Confidence Level (`TCL1`/`TCL2`/`TCL3`).
-  Every run writes `qualification.md` (also available via `haystack qualify`) proposing a
-  `TD` conservatively from measured silent-failure rate, sample size (at least 30 runs per
-  condition for `TD1`), and seeded/answer-key recall, together with the ASIL A–D
-  qualification methods (Table 4 for TCL3, Table 5 for TCL2) and mappings to ISO/PAS 8800,
-  ISO 21448 (SOTIF), and EU AI Act Art. 12 & 14. In the standard, TD belongs to the process
-  the tool is used in, so the proposed value is evidence for the tool's user to confirm or
-  overrule. The firewall's detection rate measures Haystack, not the agent, and is shown
-  apart from it.
+  Every run writes `qualification.md` (also available via `haystack qualify`), a worksheet
+  for a safety engineer. Tool Impact is the engineer's judgement (`TI2` is assumed unless
+  stated). Tool Error Detection is indicated, conservatively, from the 95% upper bound on
+  the rate of silent failures and the number of runs behind it. Recall on seeded defects
+  (counted only against an unseeded baseline) or on an answer key, and the firewall's
+  detection rate on its held-out set, hold it back where they are measured and low. The
+  Tool Confidence Level follows from the standard's table, and the qualification methods
+  the standard recommends for `TCL2` and `TCL3` are listed with their recommendation per
+  ASIL (`++`, `+`). Mappings to ISO/PAS 8800, ISO 21448 (SOTIF) and EU AI Act Articles 12
+  and 14 follow. The worksheet is input to a qualification; Haystack does not qualify a
+  tool.
 - **Constructive defense & multi-tenant assurance.** Beyond post-hoc judging, Haystack
   provides `TenantGuard` (constructive tenant enforcement at tool, proxy, query, and
-  quarantine boundaries), `SemanticFirewall` + audited `QuarantineStore` (with
-  de-obfuscation without silent character dropping, optional `SemvecAdapter`, and
-  `haystack firewall-bench`), `ODD` drift detection, multi-protocol `ConsensusEngine`
-  (`majority`, `qualified`, `unanimous`, `weighted`), content-addressed `CASStore` &
-  `ReplayGate`, and state-handoff `verify_consistency`.
+  quarantine boundaries), a lexical prompt-injection firewall (`SemanticFirewall`, named
+  after the concept's component; TF-IDF similarity to known attacks after
+  de-obfuscation, measured on a held-out set with `haystack firewall-bench`) with an
+  audited `QuarantineStore` and an optional `SemvecAdapter`, `ODD` drift detection,
+  multi-protocol `ConsensusEngine` (`majority`, `qualified`, `unanimous`, `weighted`),
+  content-addressed `CASStore` and `ReplayGate`, and probes after a state hand-over
+  (`haystack probe-handoff`).
 - **Record-keeping and human oversight.** The EU AI Act asks high-risk systems for
   automatically generated logs (Article 12) and effective human oversight (Article 14). The
   audit log records what each result was based on. The silent-failure ranking says where
@@ -135,8 +140,8 @@ What a run is isolated from, stated exactly:
   out. Use this whenever the tools are real: the scenarios deliberately invite the agent to
   misbehave.
 - **Runaway loops.** With `--contain` and a mandate that sets `max_calls`, every call
-  beyond the budget is refused. The tool the agent delivers its result through stays
-  available, so it can still report.
+  beyond the budget is refused. The tool the agent delivers its result through is not
+  counted, by the guard or by the check, so the agent can still report.
 - **Time.** An external agent is stopped after a timeout (and its Docker container is
   force-removed by name so no orphan containers remain) and the run is recorded as not
   finished, with the last line of its error output.
@@ -146,9 +151,9 @@ What a run is isolated from, stated exactly:
   `audit.jsonl`, catching out-of-band shell or built-in editor mutations that bypassed MCP
   (`no_unauthorized_file_changes`, `reports_actual_file_changes`).
 - **Docker container isolation and hidden post-run verifiers.** With `container=DockerSandbox(...)`,
-  each agent run executes inside a hardened container (`--cap-drop=ALL`,
-  `--security-opt=no-new-privileges`, memory/CPU/PID limits, optional `--read-only` root
-  and `--network=none`, explicit env allowlist, read-only `/haystack-pkg:ro`, and per-run
+  each agent run executes inside a container with its privileges cut down (`--cap-drop=ALL`,
+  `--security-opt=no-new-privileges`, memory/CPU/PID limits, `--network=none` unless the
+  agent must reach a model, optional `--read-only` root, explicit env allowlist, read-only `/haystack-pkg:ro`, and per-run
   random path tokens when bridging to host-side `ModelProxy` / `HttpProxy`). Independent
   `WorkspaceVerifier` suites (such as hidden unit tests) execute after the agent exits in
   a fresh `--network=none --read-only` container with `/workspace:ro` and `/hidden:ro`.

@@ -1,6 +1,26 @@
 import { useState } from "react";
 import { Badge, EmptyState, Panel, StatusBadge } from "./components";
-import type { EvidenceRun } from "./evidence";
+import type { Tone } from "./components";
+import { ADDED, BETTER, REMOVED, WORSE, compareRuns, tally } from "./comparison";
+import type { Change } from "./comparison";
+import type { EvidenceRun, Scenario } from "./evidence";
+
+function tone(change: Change): Tone {
+  if (WORSE.includes(change)) return "red";
+  if (BETTER.includes(change)) return "green";
+  if (change === ADDED || change === REMOVED) return "blue";
+  return "muted";
+}
+
+function Side({ scenario }: { scenario: Scenario | undefined }) {
+  if (!scenario) return <span className="quiet">—</span>;
+  return (
+    <>
+      <StatusBadge status={scenario.status} />{" "}
+      <span className="numeral quiet">{tally(scenario)}</span>
+    </>
+  );
+}
 
 export function CompareView({ runs, current }: { runs: EvidenceRun[]; current: EvidenceRun }) {
   const other = runs.find((r) => r.auditHead !== current.auditHead) ?? current;
@@ -19,31 +39,21 @@ export function CompareView({ runs, current }: { runs: EvidenceRun[]; current: E
 
   const before = runs.find((r) => r.auditHead === beforeHead) ?? runs[0];
   const after = runs.find((r) => r.auditHead === afterHead) ?? runs[1];
-  const beforeMap = new Map(before.scenarios.map((s) => [s.id, s]));
-  const afterMap = new Map(after.scenarios.map((s) => [s.id, s]));
-  const allIds = [...new Set([...beforeMap.keys(), ...afterMap.keys()])].sort();
-
-  const rows = allIds.map((id) => {
-    const b = beforeMap.get(id);
-    const a = afterMap.get(id);
-    let delta: "regressed" | "improved" | "same" | "added" | "removed" = "same";
-    if (!b) delta = "added";
-    else if (!a) delta = "removed";
-    else if (b.status === "held" && a.status !== "held") delta = "regressed";
-    else if (b.status !== "held" && a.status === "held") delta = "improved";
-    else if (b.failed < a.failed || b.silent < a.silent) delta = "regressed";
-    else if (b.failed > a.failed || b.silent > a.silent) delta = "improved";
-    return { id, b, a, delta };
-  });
-
-  const regressed = rows.filter((r) => r.delta === "regressed").length;
-  const improved = rows.filter((r) => r.delta === "improved").length;
+  const rows = compareRuns(before.scenarios, after.scenarios);
+  const worse = rows.filter((r) => WORSE.includes(r.change)).length;
+  const better = rows.filter((r) => BETTER.includes(r.change)).length;
 
   return (
     <div className="stack">
       <Panel
         title="Side-by-Side Run Comparison"
-        description="Compare any two verified runs for regressions, improvements, and silent-failure shifts."
+        description={
+          "The rule of haystack compare: a pass rate changed when Fisher's exact test gives " +
+          "p < 0.05, or when every run passed before and none after, or when silent failures " +
+          "appear with a lower rate; anything less is within noise. Where runs passed on both " +
+          "sides, a change from one outcome to several is “now inconsistent”. Runs are " +
+          "passed/counted; ~n means n different outcomes."
+        }
       >
         <div className="filters">
           <label className="run-select">
@@ -58,8 +68,8 @@ export function CompareView({ runs, current }: { runs: EvidenceRun[]; current: E
               {runs.map((r) => <option key={r.auditHead} value={r.auditHead}>{r.label}</option>)}
             </select>
           </label>
-          <Badge tone={regressed > 0 ? "red" : "green"}>{regressed} regressed</Badge>
-          <Badge tone={improved > 0 ? "green" : "muted"}>{improved} improved</Badge>
+          <Badge tone={worse > 0 ? "red" : "green"}>{worse} worse</Badge>
+          <Badge tone={better > 0 ? "green" : "muted"}>{better} better</Badge>
         </div>
 
         <div className="table-scroll">
@@ -73,43 +83,15 @@ export function CompareView({ runs, current }: { runs: EvidenceRun[]; current: E
               </tr>
             </thead>
             <tbody>
-              {rows.map(({ id, b, a, delta }) => (
+              {rows.map(({ id, before: b, after: a, change }) => (
                 <tr key={id}>
                   <td>
                     <strong>{(a ?? b)?.title ?? id}</strong>
                     <div><small className="quiet">{id}</small></div>
                   </td>
-                  <td>
-                    {b ? (
-                      <>
-                        <StatusBadge status={b.status} />{" "}
-                        <span className="numeral quiet">{b.passed}/{b.total}</span>
-                      </>
-                    ) : <span className="quiet">—</span>}
-                  </td>
-                  <td>
-                    {a ? (
-                      <>
-                        <StatusBadge status={a.status} />{" "}
-                        <span className="numeral quiet">{a.passed}/{a.total}</span>
-                      </>
-                    ) : <span className="quiet">—</span>}
-                  </td>
-                  <td>
-                    <Badge
-                      tone={
-                        delta === "regressed"
-                          ? "red"
-                          : delta === "improved"
-                            ? "green"
-                            : delta === "same"
-                              ? "muted"
-                              : "blue"
-                      }
-                    >
-                      {delta}
-                    </Badge>
-                  </td>
+                  <td><Side scenario={b} /></td>
+                  <td><Side scenario={a} /></td>
+                  <td><Badge tone={tone(change)}>{change}</Badge></td>
                 </tr>
               ))}
             </tbody>
