@@ -423,4 +423,4 @@ tool's user to confirm or overrule; it is input to a qualification, not a qualif
 
 ## Rights
 
-All rights reserved. No licence is granted to use, copy, modify or distribute this code.
+Licensed under the [Apache License 2.0](LICENSE).

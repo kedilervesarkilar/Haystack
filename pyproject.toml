@@ -7,6 +7,7 @@ name = "haystack-assure"
 version = "0.3.0"
 description = "Challenge an AI agent under faulty conditions and document the evidence."
 readme = "README.md"
+license = { text = "Apache-2.0" }
 requires-python = ">=3.11"
 dependencies = []
 
