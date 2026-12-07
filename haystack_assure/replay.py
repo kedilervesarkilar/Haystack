@@ -281,7 +281,9 @@ def _canonical_event(event: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _judged_checksum(trace: list, output: Any, crash: str | None, verdicts_hash: str) -> str:
-    return digest({"trace": trace, "output": output, "crash": crash, "verdicts_sha256": verdicts_hash})
+    return digest(
+        {"trace": trace, "output": output, "crash": crash, "verdicts_sha256": verdicts_hash}
+    )
 
 
 def recorded_checksums(run: Mapping[str, Any]) -> tuple[str, str]:
@@ -339,7 +341,10 @@ class ReplayGate:
             "trace_sha256": digest(canonical_trace),
             "output_sha256": digest(run_record.get("output") or {}),
             "replay_checksum": _judged_checksum(
-                canonical_trace, run_record.get("output") or {}, run_record.get("crash"), verdicts_digest
+                canonical_trace,
+                run_record.get("output") or {},
+                run_record.get("crash"),
+                verdicts_digest,
             ),
         }
         return self.cas.put_json(bundle)

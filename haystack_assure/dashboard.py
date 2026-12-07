@@ -137,7 +137,9 @@ def _evidence(path: Path, *, trace_content: bool = False) -> tuple[dict[str, Any
         kept = [
             _from_log(
                 {
-                    **{k: s[k] for k in ("title", "guideword", "severity", "condition", "expected")},
+                    **{
+                        k: s[k] for k in ("title", "guideword", "severity", "condition", "expected")
+                    },
                     **headlines[s["id"]],
                     "oracles": s["oracles"],
                 },
