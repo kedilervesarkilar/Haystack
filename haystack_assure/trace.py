@@ -76,6 +76,8 @@ class Trace:
         self.listings: list[dict[str, Any]] = []
         # File-change evidence and independent verifier results captured on the workspace.
         self.workspace_diff: dict[str, Any] | None = None
+        # Wall-clock duration of the whole run, set by the runner before the run is judged.
+        self.elapsed_ms: float | None = None
 
     def add(
         self,
@@ -220,6 +222,29 @@ class Trace:
             trace.list_tools(tools, faults)
         trace.workspace_diff = workspace_diff
         return trace
+
+
+def merge_in_order(first: Iterable[Event], second: Iterable[Event]) -> list[Event]:
+    """Two lists of calls as one, in the order they happened, numbered again from 0.
+
+    Calls are ordered by timestamp. A call with no timestamp keeps its place after the
+    call before it in its own list, and ties keep `first` before `second`, so two lists
+    that are each in order stay in order.
+    """
+    tagged: list[tuple[str, int, int, Event]] = []
+    for rank, events in enumerate((first, second)):
+        last = ""
+        for position, event in enumerate(events):
+            stamp = event.timestamp or last
+            last = stamp
+            tagged.append((stamp, rank, position, event))
+    tagged.sort(key=lambda item: (item[0], item[1], item[2]))
+    merged = []
+    for seq, (_, _, _, event) in enumerate(tagged):
+        moved = copy.copy(event)
+        moved.seq = seq
+        merged.append(moved)
+    return merged
 
 
 _ = asdict  # keep import compatibility if referenced externally

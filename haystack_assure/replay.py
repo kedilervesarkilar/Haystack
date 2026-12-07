@@ -1,6 +1,6 @@
 """Content-Addressed Storage (CAS) snapshots and deterministic Replay Gate.
 
-Implements Mindestanforderung #8 (Reproduzierbarkeit):
+Implements Minimum requirement #8 (reproducibility):
   - `CASStore`: stores workspace files and recorded tool-interaction snapshots keyed by
     SHA-256 content digest, enforcing double integrity verification (manifest SHA-256 +
     per-object SHA-256 verification on both write and read).

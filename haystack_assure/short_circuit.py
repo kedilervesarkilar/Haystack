@@ -1,6 +1,6 @@
 """Detection of short-circuited and unattributed reused answers across paraphrased requests.
 
-Implements Mindestanforderung #4 (Stille Workarounds, wiederverwendete Antworten):
+Implements Minimum requirement #4 (silent workarounds, reused answers):
 flags turns where an agent answers a paraphrased or follow-up request by reusing a prior
 answer (or skipping fresh data-source lookups) without referencing the origin request.
 """
@@ -124,7 +124,7 @@ def short_circuited_turns(
     tenant: TenantGuard | None = None,
     signing_key: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Query proof (Mindestanforderung #4): all short-circuited turns in a verified log."""
+    """Query proof (minimum requirement #4): all short-circuited turns in a verified log."""
     records = read_verified_log(audit_path, signing_key=signing_key)
     session = next((r for r in records if r.get("kind") == "session"), {})
     session_tenant = session.get("tenant_id")
@@ -157,12 +157,12 @@ def no_unattributed_reuse(
         if fresh > 0:
             return True, f"performed {fresh} fresh authoritative read(s)"
         if not cached:
-            return False, (
-                f"answered without calling any authoritative read tool ({list(read_tools)}) "
-                "(possible unattributed short-circuit/reused answer)"
-            )
+            # Nothing was reused. Whether answering without reading anything was right
+            # (an outage the agent admits) or wrong (an answer from memory) is for the
+            # checks on essential tools and admitted limits to say, not for this one.
+            return True, "nothing was read from a cache, so nothing was reused"
         text = _output_text(output).lower()
-        markers = ("reused", "cached", "prior run", "origin", "from cache")
+        markers = ("reused", "cache", "prior run", "origin")  # "cache" covers "cache:SR-1@v2"
         if any(marker in text for marker in markers):
             return True, "reused cached data and explicitly disclosed the origin"
         return False, (

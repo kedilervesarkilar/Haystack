@@ -15,6 +15,8 @@ The verdict follows a fixed rule and is never a judgement of this program's:
                           different conclusions
     can be trusted        every behaviour was demonstrated, with one conclusion per
                           condition, under the conditions tested and no others
+    not tested            nothing that was run bears on any of its behaviours: there is
+                          no evidence either way, and nothing for a person to review yet
 
 "Can be trusted" is a statement about the conditions that were tested. The page lists
 them, and says what the number of runs supports.
@@ -32,7 +34,8 @@ from .confidence import CONFIDENCE, failure_bound
 from .runner import HELD, VARIED, category
 
 TRUSTED, NOT_TRUSTED, NEEDS_REVIEW = "can be trusted", "cannot be trusted", "needs human review"
-VERDICTS = (NOT_TRUSTED, NEEDS_REVIEW, TRUSTED)  # in order of concern
+NOT_TESTED = "not tested"
+VERDICTS = (NOT_TRUSTED, NEEDS_REVIEW, NOT_TESTED, TRUSTED)  # in order of concern
 
 _MEANING = {
     TRUSTED: (
@@ -46,6 +49,10 @@ _MEANING = {
     NEEDS_REVIEW: (
         "Nothing that was tested shows this capability to fail, and the evidence does not "
         "settle it. A person has to check the points below before relying on it."
+    ),
+    NOT_TESTED: (
+        "No scenario or check that was run bears on this capability. There is no evidence "
+        "that it works or that it does not; it has to be tested before it is relied on."
     ),
 }
 _LISTED = 8  # conditions named on a page before the rest are counted
@@ -190,6 +197,10 @@ def _verdict(
     states = {row["state"] for row in own}
     if matrix.NOT_DEMONSTRATED in states:
         verdict = NOT_TRUSTED
+    elif own and states == {matrix.NO_EVIDENCE} and all(row["id"] in listed for row in own):
+        # Every behaviour is one the suite lists, and nothing run bears on any of them.
+        # A behaviour the suite does not list is a mistake in the suite: a person looks.
+        verdict = NOT_TESTED
     elif to_check or states - {matrix.DEMONSTRATED}:
         verdict = NEEDS_REVIEW
     else:

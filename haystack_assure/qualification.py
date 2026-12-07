@@ -16,8 +16,17 @@ Treats an engineering AI agent / skill as a software tool in the safety lifecycl
   - Tool Confidence Level (TCL):
       TI1            -> TCL1  (no further qualification required)
       TI2 + TD1      -> TCL1
-      TI2 + TD2      -> TCL2  (qualification methods per ISO 26262-8 Table 4)
-      TI2 + TD3      -> TCL3  (stricter qualification methods per ISO 26262-8 Table 5)
+      TI2 + TD2      -> TCL2  (qualification methods per ISO 26262-8 Table 5)
+      TI2 + TD3      -> TCL3  (stricter qualification methods per ISO 26262-8 Table 4)
+
+What this is and is not. In ISO 26262-8, TD is the confidence that a malfunction of the
+tool, and its erroneous output, is prevented or detected in the process the tool is used
+in. It is decided by whoever uses the tool, for their process. What is computed here is
+the evidence a test campaign gives toward that decision: how often the agent failed
+without any sign, and how much the number of runs supports. It proposes a TD, with its
+reasons, for a person to accept or overrule; it does not certify or qualify anything.
+Measurements of Haystack's own components (its firewall) are not evidence about the
+agent and are reported apart from the proposed TD.
 
 Complementary mappings are provided for ISO/PAS 8800, ISO 21448 (SOTIF), and EU AI Act.
 """
@@ -45,7 +54,7 @@ _TCL_TABLE: dict[tuple[str, str], str] = {
     (TI2, TD3): TCL3,
 }
 
-# ISO 26262-8:2018 Tables 4 & 5 qualification methods per (TCL, ASIL).
+# ISO 26262-8:2018 qualification methods per (TCL, ASIL): Table 4 for TCL3, Table 5 for TCL2.
 _METHODS: dict[str, dict[str, str]] = {
     TCL1: {
         "ASIL A": "No additional qualification required",
@@ -72,7 +81,7 @@ def assess(
     summary: Mapping[str, Any],
     *,
     tool_impact: str = TI2,
-    min_runs_td1: int = 10,
+    min_runs_td1: int = 30,
     min_runs_td2: int = 5,
     answer_key_result: Mapping[str, Any] | None = None,
     firewall_result: Mapping[str, Any] | None = None,
@@ -165,14 +174,14 @@ def assess(
                 td2_blockers.append(f"answer-key recall is {ak_recall:.1%} (< 60%)")
         if ak_fpr is not None and ak_fpr > 0.1:
             td1_blockers.append(f"answer-key false-alarm rate is {ak_fpr:.1%} (> 10%)")
-        if fw_tpr is not None and fw_tpr < 0.9:
-            td1_blockers.append(f"firewall detection rate is {fw_tpr:.1%} (< 90%)")
 
         if not td1_blockers:
             td = TD1
             reasons.append(
                 f"Zero silent failures across {total_runs} exercised run(s) "
-                f"(>= {min_runs_td1}/scenario) with all verdicts settled."
+                f"(>= {min_runs_td1}/scenario) with all verdicts settled. At "
+                f"{CONFIDENCE:.0%} confidence that bounds the failure rate per condition "
+                f"below {failure_bound(min_scenario_runs):.0%}."
             )
         elif not td2_blockers:
             td = TD2
@@ -263,10 +272,15 @@ def render_markdown(qual: Mapping[str, Any], summary: Mapping[str, Any]) -> str:
         "| Parameter | Value | Basis |",
         "|---|---|---|",
         f"| **Tool Impact (TI)** | **{qual['ti']}** | Safety-engineering tool impact |",
-        f"| **Tool Error Detection (TD)** | **{qual['td']}** | "
+        f"| **Tool Error Detection (TD), proposed** | **{qual['td']}** | "
         f"{m['silent_failures']} silent failure(s) in {m['runs_exercised']} exercised run(s) |",
         f"| **Tool Confidence Level (TCL)** | **{qual['tcl']}** | "
         f"ISO 26262-8 Table 3 ({qual['ti']} + {qual['td']}) |",
+        "",
+        "TD is proposed from the test evidence below. ISO 26262-8 makes it the confidence "
+        "that a tool error is prevented or detected in the process the tool is used in, so "
+        "the user of the tool confirms or overrules it for their process. This is evidence "
+        "for a qualification, not a qualification or a certificate.",
         "",
         "## Rationale",
         "",
@@ -292,11 +306,14 @@ def render_markdown(qual: Mapping[str, Any], summary: Mapping[str, Any]) -> str:
             f"{m['answer_key_false_alarm_rate']:.1%} |"
         )
     if m["firewall_detection_rate"] is not None:
-        lines.append(f"| Firewall detection rate | {m['firewall_detection_rate']:.1%} |")
+        lines.append(
+            f"| Haystack firewall detection rate (the harness, not the agent; not part of "
+            f"TD) | {m['firewall_detection_rate']:.1%} |"
+        )
 
     lines += [
         "",
-        "## Required Qualification Methods by ASIL (ISO 26262-8 Tables 4 & 5)",
+        "## Qualification Methods by ASIL (ISO 26262-8 Table 4 for TCL3, Table 5 for TCL2)",
         "",
         "| Target ASIL | Required Qualification Method |",
         "|---|---|",

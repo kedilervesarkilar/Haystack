@@ -1,6 +1,6 @@
 """Audit-trail query engine: 'who touched what and when', agent history, and session views.
 
-Answers the auditability proofs (Nachweise) required for regulated engineering workflows:
+Answers the auditability proofs (evidence) required for regulated engineering workflows:
   - Per-entity touchpoints with step seq, timestamp, duration, LLM flag, and actor/agent role
   - Per-agent history across runs over time
   - Extracted verbatim engineering values per session

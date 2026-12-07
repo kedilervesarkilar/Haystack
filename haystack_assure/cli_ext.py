@@ -69,7 +69,7 @@ def register_commands(commands: Any, suite_help: str) -> None:
     )
     ql.add_argument("source", type=Path, help="summary.json or run output directory")
     ql.add_argument("--tool-impact", choices=[qualification.TI1, qualification.TI2], default="TI2")
-    ql.add_argument("--min-runs-td1", type=int, default=10)
+    ql.add_argument("--min-runs-td1", type=int, default=30)
     ql.add_argument("--min-runs-td2", type=int, default=5)
     ql.add_argument("--answer-key-json", type=Path, help="optional answer-key score JSON")
     ql.add_argument("--firewall-json", type=Path, help="optional firewall benchmark JSON")

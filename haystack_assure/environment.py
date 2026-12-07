@@ -124,6 +124,7 @@ class Environment:
             if self.not_applicable is None:
                 self.not_applicable = exc
             altered = []
+        self._injector.completed(tool)
         self.trace.add(
             tool,
             args,

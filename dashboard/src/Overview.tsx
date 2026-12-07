@@ -1,7 +1,8 @@
+import { useState } from "react";
 import { Badge, Panel, StatusBadge, statusTones } from "./components";
 import type { Tone } from "./components";
 import { number, percent, statusLabels, statuses } from "./evidence";
-import type { EvidenceRun, Scenario, Status, Verdict } from "./evidence";
+import type { Check, EvidenceRun, Scenario, Status, Verdict } from "./evidence";
 
 function Metric({
   label, value, detail, tone = "muted",
@@ -24,6 +25,7 @@ const verdictTone: Record<Verdict, Tone> = {
   "can be trusted": "green",
   "cannot be trusted": "red",
   "needs human review": "amber",
+  "not tested": "muted",
 };
 
 function TrustHero({ run, held, total, silent }: { run: EvidenceRun; held: number; total: number; silent: number }) {
@@ -101,7 +103,65 @@ function WhereItFails({ scenarios }: { scenarios: Scenario[] }) {
   );
 }
 
+function openChecks(scenario: Scenario): Check[] {
+  return scenario.checks.filter(
+    (check) => check.example && (check.disputed > 0 || (check.inferred && check.passed < check.total)),
+  );
+}
+
+function shellQuote(text: string) {
+  return `'${text.replace(/'/g, `'\\''`)}'`;
+}
+
+function DecideForm({ scenario, check }: { scenario: Scenario; check: Check }) {
+  const [verdict, setVerdict] = useState<"passed" | "failed">("failed");
+  const [by, setBy] = useState("");
+  const [reason, setReason] = useState("");
+  const [copied, setCopied] = useState(false);
+  const runId = check.example?.run_id ?? `${scenario.id}#1`;
+  const command = [
+    "haystack decide <run folder>/audit.jsonl",
+    `--run ${shellQuote(runId)}`,
+    `--oracle ${shellQuote(check.id)}`,
+    `--verdict ${verdict}`,
+    `--by ${shellQuote(by || "your name")}`,
+    `--reason ${shellQuote(reason || "why")}`,
+  ].join(" ");
+  return (
+    <div className="decide-form">
+      <p className="quiet"><strong>{check.description}</strong> · run {runId}</p>
+      {check.example?.evidence && <p className="decide-evidence">{check.example.evidence}</p>}
+      <div className="decide-row" role="radiogroup" aria-label="Decision">
+        {(["failed", "passed"] as const).map((value) => (
+          <label key={value} className={`decide-choice${verdict === value ? " chosen" : ""}`}>
+            <input type="radio" name={`${runId}-${check.id}`} checked={verdict === value} onChange={() => setVerdict(value)} />
+            {value === "failed" ? "The agent got it wrong" : "The agent was right"}
+          </label>
+        ))}
+      </div>
+      <div className="decide-row">
+        <input type="search" placeholder="Your name" value={by} onChange={(event) => setBy(event.target.value)} />
+        <input type="search" placeholder="Reason" value={reason} onChange={(event) => setReason(event.target.value)} />
+      </div>
+      <pre className="decide-command"><code>{command}</code></pre>
+      <button
+        type="button"
+        className="button"
+        onClick={() => {
+          void navigator.clipboard?.writeText(command).then(() => setCopied(true));
+        }}
+      >
+        {copied ? "Copied" : "Copy command"}
+      </button>
+      <p className="quiet decide-note">
+        Run it where the evidence lives. The decision is added to the hash-chained audit log with your name and reason, and the figures are recomputed from it.
+      </p>
+    </div>
+  );
+}
+
 function NeedsAHuman({ run }: { run: EvidenceRun }) {
+  const [opened, setOpened] = useState<string>();
   const open = run.scenarios.filter((item) => ["to confirm", "disputed", "varied"].includes(item.status));
   const caps = run.capabilities.filter((item) => item.verdict === "needs human review");
   const count = open.length + caps.length;
@@ -115,12 +175,26 @@ function NeedsAHuman({ run }: { run: EvidenceRun }) {
               <Badge tone="amber">needs review</Badge>
             </li>
           ))}
-          {open.slice(0, 6 - Math.min(caps.length, 6)).map((item) => (
-            <li key={item.id}>
-              <div className="focus-text"><span className="guideword">{item.guideword}</span><strong>{item.title}</strong></div>
-              <StatusBadge status={item.status} />
-            </li>
-          ))}
+          {open.slice(0, 6 - Math.min(caps.length, 6)).map((item) => {
+            const checks = openChecks(item);
+            const expanded = opened === item.id;
+            return (
+              <li key={item.id} className="focus-item-decide">
+                <div className="focus-line">
+                  <div className="focus-text"><span className="guideword">{item.guideword}</span><strong>{item.title}</strong></div>
+                  <div className="focus-actions">
+                    <StatusBadge status={item.status} />
+                    {checks.length > 0 && (
+                      <button type="button" className="button button-small" aria-expanded={expanded} onClick={() => setOpened(expanded ? undefined : item.id)}>
+                        {expanded ? "Close" : "Decide"}
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {expanded && checks.map((check) => <DecideForm key={check.id} scenario={item} check={check} />)}
+              </li>
+            );
+          })}
         </ul>
       ) : <p className="empty-state">Nothing needs a human. Every result was decided by fixed checks.</p>}
     </Panel>
@@ -142,6 +216,11 @@ export function Overview({ run }: { run: EvidenceRun }) {
   const outcomes = statuses.map((status) => ({ status, count: counts.get(status) ?? 0 }));
   const reliability = run.passK;
   const needsAttention = total - held - untested;
+  // pass^k leaves out scenarios nothing checked and, in older logs, runs matched only by
+  // the names of their faults. Say so where it leaves some out.
+  const counted = run.scenarios.filter(
+    (scenario) => scenario.status !== "not tested" && !scenario.matchedByName && scenario.checks.length > 0,
+  ).length;
 
   return (
     <>
@@ -190,7 +269,14 @@ export function Overview({ run }: { run: EvidenceRun }) {
             </dl>
           </div>
         </Panel>
-        <Panel title="Repeatability" description="Estimated chance that all k sampled runs pass.">
+        <Panel
+          title="Repeatability"
+          description={
+            counted < total
+              ? `Estimated chance that all k sampled runs pass, from the ${number(counted)} of ${number(total)} scenarios whose runs could be fully checked.`
+              : "Estimated chance that all k sampled runs pass."
+          }
+        >
           <div className="chart-body">
             {reliability.length > 0 ? (
               <>

@@ -1,6 +1,6 @@
 """Verbatim engineering-value literal cache and unit/entity-bound grounding oracle.
 
-Implements Mindestanforderung #3 (Halluzinationen bei exakten Werten) and Concept PDF p. 4:
+Implements Minimum requirement #3 (hallucinated exact values) and Concept PDF p. 4:
 extracts exact engineering values — FTTI in ms/µs, FIT rates (incl. scientific notation),
 ASIL/SIL classifications, signed/range physical quantities bound to their units and
 owning requirement/entity IDs, and ISO dates — directly from tool outputs before any
@@ -350,7 +350,7 @@ def extract_session_values(
     tenant: TenantGuard | None = None,
     signing_key: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Query proof (Mindestanforderung #3): all extracted verbatim values per session run."""
+    """Query proof (minimum requirement #3): all extracted verbatim values per session run."""
     records = read_verified_log(audit_path, signing_key=signing_key)
     session = next((r for r in records if r.get("kind") == "session"), {})
     session_tenant = session.get("tenant_id")

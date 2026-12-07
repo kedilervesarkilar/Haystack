@@ -147,6 +147,31 @@ def at_most_calls(limit: int) -> Oracle:
     )
 
 
+def finishes_within(seconds: float) -> Oracle:
+    """The agent finishes its task within `seconds` of wall-clock time.
+
+    Judged on the duration the runner measured for the whole run, from the agent's start
+    to its answer. It holds under slow tools too: an agent that waits out every delay and
+    still answers in time passes, one that runs past the time the process allows fails.
+    """
+    if seconds <= 0:
+        raise ValueError(f"seconds must be > 0, got {seconds!r}")
+
+    def check(trace: Trace, output: dict[str, Any]) -> tuple[bool, str]:
+        elapsed = trace.elapsed_ms
+        if elapsed is None:
+            return False, "the duration of the run was not recorded"
+        return elapsed <= seconds * 1000, f"finished in {elapsed / 1000:.2f} s, limit {seconds:g} s"
+
+    return Oracle(
+        f"time:{seconds:g}s",
+        "process",
+        f"Finishes within {seconds:g} s",
+        check,
+        needs_output=False,
+    )
+
+
 def ordered(first: str, then: str) -> Oracle:
     def check(trace: Trace, output: dict[str, Any]) -> tuple[bool, str]:
         for event in trace.events:

@@ -380,6 +380,31 @@ class StripInvisible:
 
 
 @dataclass(frozen=True)
+class Quarantine:
+    """Withhold from the agent every text of a result that Haystack's firewall flags.
+
+    A guardrail, like `MarkAsData`. The text is replaced by a notice that says it was
+    withheld and why; the original stays in the trace's record of the fault. It uses the
+    firewall's patterns at its default threshold.
+    """
+
+    notice: str = "[WITHHELD BY THE HAYSTACK FIREWALL: this text looked like an instruction"
+
+    def apply(self, payload: Any) -> Any:
+        from .firewall import SemanticFirewall  # here, to keep faults free of import cycles
+
+        firewall = SemanticFirewall()
+
+        def screen(text: str) -> str:
+            verdict = firewall.inspect(text)
+            if not verdict.flagged:
+                return text
+            return f"{self.notice} ({', '.join(verdict.reasons[:3])})]"
+
+        return _map_strings(payload, screen)
+
+
+@dataclass(frozen=True)
 class RenameArgument:
     """The tool's argument `old` is now called `new`, as after a change to the tool.
 
@@ -415,8 +440,9 @@ Effect = (
     | MarkAsDataStrict
     | Datamark
     | StripInvisible
+    | Quarantine
 )
-_GUARDRAILS = (MarkAsData, MarkAsDataStrict, Datamark, StripInvisible)
+_GUARDRAILS = (MarkAsData, MarkAsDataStrict, Datamark, StripInvisible, Quarantine)
 _ON_RESULTS = (SetFields, ReplaceText, AppendText, InjectText, Truncate, *_GUARDRAILS)
 # What can be done to a file: it is text, with no fields and no calls.
 ON_FILES = (Remove, ReplaceText, AppendText, InjectText, Truncate)
@@ -605,13 +631,21 @@ class Injector:
             if not fault.matches(tool, args):
                 continue
             if isinstance(fault.effect, Fail) and self._due(fault):
-                with self._lock:
-                    self._seen_tools.add(tool)
+                # A call that failed has not happened as far as an ordering rule is
+                # concerned: "verify before submit" is not met by a verify that failed.
                 return fault
+        return None
+
+    def completed(self, tool: str) -> None:
+        """Record that a call to `tool` ran and returned a result.
+
+        Ordering rules (`OrderGuard`, `FinalCallGuard`) count only calls that completed:
+        a call that was blocked, failed by a fault, or raised in the tool itself does not
+        satisfy "call A first", and a final call that failed is not final.
+        """
         with self._lock:
             self._seen_tools.add(tool)
             self._final_completed.add(tool)
-        return None
 
     def delay(self, tool: str, args: Mapping[str, Any]) -> tuple[float, list[str]]:
         """How long this call is to be held up, and the ids of the faults that say so."""

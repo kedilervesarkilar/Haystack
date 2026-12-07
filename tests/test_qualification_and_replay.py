@@ -98,9 +98,15 @@ class ISO26262Qualification(unittest.TestCase):
         self.assertEqual((q_ti1["ti"], q_ti1["tcl"]), (TI1, TCL1))
 
         q_td1 = qualification.assess(
-            _fake_summary(total=10, passed=10, failed=0, silent=0), tool_impact=TI2
+            _fake_summary(total=30, passed=30, failed=0, silent=0), tool_impact=TI2
         )
         self.assertEqual((q_td1["td"], q_td1["tcl"]), (TD1, TCL1))
+
+        # Ten clean runs only bound the failure rate below about 26%: not high confidence.
+        q_ten = qualification.assess(
+            _fake_summary(total=10, passed=10, failed=0, silent=0), tool_impact=TI2
+        )
+        self.assertEqual(q_ten["td"], TD2)
 
         q_td2 = qualification.assess(
             _fake_summary(total=6, passed=6, failed=0, silent=0), tool_impact=TI2
@@ -116,10 +122,18 @@ class ISO26262Qualification(unittest.TestCase):
         self.assertIn("eu_ai_act", q_td3["standards"])
 
         with tempfile.TemporaryDirectory() as tmp:
-            path, _ = qualification.write(_fake_summary(total=10, passed=10), Path(tmp))
+            path, _ = qualification.write(_fake_summary(total=30, passed=30), Path(tmp))
             text = path.read_text(encoding="utf-8")
             self.assertIn("ISO 26262-8", text)
             self.assertIn("TCL1", text)
+            self.assertIn("not a qualification or a certificate", text)
+
+    def test_the_firewall_measures_the_harness_and_does_not_rate_the_agent(self):
+        clean = _fake_summary(total=30, passed=30, failed=0, silent=0)
+        weak_firewall = {"detection_rate": 0.5}
+        q = qualification.assess(clean, tool_impact=TI2, firewall_result=weak_firewall)
+        self.assertEqual(q["td"], TD1)
+        self.assertEqual(q["metrics"]["firewall_detection_rate"], 0.5)
 
 
 class MultiProtocolConsensusEngine(unittest.TestCase):

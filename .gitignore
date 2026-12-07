@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+
+# Local run output (published evidence lives in out/results/ and stays tracked)
+out/*
+!out/results/
+
+# Editors and OS
+.idea/
+.vscode/
+.DS_Store
+
+# Tools
+uv.lock

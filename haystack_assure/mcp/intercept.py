@@ -165,6 +165,7 @@ class Interceptor:
         # untrusted text in non-text MCP content blocks cannot bypass boundary defences.
         res_changed, res_fired = self._guard_embedded_resources(tool, args, updated_result)
         all_fired = list(dict.fromkeys([*pending.faults, *fired, *res_fired]))
+        self._injector.completed(tool)
         self._record(tool, args, result=altered, faults=all_fired, duration_ms=duration_ms)
         if not fired and not res_changed:
             return message

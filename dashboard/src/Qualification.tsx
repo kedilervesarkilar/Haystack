@@ -79,7 +79,7 @@ export function QualificationView({ run }: { run: EvidenceRun }) {
 
         <Panel
           title="Required Qualification Methods (ASIL A–D)"
-          description="ISO 26262-8:2018 Tables 4 & 5 methods for this TCL."
+          description="ISO 26262-8:2018 methods for this TCL (Table 4 for TCL3, Table 5 for TCL2)."
         >
           <div className="table-scroll">
             <table>

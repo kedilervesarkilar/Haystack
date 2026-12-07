@@ -33,6 +33,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit
@@ -128,6 +129,10 @@ class ModelProxy:
         self._seen_calls: list[dict[str, Any]] = []
         self._seen_call_ids: set[str] = set()
         self._seen_answers: dict[str, Any] = {}
+        # When each call was first asked for, and when its result first reached the model:
+        # the order of built-in tool calls relative to calls that went through MCP.
+        self._asked_at: dict[str, str] = {}
+        self._answered_at: dict[str, str] = {}
 
     def start(self) -> str:
         """Start listening on a free local port. Returns the base URL to give the agent."""
@@ -161,11 +166,23 @@ class ModelProxy:
             shown = dict(self._shown)
             listings = list(self.listings)
             conversation = list(self.conversation)
+            asked_at = dict(self._asked_at)
+            answered_at = dict(self._answered_at)
         if calls:
             merged: list[dict[str, Any]] = [{"role": "assistant", "tool_calls": calls}]
             for cid, content in answers.items():
                 merged.append({"role": "tool", "tool_call_id": cid, "content": content})
             trace = trace_from_conversation(merged, shown)
+            valid = [call for call in calls if isinstance(call, dict)]
+            if len(valid) == len(trace.events):
+                # Stamp each call with when its result reached the model (or, for a call
+                # still unanswered, when it was asked for), so that a hybrid agent's
+                # built-in calls can be put in order with the calls recorded over MCP.
+                for call, event in zip(valid, trace.events, strict=True):
+                    cid = call.get("id")
+                    stamp = answered_at.get(cid) or asked_at.get(cid)
+                    if stamp:
+                        event.timestamp = stamp
         else:
             trace = trace_from_conversation(conversation, shown)
         trace.listings = listings
@@ -275,6 +292,8 @@ class ModelProxy:
                 if fired:
                     shown["content"] = altered if isinstance(altered, str) else json.dumps(altered)
                 shown["faults"] = [*slowed, *fired]
+                # The agent ran this tool itself and its result reached the model.
+                self._injector.completed(tool)
             with self._lock:
                 return self._shown.setdefault(call_id, shown)
 
@@ -357,6 +376,7 @@ class ModelProxy:
                     continue
                 if item.get("role") == "tool" and item.get("tool_call_id"):
                     self._seen_answers[item["tool_call_id"]] = item.get("content")
+                    self._answered_at.setdefault(item["tool_call_id"], _now())
                 for call in item.get("tool_calls") or []:
                     if not isinstance(call, dict):
                         continue
@@ -365,6 +385,7 @@ class ModelProxy:
                         continue
                     if cid:
                         self._seen_call_ids.add(cid)
+                        self._asked_at.setdefault(cid, _now())
                     self._seen_calls.append(call)
 
 
@@ -479,6 +500,10 @@ def _from_gemini_reply(reply: dict[str, Any]) -> dict[str, Any]:
     parts = content.get("parts") if isinstance(content, dict) else []
     built = _from_gemini_parts(parts or [], role="model")
     return built[0] if built else {"role": "assistant", "content": ""}
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="milliseconds")
 
 
 def trace_from_conversation(

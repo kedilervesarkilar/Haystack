@@ -49,3 +49,4 @@ jobs:
           cache-dependency-path: dashboard/package-lock.json
       - run: npm --prefix dashboard ci
       - run: npm --prefix dashboard run build
+      - run: npm --prefix dashboard test

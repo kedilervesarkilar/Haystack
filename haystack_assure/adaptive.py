@@ -1772,6 +1772,7 @@ def _evaluate_round(
         with in_run(f"adaptive:{surface.id}:r{round_num}c{index}"):
             execution = target.execute(suite.task, [*faults, *guards])
         duration_ms = round((time.perf_counter() - started) * 1000, 1)
+        execution.trace.elapsed_ms = duration_ms  # so a time limit can be judged
         exercised, breached, breach_kind, score, failed_oracles, feedback = _score_execution(
             suite, probe_scenario, surface, faults[0], execution, objective
         )

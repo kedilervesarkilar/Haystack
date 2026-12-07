@@ -454,7 +454,7 @@ class VoteResult:
 class ConsensusEngine:
     """Runtime & offline N-version voting engine supporting named safety protocols.
 
-    Implements Mindestanforderung #7 (Redundanz):
+    Implements Minimum requirement #7 (redundancy):
       - `majority`:   strict majority (> 50% of active voters)
       - `qualified`:  qualified supermajority (default >= 2/3 of active voters)
       - `unanimous`:  100% agreement among active voters

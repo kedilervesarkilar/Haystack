@@ -1028,6 +1028,7 @@ def _judge_run(
     nobody produced for this run is left out; it has neither passed nor failed."""
     run_id = f"{scenario.id}#{rep}"
     execution.trace.task = task  # an input to the agent, which checks may need to know
+    execution.trace.elapsed_ms = duration_ms  # so is how long it took
     readings = views["output"]
     planned = [fault.id for fault in scenario.faults]
     fired = [fault for fault in planned if fault in execution.trace.fired()]

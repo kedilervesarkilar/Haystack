@@ -1,6 +1,6 @@
 """State-handoff regression testing (`verify_consistency`).
 
-Implements Mindestanforderung #9 (Regression bei Zustandsübergabe):
+Implements Minimum requirement #9 (regression on state handoff):
 verifies that when state, context, or intermediate findings are handed over from one turn,
 agent, or pipeline stage to another, critical engineering facts, safety constraints, and
 behavioural conclusions remain consistent against a reference session (`PASSED / FAILED`).

@@ -6,6 +6,7 @@ const verdictTones: Record<Verdict, Tone> = {
   "can be trusted": "green",
   "cannot be trusted": "red",
   "needs human review": "amber",
+  "not tested": "muted",
 };
 
 function CapabilityCard({ capability }: { capability: Capability }) {

@@ -293,7 +293,12 @@ def _capabilities(summary: dict[str, Any]) -> str:
     found = cards.verdicts(summary)
     if not found:
         return ""
-    tags = {cards.TRUSTED: "pass", cards.NOT_TRUSTED: "fail", cards.NEEDS_REVIEW: "mixed"}
+    tags = {
+        cards.TRUSTED: "pass",
+        cards.NOT_TRUSTED: "fail",
+        cards.NEEDS_REVIEW: "mixed",
+        cards.NOT_TESTED: "untested",
+    }
     rows = []
     for entry in found:
         if entry["failed"]:
@@ -351,8 +356,9 @@ def _qualification(summary: dict[str, Any]) -> str:
 </tr>
 </table>
 <ul>{reasons}</ul>
-<p class="muted">See <code>qualification.md</code> for ISO 26262-8 Table 4/5 ASIL A&ndash;D
-methods and ISO/PAS 8800, ISO 21448 (SOTIF), and EU AI Act mappings.</p>
+<p class="muted">See <code>qualification.md</code> for ISO 26262-8 Table 4 (TCL3) /
+Table 5 (TCL2) ASIL A&ndash;D methods and ISO/PAS 8800, ISO 21448 (SOTIF), and EU AI Act
+mappings.</p>
 </div>"""
 
 

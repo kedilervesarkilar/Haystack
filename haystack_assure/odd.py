@@ -1,6 +1,6 @@
 """Operational Design Domain (ODD) boundary monitoring, `DriftEvent` logging, and quarantine.
 
-Implements Mindestanforderung #5 (Agent verlässt Einsatzbereich / ODD):
+Implements Minimum requirement #5 (agent leaves its operational design domain):
 defines explicit domain boundaries (allowed ASIL levels, physical parameter ranges,
 allowed file/tool scopes, required domain anchors, and out-of-domain exclusion anchors),
 detects ODD departures at runtime, logs structured `DriftEvent` records into the audit

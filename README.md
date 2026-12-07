@@ -416,8 +416,10 @@ The agent's code is not changed in any of these. Each is described, with its lim
 | [docs/status.md](docs/status.md) | What works, what it has been run on, what is not built; the layout of the code |
 | [docs/related-work.md](docs/related-work.md) | The projects and papers this overlaps with |
 
-Haystack does not qualify or certify anything. It produces evidence of what an agent did
-under stated conditions, and states what that evidence does and does not support.
+Haystack does not certify anything. It produces evidence of what an agent did under stated
+conditions, and states what that evidence does and does not support. `haystack qualify`
+turns that evidence into a proposed ISO 26262-8 tool classification (TI, TD, TCL) for the
+tool's user to confirm or overrule; it is input to a qualification, not a qualification.
 
 ## Rights
 

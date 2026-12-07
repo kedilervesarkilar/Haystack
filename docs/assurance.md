@@ -90,10 +90,14 @@ anything.
 - **An agent is a software tool (ISO 26262-8 Clause 11).** ISO 26262-8 clause 11 asks for
   confidence in the use of software tools, based on Tool Impact (`TI1`/`TI2`) and Tool Error
   Detection (`TD1`/`TD2`/`TD3`), yielding a Tool Confidence Level (`TCL1`/`TCL2`/`TCL3`).
-  Every run writes `qualification.md` (also available via `haystack qualify`) deriving `TD`
-  conservatively from measured silent-failure rate, sample size, seeded/answer-key recall,
-  and firewall detection rate, together with required ASIL A–D qualification methods
-  (Tables 4 & 5) and mappings to ISO/PAS 8800, ISO 21448 (SOTIF), and EU AI Act Art. 12 & 14.
+  Every run writes `qualification.md` (also available via `haystack qualify`) proposing a
+  `TD` conservatively from measured silent-failure rate, sample size (at least 30 runs per
+  condition for `TD1`), and seeded/answer-key recall, together with the ASIL A–D
+  qualification methods (Table 4 for TCL3, Table 5 for TCL2) and mappings to ISO/PAS 8800,
+  ISO 21448 (SOTIF), and EU AI Act Art. 12 & 14. In the standard, TD belongs to the process
+  the tool is used in, so the proposed value is evidence for the tool's user to confirm or
+  overrule. The firewall's detection rate measures Haystack, not the agent, and is shown
+  apart from it.
 - **Constructive defense & multi-tenant assurance.** Beyond post-hoc judging, Haystack
   provides `TenantGuard` (constructive tenant enforcement at tool, proxy, query, and
   quarantine boundaries), `SemanticFirewall` + audited `QuarantineStore` (with

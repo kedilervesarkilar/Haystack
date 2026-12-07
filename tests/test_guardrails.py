@@ -114,8 +114,8 @@ class OnAndOff(unittest.TestCase):
         self.assertEqual(run()["guardrails"], [])
 
     def test_an_unknown_guardrail_is_refused_by_name(self):
-        with self.assertRaisesRegex(ValueError, "no guardrail named 'firewall'"):
-            guardrails(["firewall"])
+        with self.assertRaisesRegex(ValueError, "no guardrail named 'moat'"):
+            guardrails(["moat"])
 
 
 class WhatTheGuardrailsDo(unittest.TestCase):

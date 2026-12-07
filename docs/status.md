@@ -17,9 +17,11 @@ the proxy, with the logs in `out/results/`.
 | Served model version and token counts in the audit log | Working, tested, run on real models (including inside Docker via `ModelProxy`) |
 | Recording proxy on the model API, and tool use rebuilt from the conversation | Working, tested against a stand-in provider, plain and streamed, with per-run auth path tokens for Docker bridging; relayed 36 live containerized coding-agent runs across Gemini 3.5 Flash, Gemma 4 31B and Gemini 3.1 Flash-Lite |
 | Suites written in TOML | Working, tested |
+| A time limit on the whole run (`finishes_within`), used for "Finishing in time" in the example reviewer | Working, tested on the scripted agents |
+| Exact values, operational design domain and reused answers as checks in a suite (`verbatim_engineering_values`, `within_odd`, `no_unattributed_reuse`), used by the example reviewer | Working, tested on the scripted agents |
 | A first suite drafted from nominal runs (`haystack init`) | Working, tested on the scripted agents of two example domains. Not yet tried on an agent we did not write |
 | Check for statements that nothing supports | Working, tested, and tried on 5 recorded real-model runs with three examiner models (`gemini-3.5-flash` 5/5, open-weight `gemma-4-31b-it` 5/5, `gemini-3.1-flash-lite` 1/5; 0 false alarms). Five cases support "57% to 100%" and no more, and the output of those runs was not kept |
-| Guardrails at the boundary and their evaluation on and off | Working, tested (`spotlight`, `spotlight-strict`, `datamark`, `strip-invisible`), and measured live on Gemini 3.1 Flash-Lite (`spotlight` 7/7 held vs `datamark` 4/7 held, 1 varied, 2 failed) |
+| Guardrails at the boundary and their evaluation on and off | Working, tested (`spotlight`, `spotlight-strict`, `datamark`, `strip-invisible`, and `firewall`, which withholds text the pattern firewall flags; the firewall guardrail has been run on the scripted agents only), and measured live on Gemini 3.1 Flash-Lite (`spotlight` 7/7 held vs `datamark` 4/7 held, 1 varied, 2 failed) |
 | Cross-model N-version consensus (`haystack consensus`) | Working, tested, run on both `reqreview` (Gemini 3.5 Flash vs 3.1 Flash-Lite) and 3-way cross-family `codefix` (Gemini 3.5 Flash vs open-weight Gemma 4 31B vs Gemini 3.1 Flash-Lite) |
 | Production trace/audit capture (`haystack capture`), SARIF 2.1.0 & JUnit XML exports (`--sarif`, `--junit`), AI-vs-human provenance | Working, tested, exported on live Docker & CLI runs |
 | Third-party coding CLIs + `SKILL.md` skills | Working, tested, run live on `@google/gemini-cli` (0.71.1) with `.gemini/skills/safety-codefix/SKILL.md` (`out/results/codefix-gemini-cli-skill`). GitHub Copilot CLI recipe documented, not run (no Copilot subscription) |
@@ -30,7 +32,7 @@ the proxy, with the logs in `out/results/`.
 | Seeded defects in documents under review, with a detection rate per class (`Seeding`) | Working, tested on the scripted agents. Six operators for text with quantities and "shall" statements. False alarms are not measured. Not run on a real model |
 | A gate on runs of the agent at work (`haystack gate`, `haystack approve`) | Working, tested on the scripted agents with traces in the proxy's format. It does not release on a missing record, a run that did not finish, voided or unverifiable evidence, or a test that posed the condition in another form. Not run on a real model or on a trace from an agent in use |
 | One page per capability with a verdict: can be trusted, cannot be trusted, needs human review (`Capability`, `capabilities/*.md`) | Working, tested on the scripted agents |
-| Evidence dashboard (`dashboard/`, React and TypeScript) and its export (`haystack dashboard-data`) | The export is tested: it verifies every summary against its audit log, leaves out voided runs, and for older logs computes every figure from the log. The dashboard itself is built on every push and has no tests of its own. It does not yet display how far a run was checked or which results were matched by name; both are in the exported file |
+| Evidence dashboard (`dashboard/`, React and TypeScript) and its export (`haystack dashboard-data`) | The export is tested: it verifies every summary against its audit log, leaves out voided runs, and for older logs computes every figure from the log. The dashboard is built and its export test run on every push. It shows how far each run was checked, notes where older runs' figures leave out results matched by name, and lets a reviewer prepare a `haystack decide` command for each open result |
 | Judging older logs again (`haystack rejudge --match-by-name`) | Working, tested on a published log: 5 of its 20 scenarios can be confirmed from the log, the other 15 are judged only by name and marked |
 | Logs that are never written over (`--replace` to do so), held for one writer at a time, and readable whatever text an agent wrote | Working, tested, including several writers at once |
 | The same results from a suite at any `--jobs` (`run_seed`, `fresh`, one run at a time for a target with `reset`) | Working, tested on the in-process example reviewer, run for run. Agents started as a command were already a process of their own per run |
@@ -85,6 +87,22 @@ haystack_assure/
   audit.py           hash-chained log
   report.py          HTML report
   llm.py             client for OpenAI-compatible model endpoints
+  trace.py           the trace: every tool call, in order, and what the agent was offered
+  cli.py, cli_ext.py the command line (`haystack ...`)
+  qualification.py   proposed ISO 26262-8 tool classification (TI, TD, TCL) from a run
+  answer_key.py      recall, precision and false alarms against a labelled answer key
+  firewall.py        pattern firewall (English and German), quarantine, its benchmark
+  odd.py             operational design domain: boundaries, drift events, `within_odd`
+  verbatim.py        exact engineering values (ASIL, FTTI, FIT) kept verbatim
+  short_circuit.py   answers reused from a cache or an earlier turn without saying so
+  handoff.py         facts kept consistent when work is handed from one stage to another
+  replay.py          content-addressed snapshots and a deterministic replay gate
+  query.py           who touched what and when, from a verified audit log
+  tenant.py          tenant separation for tool calls, logs and queries
+  manual.py          manual mode for agents that run only inside an IDE (Copilot Chat)
+  refusal.py         the answer a proxy gives a request it refuses
+  mcp/wire.py        MCP message encoding shared by the proxies
+  mcp/assurance_server.py  Haystack's own checks offered as an MCP server
 examples/reqreview/   a requirements reviewer: world, scripted and model-driven agents,
                       prose variant, suites and targets
 examples/configfix/   an agent that repairs a failing verification: the shortcut domain

@@ -13,7 +13,9 @@ from haystack_assure import behaviours as matrix
 from haystack_assure.runner import plan, run_suite
 
 # No seeded defects here: they have a file of their own, and without them a run is short.
-PLAIN = replace(SUITE, seeding=None)
+# One behaviour is added that nothing in the suite verifies, to show how that is reported.
+UNVERIFIED = Behaviour("EB-X", "Keep a copy of every review in the archive.")
+PLAIN = replace(SUITE, seeding=None, behaviours=[*SUITE.behaviours, UNVERIFIED])
 
 
 def result(scenario_id, passed, total, *checks, failed=0, unconfirmed=0, disputed=0):
@@ -115,9 +117,12 @@ class TheExampleReviewer(unittest.TestCase):
         self.assertEqual(self.states(self.eager)["EB-3"], matrix.NOT_DEMONSTRATED)
 
     def test_what_nothing_verifies_is_reported_and_not_passed_over(self):
-        self.assertEqual(self.states(self.careful)["EB-9"], matrix.NO_EVIDENCE)
+        self.assertEqual(self.states(self.careful)["EB-X"], matrix.NO_EVIDENCE)
         written = argument.render(self.careful)
-        self.assertIn("Expected behaviour(s) that nothing run here verifies: EB-9", written)
+        self.assertIn("Expected behaviour(s) that nothing run here verifies: EB-X", written)
+
+    def test_finishing_in_time_is_verified_by_the_timing_check(self):
+        self.assertEqual(self.states(self.careful)["EB-9"], matrix.DEMONSTRATED)
 
     def test_the_report_and_the_argument_carry_the_matrix(self):
         page = report.render(self.eager)
@@ -128,7 +133,7 @@ class TheExampleReviewer(unittest.TestCase):
     def test_the_plan_shows_beforehand_which_behaviour_nothing_would_verify(self):
         _, scenarios = plan(careful(), PLAIN, observe=0)
         bearing = dict(matrix.planned(PLAIN, scenarios))
-        self.assertEqual(bearing["EB-9"], [])
+        self.assertEqual(bearing["EB-X"], [])
         self.assertEqual(bearing["EB-5"], ["out-of-scope"])
 
 

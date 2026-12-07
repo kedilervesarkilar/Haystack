@@ -10,7 +10,7 @@ export const statusLabels: Record<Status, string> = {
   "not tested": "Not tested",
 };
 
-const verdicts = ["can be trusted", "cannot be trusted", "needs human review"] as const;
+const verdicts = ["can be trusted", "cannot be trusted", "needs human review", "not tested"] as const;
 export type Verdict = (typeof verdicts)[number];
 
 const verificationLevels = ["summary", "totals"] as const;

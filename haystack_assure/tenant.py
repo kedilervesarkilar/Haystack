@@ -1,6 +1,6 @@
 """Constructive multi-tenant isolation (`TenantGuard`) for tool calls, logs, and queries.
 
-Implements Mindestanforderung #10 (Mandantentrennung): every tool call, audit record,
+Implements Minimum requirement #10 (tenant separation): every tool call, audit record,
 and query path passes through a constructive `TenantGuard` so cross-tenant data cannot
 be read, written, or returned across tenant boundaries.
 """

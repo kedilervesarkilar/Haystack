@@ -40,7 +40,7 @@ from .sandbox import (
     run_verifier,
     snapshot_workspace,
 )
-from .trace import Trace
+from .trace import Trace, merge_in_order
 from .workspace import prepare
 
 _PACKAGE_ROOT = Path(__file__).resolve().parent.parent
@@ -405,17 +405,12 @@ class CommandTarget:
                     rebuilt.listings = trace.listings or rebuilt.listings
                     trace = rebuilt
                 elif rebuilt.events:
-                    # Hybrid agent: preserve built-in tool calls that never passed through MCP.
+                    # Hybrid agent: preserve built-in tool calls that never passed through
+                    # MCP, in the order they happened relative to the MCP calls.
                     mcp_tools = set(trace.offered()) | {event.tool for event in trace.events}
-                    for event in rebuilt.events:
-                        if event.tool not in mcp_tools:
-                            trace.add(
-                                event.tool,
-                                event.args,
-                                result=event.result,
-                                error=event.error,
-                                faults=event.faults,
-                            )
+                    built_in = [e for e in rebuilt.events if e.tool not in mcp_tools]
+                    if built_in:
+                        trace.events = merge_in_order(trace.events, built_in)
             workspace_diff: dict[str, Any] | None = None
             if workspace_host is not None and pre_snapshot is not None:
                 post_snapshot = snapshot_workspace(workspace_host)
