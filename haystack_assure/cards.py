@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from . import behaviours as matrix
-from .confidence import CONFIDENCE, failure_bound
+from .confidence import CONFIDENCE, failure_bound, minimum_runs
 from .runner import HELD, VARIED, category
 
 TRUSTED, NOT_TRUSTED, NEEDS_REVIEW = "can be trusted", "cannot be trusted", "needs human review"
@@ -58,8 +58,9 @@ _MEANING = {
 _LISTED = 8  # conditions named on a page before the rest are counted
 
 
-def verdicts(summary: Mapping[str, Any], *, min_runs: int = 1) -> list[dict[str, Any]]:
+def verdicts(summary: Mapping[str, Any], *, min_runs: int | None = None) -> list[dict[str, Any]]:
     """One entry per capability of the suite: its verdict and what the verdict rests on."""
+    min_runs = minimum_runs(summary, min_runs)
     scenarios = {scenario["id"]: scenario for scenario in summary["scenarios"]}
     listed = {entry["id"]: entry for entry in summary.get("behaviours") or []}
     voided = [
@@ -75,7 +76,7 @@ def verdicts(summary: Mapping[str, Any], *, min_runs: int = 1) -> list[dict[str,
     ]
 
 
-def write(summary: Mapping[str, Any], out_dir: Path, *, min_runs: int = 1) -> list[Path]:
+def write(summary: Mapping[str, Any], out_dir: Path, *, min_runs: int | None = None) -> list[Path]:
     """Write one page per capability into `out_dir/capabilities`. Returns the pages."""
     found = verdicts(summary, min_runs=min_runs)
     if not found:

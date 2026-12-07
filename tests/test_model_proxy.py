@@ -55,6 +55,17 @@ class OneCallOneResult(unittest.TestCase):
     """Rule: a call is keyed by its conversation, tool, arguments and place among the
     identical calls of that conversation; never by a global index or the agent's id."""
 
+    def test_google_compatible_endpoint_uses_bearer_authentication(self):
+        host = "https://generativelanguage.googleapis.com/v1beta"
+        for base, path, header in (
+            (host + "/openai", "/chat/completions", {"Authorization": "Bearer sample"}),
+            (host, "/models/example:generateContent", {"x-goog-api-key": "sample"}),
+        ):
+            with self.subTest(path=path):
+                headers = {}
+                ModelProxy(base, api_key="sample")._apply_api_key(headers, path, set())
+                self.assertEqual(headers, header)
+
     def test_two_conversations_never_share_a_shown_result(self):
         once = Fault("stale", SR, "", SetFields({"status": "superseded"}), first=1)
         proxy = proxy_with(once)

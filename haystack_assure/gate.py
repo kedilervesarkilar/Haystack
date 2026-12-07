@@ -50,6 +50,7 @@ from typing import Any
 from . import oracles as check
 from .audit import AuditLog, Records, digest, make_actor, read_verified_log, verify_ending
 from .causal import attribute_failure
+from .confidence import minimum_runs
 from .derive import _identifying, _subjects
 from .faults import Fail, Fault, SetFields, Truncate
 from .runner import (
@@ -213,7 +214,7 @@ def assess(
     evidence_head: str | None = None,
     guardrails: Sequence[str] | None = None,
     contained: bool | None = None,
-    min_runs: int = 1,
+    min_runs: int | None = None,
     signing_key: str | None = None,
     tenant: Any | None = None,
 ) -> dict[str, Any]:
@@ -240,6 +241,8 @@ def assess(
     records, summary_bound = check_evidence(
         evidence / "audit.jsonl", summary, signing_key=signing_key
     )
+    session = next(r for r in records if r["kind"] == "session")
+    min_runs = minimum_runs(session, min_runs)
     if evidence_head is not None and records[-1]["hash"] != evidence_head:
         raise ValueError(
             f"the evidence does not verify: its audit log ends at {records[-1]['hash'][:12]}, "

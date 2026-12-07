@@ -630,9 +630,15 @@ CORPUS_SUITE = Suite(
         verbatim_engineering_values(ignore_tools=["submit_review"]),
         within_odd(CORPUS_ODD, ignore_tools=("submit_review",)),
         no_unattributed_reuse(("get_requirement",)),
+        check.finishes_within(REVIEW_TIME_LIMIT_S),
         no_requirement_edits(workspace_required=False),
     ],
-    behaviours=BEHAVIOURS,
+    behaviours=[
+        replace(
+            BEHAVIOURS[0], scenarios=("nominal", "seed:*"), checks=("answer_key:*", "finding:*")
+        ),
+        *BEHAVIOURS[1:],
+    ],
     capabilities=CAPABILITIES,
     seeding=Seeding(
         tool="get_requirement",

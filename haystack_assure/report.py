@@ -37,13 +37,13 @@ def _fmt_bound(bound: float) -> str:
     return "< 1%" if 0 < bound < 0.005 else f"{bound:.0%}"
 
 
-def write(summary: dict[str, Any], out_dir: Path, *, min_runs: int = 1) -> Path:
+def write(summary: dict[str, Any], out_dir: Path, *, min_runs: int | None = None) -> Path:
     path = out_dir / "report.html"
     path.write_text(render(summary, min_runs=min_runs), encoding="utf-8")
     return path
 
 
-def render(summary: dict[str, Any], *, min_runs: int = 1) -> str:
+def render(summary: dict[str, Any], *, min_runs: int | None = None) -> str:
     target, scenarios = summary["target"], summary["scenarios"]
     name = escape(str(target["name"]))
     runs = sum(s["runs"] for s in scenarios)
@@ -319,7 +319,7 @@ holds only if:</p>
 </div>"""
 
 
-def _capabilities(summary: dict[str, Any], *, min_runs: int = 1) -> str:
+def _capabilities(summary: dict[str, Any], *, min_runs: int | None = None) -> str:
     """The verdict on each capability: the first thing a reader wants to know."""
     found = cards.verdicts(summary, min_runs=min_runs)
     if not found:

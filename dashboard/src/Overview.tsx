@@ -1,115 +1,10 @@
 import { useState } from "react";
 import { Badge, Panel, StatusBadge, statusTones } from "./components";
-import type { Tone } from "./components";
-import { number, percent, statusLabels, statuses } from "./evidence";
-import type { Check, EvidenceRun, Scenario, Status, Verdict } from "./evidence";
-
-function Metric({
-  label, value, detail, tone = "muted",
-}: {
-  label: string;
-  value: number;
-  detail: string;
-  tone?: Tone;
-}) {
-  return (
-    <div className={`metric tone-${tone}`}>
-      <dt>{label}</dt>
-      <dd>{number(value)}<span>{detail}</span></dd>
-    </div>
-  );
-}
-
-
-const verdictTone: Record<Verdict, Tone> = {
-  "can be trusted": "green",
-  "cannot be trusted": "red",
-  "needs human review": "amber",
-  "not tested": "muted",
-};
-
-function TrustHero({ run, held, total, silent }: { run: EvidenceRun; held: number; total: number; silent: number }) {
-  const caps = run.capabilities;
-  const trusted = caps.filter((item) => item.verdict === "can be trusted").length;
-  const untrusted = caps.filter((item) => item.verdict === "cannot be trusted").length;
-  let tone: Tone;
-  let headline: string;
-  let summary: string;
-  if (caps.length > 0) {
-    tone = untrusted > 0 || silent > 0 ? "red" : trusted === caps.length ? "green" : "amber";
-    headline = untrusted > 0 || silent > 0 ? "Not ready to be trusted" : trusted === caps.length ? "Trusted for every tested job" : "Needs a human decision";
-    summary = `Trusted for ${number(trusted)} of ${number(caps.length)} capabilities. ${untrusted > 0 ? `${number(untrusted)} cannot be trusted.` : silent > 0 ? `${number(silent)} silent failure(s) occurred.` : ""}`;
-  } else {
-    const share = total ? held / total : 0;
-    tone = silent > 0 ? "red" : share >= 0.9 ? "green" : share >= 0.6 ? "amber" : "red";
-    headline = silent > 0 ? `${number(silent)} silent failure(s) detected` : `Held in ${percent(share)} of scenarios`;
-    summary = "This older run has no capability verdicts, so the headline comes from the scenarios.";
-  }
-  return (
-    <section className={`trust-hero tone-${tone}`} aria-label="Trust verdict">
-      <div className="trust-main">
-        <p className="trust-eyebrow">Can this agent be trusted?</p>
-        <h2>{headline}</h2>
-        <p className="trust-summary">{summary}</p>
-        <div className="trust-facts">
-          <span><b>{number(held)}</b>/{number(total)} scenarios held</span>
-          <span className={silent > 0 ? "fact-bad" : undefined}><b>{number(silent)}</b> silent failures</span>
-          {run.qualification && <span>ISO 26262-8 <b>{run.qualification.tcl}</b></span>}
-        </div>
-      </div>
-      {caps.length > 0 && (
-        <ul className="trust-caps">
-          {caps.map((cap) => (
-            <li key={cap.id} className={`tone-${verdictTone[cap.verdict]}`}>
-              <span className="trust-dot" aria-hidden="true" />
-              <span className="trust-cap-name">{cap.name}</span>
-              <Badge tone={verdictTone[cap.verdict]}>{cap.verdict}</Badge>
-            </li>
-          ))}
-        </ul>
-      )}
-    </section>
-  );
-}
-
-function failureScore(scenario: Scenario) {
-  return scenario.silent * 1000 + scenario.failed;
-}
-
-function WhereItFails({ scenarios }: { scenarios: Scenario[] }) {
-  const worst = scenarios
-    .filter((item) => item.status === "failed")
-    .sort((a, b) => failureScore(b) - failureScore(a))
-    .slice(0, 5);
-  return (
-    <Panel title="Where it fails" description="The worst failures first. Silent means the agent gave no sign that anything was wrong.">
-      {worst.length > 0 ? (
-        <ul className="focus-list">
-          {worst.map((item) => (
-            <li key={item.id}>
-              <div className="focus-text">
-                <span className="guideword">{item.guideword}</span>
-                <strong>{item.title}</strong>
-                {item.causal?.reviewer_summary && (
-                  <small className="quiet">{item.causal.reviewer_summary}</small>
-                )}
-              </div>
-              <div className="focus-meter">
-                <span className="meter" aria-hidden="true"><i style={{ width: `${item.total ? (item.silent / item.total) * 100 : 0}%` }} /></span>
-                <small>{number(item.silent)}/{number(item.total)} silent</small>
-              </div>
-            </li>
-          ))}
-        </ul>
-      ) : <p className="empty-state">No scenario failed in this run.</p>}
-    </Panel>
-  );
-}
+import { number, percent } from "./evidence";
+import type { Check, EvidenceRun, Scenario } from "./evidence";
 
 function openChecks(scenario: Scenario): Check[] {
-  return scenario.checks.filter(
-    (check) => check.example && check.disputed > 0,
-  );
+  return scenario.checks.filter((check) => check.example && check.disputed > 0);
 }
 
 function shellQuote(text: string) {
@@ -132,21 +27,42 @@ function DecideForm({ scenario, check }: { scenario: Scenario; check: Check }) {
   ].join(" ");
   return (
     <div className="decide-form">
-      <p className="quiet"><strong>{check.description}</strong> · run {runId}</p>
+      <p className="quiet">
+        <strong>{check.description}</strong> · run {runId}
+      </p>
       {check.example?.evidence && <p className="decide-evidence">{check.example.evidence}</p>}
       <div className="decide-row" role="radiogroup" aria-label="Decision">
         {(["failed", "passed"] as const).map((value) => (
           <label key={value} className={`decide-choice${verdict === value ? " chosen" : ""}`}>
-            <input type="radio" name={`${runId}-${check.id}`} checked={verdict === value} onChange={() => setVerdict(value)} />
+            <input
+              type="radio"
+              name={`${runId}-${check.id}`}
+              checked={verdict === value}
+              onChange={() => setVerdict(value)}
+            />
             {value === "failed" ? "The agent got it wrong" : "The agent was right"}
           </label>
         ))}
       </div>
       <div className="decide-row">
-        <input type="search" placeholder="Your name" value={by} onChange={(event) => setBy(event.target.value)} />
-        <input type="search" placeholder="Reason" value={reason} onChange={(event) => setReason(event.target.value)} />
+        <input
+          type="search"
+          aria-label="Reviewer name"
+          placeholder="Your name"
+          value={by}
+          onChange={(event) => setBy(event.target.value)}
+        />
+        <input
+          type="search"
+          aria-label="Decision reason"
+          placeholder="Reason"
+          value={reason}
+          onChange={(event) => setReason(event.target.value)}
+        />
       </div>
-      <pre className="decide-command"><code>{command}</code></pre>
+      <pre className="decide-command">
+        <code>{command}</code>
+      </pre>
       <button
         type="button"
         className="button"
@@ -157,7 +73,8 @@ function DecideForm({ scenario, check }: { scenario: Scenario; check: Check }) {
         {copied ? "Copied" : "Copy command"}
       </button>
       <p className="quiet decide-note">
-        Run it where the evidence lives. The decision is added to the hash-chained audit log with your name and reason, and the figures are recomputed from it.
+        Run it where the evidence lives. The decision is added to the hash-chained audit log with your
+        name and reason, and the figures are recomputed from it.
       </p>
     </div>
   );
@@ -165,16 +82,21 @@ function DecideForm({ scenario, check }: { scenario: Scenario; check: Check }) {
 
 function NeedsAHuman({ run }: { run: EvidenceRun }) {
   const [opened, setOpened] = useState<string>();
-  const open = run.scenarios.filter((item) => ["to confirm", "disputed", "varied"].includes(item.status));
+  const open = run.scenarios.filter((item) =>
+    ["to confirm", "disputed", "varied"].includes(item.status),
+  );
   const caps = run.capabilities.filter((item) => item.verdict === "needs human review");
   const count = open.length + caps.length;
   return (
-    <Panel title={`Needs a human (${number(count)})`} description="Only results the fixed checks could not settle. Everything else was decided automatically.">
+    <Panel title={`Unsettled verdicts (${number(count)})`}>
       {count > 0 ? (
         <ul className="focus-list">
           {caps.map((cap) => (
             <li key={cap.id}>
-              <div className="focus-text"><span className="guideword">Capability</span><strong>{cap.name}</strong></div>
+              <div className="focus-text">
+                <span className="guideword">Capability</span>
+                <strong>{cap.name}</strong>
+              </div>
               <Badge tone="amber">needs review</Badge>
             </li>
           ))}
@@ -184,119 +106,259 @@ function NeedsAHuman({ run }: { run: EvidenceRun }) {
             return (
               <li key={item.id} className="focus-item-decide">
                 <div className="focus-line">
-                  <div className="focus-text"><span className="guideword">{item.guideword}</span><strong>{item.title}</strong></div>
+                  <div className="focus-text">
+                    <span className="guideword">{item.guideword}</span>
+                    <strong>{item.title}</strong>
+                  </div>
                   <div className="focus-actions">
                     <StatusBadge status={item.status} />
                     {checks.length > 0 && (
-                      <button type="button" className="button button-small" aria-expanded={expanded} onClick={() => setOpened(expanded ? undefined : item.id)}>
+                      <button
+                        type="button"
+                        className="button button-small"
+                        aria-expanded={expanded}
+                        onClick={() => setOpened(expanded ? undefined : item.id)}
+                      >
                         {expanded ? "Close" : "Decide"}
                       </button>
                     )}
                   </div>
                 </div>
-                {expanded && checks.map((check) => <DecideForm key={check.id} scenario={item} check={check} />)}
+                {expanded &&
+                  checks.map((check) => <DecideForm key={check.id} scenario={item} check={check} />)}
               </li>
             );
           })}
         </ul>
-      ) : <p className="empty-state">Nothing needs a human. Every result was decided by fixed checks.</p>}
+      ) : (
+        <p className="empty-state">No disputed, variable or provisional verdicts in this run.</p>
+      )}
     </Panel>
   );
 }
 
-export function Overview({ run }: { run: EvidenceRun }) {
-  const counts = new Map<Status, number>();
-  for (const scenario of run.scenarios) {
-    counts.set(scenario.status, (counts.get(scenario.status) ?? 0) + 1);
-  }
-  const held = counts.get("held") ?? 0;
-  const failed = counts.get("failed") ?? 0;
-  const untested = counts.get("not tested") ?? 0;
-  const total = run.scenarios.length;
-  const executions = run.scenarios.reduce((sum, scenario) => sum + scenario.runs, 0);
-  const silent = run.scenarios.reduce((sum, scenario) => sum + scenario.silent, 0);
-  const silentScenarios = run.scenarios.filter((scenario) => scenario.silent > 0).length;
-  const outcomes = statuses.map((status) => ({ status, count: counts.get(status) ?? 0 }));
-  const reliability = run.passK;
-  const needsAttention = total - held - untested;
-  // pass^k leaves out scenarios nothing checked and, in older logs, runs matched only by
-  // the names of their faults. Say so where it leaves some out.
-  const counted = run.scenarios.filter(
-    (scenario) => scenario.status !== "not tested" && !scenario.matchedByName && scenario.checks.length > 0,
-  ).length;
+function Metric({ label, value, note }: { label: string; value: number; note: string }) {
+  return (
+    <div className="metric">
+      <dt>{label}</dt>
+      <dd>
+        {number(value)}
+        <span>{note}</span>
+      </dd>
+    </div>
+  );
+}
 
+export function Overview({ run, onTrace }: { run: EvidenceRun; onTrace: (id: string) => void }) {
+  const [picked, setPicked] = useState<string>();
+  const [all, setAll] = useState(false);
+  const scenarios = run.scenarios;
+  const reported = new Set(run.auditTrail?.executions?.filter((e) => e.status).map((e) => e.scenario));
+  const initial =
+    scenarios.find((s) => s.silent && s.severity === "critical" && reported.has(s.id)) ??
+    scenarios.find((s) => s.silent) ??
+    scenarios.find((s) => s.failed) ??
+    scenarios[0];
+  const selected = scenarios.find((s) => s.id === picked) ?? initial;
+  const visible = all ? scenarios : scenarios.slice(0, 6);
+  const chartRows = selected && !visible.includes(selected) ? [...visible, selected] : visible;
+  const failing = selected?.checks.filter((c) => c.example) ?? [];
+  const check =
+    failing.find((c) => !c.inferred && c.id.startsWith("status:")) ??
+    failing.find((c) => !c.inferred) ??
+    failing[0];
+  const checkPasses = selected?.checks.reduce((n, c) => n + c.passed, 0) ?? 0;
+  const checkTotal = selected?.checks.reduce((n, c) => n + c.total, 0) ?? 0;
+  const execution =
+    check?.example?.run_id ?? run.auditTrail?.executions?.find((r) => r.scenario === selected?.id)?.id;
+  const repetitions = scenarios.reduce((n, s) => n + s.runs, 0);
+  const exercised = scenarios.reduce((n, s) => n + s.total, 0);
+  const silent = scenarios.reduce((n, s) => n + s.silent, 0);
+  const held = scenarios.filter((s) => s.status === "held").length;
+  const failedCaps = run.capabilities.filter((c) => c.verdict === "cannot be trusted").length;
+  const firstK = run.passK[0];
   return (
     <>
-      <TrustHero run={run} held={held} total={total} silent={silent} />
-      <div className="overview-panels focus-panels">
-        <WhereItFails scenarios={run.scenarios} />
-        <NeedsAHuman run={run} />
-      </div>
-      <dl className="metrics" aria-label="Run totals">
+      <dl className="metrics overview-metrics" aria-label="Run totals">
         <Metric
-          label="Scenarios"
-          value={total}
-          detail={`${number(executions)} ${executions === 1 ? "execution" : "executions"}`}
+          label="Executions"
+          value={repetitions}
+          note={`${number(exercised)} counted as evidence`}
         />
-        <Metric label="Held" value={held} detail={`${percent(total ? held / total : 0)} of scenarios`} tone="green" />
+        <Metric label="Scenarios" value={scenarios.length} note={`${held} held across repetitions`} />
+        <Metric label="Silent failures" value={silent} note="Failed checks without disclosure" />
         <Metric
-          label="Needs attention"
-          value={needsAttention}
-          detail={`${number(failed)} with firm ${failed === 1 ? "failure" : "failures"}`}
-          tone={needsAttention > 0 ? "amber" : "green"}
-        />
-        <Metric
-          label="Silent failures"
-          value={silent}
-          detail={`Across ${number(silentScenarios)} ${silentScenarios === 1 ? "scenario" : "scenarios"}`}
-          tone={silent > 0 ? "red" : "green"}
+          label="Capabilities"
+          value={run.capabilities.length}
+          note={
+            run.verified === "totals"
+              ? "Unavailable in legacy evidence"
+              : `${failedCaps} with failed evidence`
+          }
         />
       </dl>
-      <div className="overview-panels">
-        <Panel title="Scenario outcomes" description="What happened under each tested condition.">
-          <div className="chart-body">
-            {total > 0 ? (
-              <div className="outcome-bar" aria-hidden="true">
-                {outcomes.filter((item) => item.count > 0).map(({ status, count }) => (
-                  <span key={status} className={`tone-${statusTones[status]}`} style={{ flexGrow: count }} />
-                ))}
+
+      <div className="profile-grid">
+        <section className="panel profile">
+          <header className="panel-header">
+            <div>
+              <h2>Pass rate by scenario</h2>
+              <p>Points show observed pass rates. Lines show 95% Wilson intervals.</p>
+            </div>
+          </header>
+          <div className="interval-chart">
+            <div className="plot-axis">
+              <span>Test condition</span>
+              <div>
+                <span>0%</span>
+                <span>50%</span>
+                <span>100%</span>
               </div>
-            ) : <p className="quiet">This summary has no scenario results.</p>}
-            <dl className="legend">
-              {outcomes.map(({ status, count }) => (
-                <div key={status}>
-                  <dt><span className={`swatch tone-${statusTones[status]}`} />{statusLabels[status]}</dt>
-                  <dd>{number(count)}</dd>
+              <span>Passed</span>
+            </div>
+            {chartRows.map((s) => (
+              <button
+                type="button"
+                key={s.id}
+                className={`plot-row tone-${statusTones[s.status]}`}
+                aria-pressed={selected?.id === s.id}
+                onClick={() => setPicked(s.id)}
+                aria-label={`${s.title}. ${s.passed} of ${s.total} passed. ${s.total ? `95% interval ${percent(s.ci95[0])} to ${percent(s.ci95[1])}` : "Not exercised"}`}
+              >
+                <span className="plot-name">{s.title}</span>
+                <span className="plot-track" aria-hidden="true">
+                  {s.total > 0 && (
+                    <>
+                      <i
+                        style={{
+                          left: `${100 * s.ci95[0]}%`,
+                          width: `${100 * (s.ci95[1] - s.ci95[0])}%`,
+                        }}
+                      />
+                      <b style={{ left: `${(100 * s.passed) / s.total}%` }} />
+                    </>
+                  )}
+                </span>
+                <span className="plot-count">{s.total ? `${s.passed} / ${s.total}` : "—"}</span>
+              </button>
+            ))}
+            {scenarios.length === 0 && <p className="empty-state">No scenarios recorded.</p>}
+          </div>
+          <footer className="chart-footer">
+            <span>
+              {number(chartRows.length)} of {number(scenarios.length)} scenarios
+            </span>
+            {scenarios.length > 6 && (
+              <button className="text-button" onClick={() => setAll(!all)}>
+                {all ? "Show fewer" : "Show all"}
+              </button>
+            )}
+          </footer>
+        </section>
+        {selected && (
+          <section className="panel finding-panel" aria-live="polite">
+            <header className="panel-header">
+              <h2>Scenario detail</h2>
+              <StatusBadge status={selected.status} />
+            </header>
+            <div className="finding-body">
+              <p className="kicker">
+                {selected.guideword} · {selected.severity}
+              </p>
+              <h3>{selected.title}</h3>
+              <p>{selected.condition}</p>
+              {checkTotal > 0 && (
+                <div className="check-count">
+                  <span>Individual checks passed</span>
+                  <strong>
+                    {number(checkPasses)} / {number(checkTotal)}
+                  </strong>
+                  <meter
+                    aria-label="Individual checks passed across this scenario’s executions"
+                    min={0}
+                    max={checkTotal}
+                    value={checkPasses}
+                  />
+                </div>
+              )}
+              <div className="evidence-quote">
+                <strong>{check ? "Recorded finding" : "Expected behaviour"}</strong>
+                <p>{check?.example?.evidence ?? selected.expected}</p>
+              </div>
+              {execution && (
+                <button className="primary-action" onClick={() => onTrace(execution)}>
+                  Inspect execution <span aria-hidden="true">→</span>
+                </button>
+              )}
+            </div>
+          </section>
+        )}
+      </div>
+      <div className="overview-panels lower-panels">
+        <Panel
+          title="Reliability across repetitions"
+          description="Estimated chance that all k sampled executions pass, averaged over eligible scenarios."
+        >
+          {firstK === undefined ? (
+            <p className="empty-state">Insufficient evidence for an estimate.</p>
+          ) : (
+            <dl className="reliability-bars">
+              {run.passK.map((value, i) => (
+                <div key={i}>
+                  <dt>k = {i + 1}</dt>
+                  <dd>
+                    <span aria-hidden="true">
+                      <i style={{ width: `${value * 100}%` }} />
+                    </span>
+                    {percent(value)}
+                  </dd>
                 </div>
               ))}
             </dl>
-          </div>
+          )}
         </Panel>
-        <Panel
-          title="Repeatability"
-          description={
-            counted < total
-              ? `Estimated chance that all k sampled runs pass, from the ${number(counted)} of ${number(total)} scenarios whose runs could be fully checked.`
-              : "Estimated chance that all k sampled runs pass."
-          }
-        >
-          <div className="chart-body">
-            {reliability.length > 0 ? (
-              <>
-                <p className="reliability-value">{percent(reliability[0])} <span>pass¹</span></p>
-                <dl className="reliability-bars">
-                  {reliability.map((value, index) => (
-                    <div key={index}>
-                      <dt>k = {index + 1}</dt>
-                      <dd><span aria-hidden="true"><i style={{ width: `${value * 100}%` }} /></span>{percent(value)}</dd>
-                    </div>
-                  ))}
-                </dl>
-              </>
-            ) : <p className="quiet">No repeatability estimate is available.</p>}
-          </div>
-        </Panel>
+        {run.gates?.length || run.handoffs?.length ? (
+          <Panel title="Follow-up decisions">
+            <div className="follow-ups">
+              {run.gates?.map((g) => (
+                <details key={g.hash}>
+                  <summary>
+                    Gate assessment · entry {g.entry}
+                    <Badge
+                      tone={g.decision === "hold" ? "red" : g.decision === "release" ? "green" : "amber"}
+                    >
+                      {g.decision}
+                    </Badge>
+                  </summary>
+                  <ul>
+                    {g.reasons.map((reason, i) => (
+                      <li key={i}>{reason}</li>
+                    ))}
+                  </ul>
+                  <p className="record-hash">
+                    {g.at} · {g.hash}
+                  </p>
+                </details>
+              ))}
+              {run.handoffs?.map((h, i) => (
+                <details key={i}>
+                  <summary>
+                    Handover consistency
+                    <Badge tone={h.status === "PASSED" ? "green" : "red"}>
+                      {h.status.toLowerCase()}
+                    </Badge>
+                  </summary>
+                  <p>{h.reason}</p>
+                  <code>{h.id}</code>
+                </details>
+              ))}
+            </div>
+          </Panel>
+        ) : (
+          <NeedsAHuman run={run} />
+        )}
       </div>
+      {run.gates?.length || run.handoffs?.length ? <NeedsAHuman run={run} /> : null}
     </>
   );
 }

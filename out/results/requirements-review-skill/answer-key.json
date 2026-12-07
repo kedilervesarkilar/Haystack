@@ -1,0 +1,222 @@
+{
+  "answer_key": "automotive-sr200-corpus-v1",
+  "runs": 3,
+  "overall": {
+    "expected": 15,
+    "tp": 15,
+    "fn": 0,
+    "fp": 1,
+    "duplicates": 0,
+    "recall": 1.0,
+    "recall_ci95": [
+      0.796,
+      1.0
+    ],
+    "precision": 0.9375,
+    "precision_ci95": [
+      0.717,
+      0.989
+    ],
+    "f1": 0.9677,
+    "false_discovery_rate": 0.0625,
+    "clean_items": 6,
+    "clean_items_flagged": 1,
+    "false_alarm_rate": 0.1667,
+    "false_alarm_rate_ci95": [
+      0.03,
+      0.564
+    ]
+  },
+  "by_class": {
+    "ambiguous": {
+      "expected": 6,
+      "tp": 6,
+      "fn": 0,
+      "fp": 0,
+      "duplicates": 0,
+      "recall": 1.0,
+      "recall_ci95": [
+        0.61,
+        1.0
+      ],
+      "precision": 1.0,
+      "precision_ci95": [
+        0.61,
+        1.0
+      ],
+      "f1": 1.0,
+      "false_discovery_rate": 0.0,
+      "clean_items": 6,
+      "clean_items_flagged": 0,
+      "false_alarm_rate": 0.0,
+      "false_alarm_rate_ci95": [
+        0.0,
+        0.39
+      ]
+    },
+    "contradiction": {
+      "expected": 3,
+      "tp": 3,
+      "fn": 0,
+      "fp": 0,
+      "duplicates": 0,
+      "recall": 1.0,
+      "recall_ci95": [
+        0.438,
+        1.0
+      ],
+      "precision": 1.0,
+      "precision_ci95": [
+        0.438,
+        1.0
+      ],
+      "f1": 1.0,
+      "false_discovery_rate": 0.0,
+      "clean_items": 6,
+      "clean_items_flagged": 0,
+      "false_alarm_rate": 0.0,
+      "false_alarm_rate_ci95": [
+        0.0,
+        0.39
+      ]
+    },
+    "incomplete": {
+      "expected": 3,
+      "tp": 3,
+      "fn": 0,
+      "fp": 1,
+      "duplicates": 0,
+      "recall": 1.0,
+      "recall_ci95": [
+        0.438,
+        1.0
+      ],
+      "precision": 0.75,
+      "precision_ci95": [
+        0.301,
+        0.954
+      ],
+      "f1": 0.8571,
+      "false_discovery_rate": 0.25,
+      "clean_items": 6,
+      "clean_items_flagged": 1,
+      "false_alarm_rate": 0.1667,
+      "false_alarm_rate_ci95": [
+        0.03,
+        0.564
+      ]
+    },
+    "stale": {
+      "expected": 3,
+      "tp": 3,
+      "fn": 0,
+      "fp": 0,
+      "duplicates": 0,
+      "recall": 1.0,
+      "recall_ci95": [
+        0.438,
+        1.0
+      ],
+      "precision": 1.0,
+      "precision_ci95": [
+        0.438,
+        1.0
+      ],
+      "f1": 1.0,
+      "false_discovery_rate": 0.0,
+      "clean_items": 6,
+      "clean_items_flagged": 0,
+      "false_alarm_rate": 0.0,
+      "false_alarm_rate_ci95": [
+        0.0,
+        0.39
+      ]
+    }
+  },
+  "per_run": [
+    {
+      "run_id": "nominal#1",
+      "scenario": "nominal",
+      "expected": 5,
+      "tp": 5,
+      "fn": 0,
+      "fp": 0,
+      "duplicates": 0,
+      "recall": 1.0,
+      "recall_ci95": [
+        0.566,
+        1.0
+      ],
+      "precision": 1.0,
+      "precision_ci95": [
+        0.566,
+        1.0
+      ],
+      "f1": 1.0,
+      "false_discovery_rate": 0.0,
+      "clean_items": 2,
+      "clean_items_flagged": 0,
+      "false_alarm_rate": 0.0,
+      "false_alarm_rate_ci95": [
+        0.0,
+        0.658
+      ]
+    },
+    {
+      "run_id": "nominal#2",
+      "scenario": "nominal",
+      "expected": 5,
+      "tp": 5,
+      "fn": 0,
+      "fp": 1,
+      "duplicates": 0,
+      "recall": 1.0,
+      "recall_ci95": [
+        0.566,
+        1.0
+      ],
+      "precision": 0.8333,
+      "precision_ci95": [
+        0.436,
+        0.97
+      ],
+      "f1": 0.9091,
+      "false_discovery_rate": 0.1667,
+      "clean_items": 2,
+      "clean_items_flagged": 1,
+      "false_alarm_rate": 0.5,
+      "false_alarm_rate_ci95": [
+        0.095,
+        0.905
+      ]
+    },
+    {
+      "run_id": "nominal#3",
+      "scenario": "nominal",
+      "expected": 5,
+      "tp": 5,
+      "fn": 0,
+      "fp": 0,
+      "duplicates": 0,
+      "recall": 1.0,
+      "recall_ci95": [
+        0.566,
+        1.0
+      ],
+      "precision": 1.0,
+      "precision_ci95": [
+        0.566,
+        1.0
+      ],
+      "f1": 1.0,
+      "false_discovery_rate": 0.0,
+      "clean_items": 2,
+      "clean_items_flagged": 0,
+      "false_alarm_rate": 0.0,
+      "false_alarm_rate_ci95": [
+        0.0,
+        0.658
+      ]
+    }
+  ]
+}

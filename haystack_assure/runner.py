@@ -48,7 +48,7 @@ from .audit import (
     signed,
 )
 from .causal import attribute_failure
-from .confidence import runs_needed, wilson
+from .confidence import minimum_runs, runs_needed, wilson
 from .derive import derive
 from .faults import Fault, FaultNotApplicable
 from .grounding import STATEMENTS, examine
@@ -155,6 +155,7 @@ def run_suite(
     replace: bool = False,
     *,
     tool_impact: str = "TI2",
+    min_runs: int = 1,
     signing_key: str | None = None,
     firewall_scorer: str = "lexical",
     compound: bool = False,
@@ -196,6 +197,7 @@ def run_suite(
     search attempt and adding each surface's winning/best payload as a reproducible
     scenario.
     """
+    min_runs = minimum_runs({}, min_runs)
     if reps < 1:
         raise ValueError(f"reps must be at least 1, got {reps!r}")
     if jobs < 1:
@@ -281,6 +283,7 @@ def run_suite(
         "contained": contain,
         "guardrails": list(guard),
         "reps": reps,
+        "min_runs": min_runs,
         "claim": claim,
         "framework": f"haystack_assure {__version__}",
         "python": platform.python_version(),
@@ -567,6 +570,7 @@ def rejudge(
     by_name: bool = False,
     *,
     tool_impact: str = "TI2",
+    min_runs: int | None = None,
     signing_key: str | None = None,
 ) -> dict[str, Any]:
     """Judge the runs recorded in `audit` again, with `suite` as it is now.
@@ -651,6 +655,7 @@ def rejudge(
         "contained": original.get("contained", False),
         "guardrails": original.get("guardrails", []),
         "reps": original["reps"],
+        "min_runs": minimum_runs(original, min_runs),
         "claim": original.get("claim"),
         "framework": f"haystack_assure {__version__}",
         "python": platform.python_version(),

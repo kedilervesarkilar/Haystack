@@ -5,7 +5,7 @@ import type { Check, Scenario } from "./evidence";
 
 const pageSize = 10;
 
-function CheckEvidence({ check }: { check: Check }) {
+function CheckEvidence({ check, onTrace }: { check: Check; onTrace: (id: string) => void }) {
   const failure = check.total - check.passed - check.disputed;
   const tone = check.total === 0 ? "muted" : failure > 0 ? "red" : check.disputed > 0 ? "amber" : "green";
   const label = !check.total
@@ -18,14 +18,15 @@ function CheckEvidence({ check }: { check: Check }) {
       <div>
         <strong>{check.description}</strong>
         <p>{check.dimension}{check.inferred && " · Inferred"}</p>
-        {check.example && <p className="check-example">{check.example.run_id} · {check.example.evidence}</p>}
+        {check.example && <p className="check-example">{check.example.evidence}{" "}
+          <button className="text-button" onClick={() => onTrace(check.example!.run_id)}>{check.example.run_id} →</button></p>}
       </div>
       <Badge tone={tone}>{label}</Badge>
     </li>
   );
 }
 
-function ScenarioDetail({ scenario }: { scenario: Scenario }) {
+function ScenarioDetail({ scenario, onTrace }: { scenario: Scenario; onTrace: (id: string) => void }) {
   return (
     <div className="scenario-detail">
       {scenario.matchedByName && (
@@ -46,13 +47,13 @@ function ScenarioDetail({ scenario }: { scenario: Scenario }) {
       </dl>
       <h3>Checks</h3>
       {scenario.checks.length > 0
-        ? <ul className="check-list">{scenario.checks.map((check) => <CheckEvidence key={check.id} check={check} />)}</ul>
+        ? <ul className="check-list">{scenario.checks.map((check) => <CheckEvidence key={check.id} check={check} onTrace={onTrace} />)}</ul>
         : <p className="quiet">No checks were recorded for this scenario.</p>}
     </div>
   );
 }
 
-export function Scenarios({ scenarios }: { scenarios: Scenario[] }) {
+export function Scenarios({ scenarios, onTrace }: { scenarios: Scenario[]; onTrace: (id: string) => void }) {
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState("all");
   const [guideword, setGuideword] = useState("all");
@@ -121,7 +122,7 @@ export function Scenarios({ scenarios }: { scenarios: Scenario[] }) {
                       <td className="numeral">{scenario.total ? `${number(scenario.passed)} / ${number(scenario.total)}` : "—"}</td>
                       <td className={scenario.silent ? "numeral silent" : "numeral quiet"}>{number(scenario.silent)}</td>
                     </tr>
-                    {expanded && <tr id={detailsId}><td colSpan={5}><ScenarioDetail scenario={scenario} /></td></tr>}
+                    {expanded && <tr id={detailsId}><td colSpan={5}><ScenarioDetail scenario={scenario} onTrace={onTrace} /></td></tr>}
                   </Fragment>
                 );
               })}

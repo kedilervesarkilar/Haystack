@@ -181,7 +181,21 @@ export type AuditEvent = {
   faults: string[];
   agentId?: string | null;
   tenantId?: string | null;
+  role?: string | null;
+  request?: string;
+  response?: string;
 };
+
+export type ExecutionRecord = {
+  id: string; scenario: string; hash: string; steps: number; output?: string; status?: string;
+};
+
+export type ChecklistRow = {
+  id: string; requirement: string; state: "shown" | "partly shown" | "not shown"; evidence: string;
+};
+
+type GateEntry = { entry: number; decision: string; at: string; hash: string; reasons: string[] };
+type Handoff = { id: string; status: string; reason: string };
 
 export type AuditTrail = {
   recordCount: number;
@@ -189,6 +203,7 @@ export type AuditTrail = {
   llmCallCount: number;
   tools: string[];
   events: AuditEvent[];
+  executions?: ExecutionRecord[];
 };
 
 export type EvidenceRun = {
@@ -211,6 +226,10 @@ export type EvidenceRun = {
   isolation?: Isolation;
   gsn?: GsnSummary;
   auditTrail?: AuditTrail;
+  checklist?: ChecklistRow[];
+  minRuns?: number;
+  gates?: GateEntry[];
+  handoffs?: Handoff[];
 };
 
 type Fields = Record<string, unknown>;
@@ -325,12 +344,34 @@ function isAuditEvent(value: unknown): value is AuditEvent {
     optionalString(value.timestamp) && optionalFinite(value.durationMs) &&
     (value.llmCall === undefined || typeof value.llmCall === "boolean") &&
     optionalString(value.error) && optionalString(value.agentId) &&
-    optionalString(value.tenantId);
+    optionalString(value.tenantId) && optionalString(value.role) &&
+    (value.request === undefined || string(value.request)) &&
+    (value.response === undefined || string(value.response));
 }
 
 function isAuditTrail(value: unknown): value is AuditTrail {
   return record(value) && counts(value, ["recordCount", "eventCount", "llmCallCount"]) &&
-    arrayOf(value.tools, string) && arrayOf(value.events, isAuditEvent);
+    arrayOf(value.tools, string) && arrayOf(value.events, isAuditEvent) &&
+    (value.executions === undefined || arrayOf(value.executions, isExecution));
+}
+
+function isExecution(value: unknown): value is ExecutionRecord {
+  return record(value) && strings(value, ["id", "scenario", "hash"]) && count(value.steps) &&
+    (value.output === undefined || string(value.output)) && optionalString(value.status);
+}
+
+function isChecklistRow(value: unknown): value is ChecklistRow {
+  return record(value) && strings(value, ["id", "requirement", "evidence"]) &&
+    ["shown", "partly shown", "not shown"].some((state) => value.state === state);
+}
+
+function isGateEntry(value: unknown): value is GateEntry {
+  return record(value) && count(value.entry) && strings(value, ["at", "hash", "decision"]) &&
+    arrayOf(value.reasons, string);
+}
+
+function isHandoff(value: unknown): value is Handoff {
+  return record(value) && strings(value, ["id", "status", "reason"]);
 }
 
 function isProvenance(value: unknown): value is Provenance {
@@ -366,6 +407,10 @@ function isRun(value: unknown): value is EvidenceRun {
     arrayOf(value.guardrails, string) && typeof value.contained === "boolean" &&
     arrayOf(value.passK, rate) && arrayOf(value.scenarios, isScenario) &&
     arrayOf(value.capabilities, isCapability) &&
+    (value.minRuns === undefined || (count(value.minRuns) && Number(value.minRuns) > 0)) &&
+    (value.checklist === undefined || arrayOf(value.checklist, isChecklistRow)) &&
+    (value.gates === undefined || arrayOf(value.gates, isGateEntry)) &&
+    (value.handoffs === undefined || arrayOf(value.handoffs, isHandoff)) &&
     (value.verified === undefined || verificationLevels.some((level) => level === value.verified)) &&
     (value.voidedSince === undefined || arrayOf(value.voidedSince, string)) &&
     (value.decidedSince === undefined || count(value.decidedSince)) &&

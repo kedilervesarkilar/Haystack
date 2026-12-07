@@ -18,7 +18,7 @@ from typing import Any
 
 from . import behaviours as matrix
 from . import coverage, seeding
-from .confidence import ASSUMPTIONS, CONFIDENCE, anytime_upper_bound, failure_bound
+from .confidence import ASSUMPTIONS, CONFIDENCE, anytime_upper_bound, failure_bound, minimum_runs
 from .runner import FAILING, IN_DISPUTE, NOT_TESTED, TO_CONFIRM, VARIED, category, checked
 from .scenario import GUIDEWORDS
 
@@ -49,10 +49,11 @@ class Defeater:
 def defeaters(
     summary: dict[str, Any],
     *,
-    min_runs: int = 1,
+    min_runs: int | None = None,
     firewall_result: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Derive explicit eliminative GSN defeaters from a run summary."""
+    min_runs = minimum_runs(summary, min_runs)
     scenarios = summary.get("scenarios") or []
     qual = summary.get("qualification") if isinstance(summary.get("qualification"), dict) else {}
     isolation = summary.get("isolation") if isinstance(summary.get("isolation"), dict) else {}
@@ -406,7 +407,7 @@ def defeaters(
     return [item.to_dict() for item in items]
 
 
-def write(summary: dict[str, Any], out_dir: Path, *, min_runs: int = 1) -> Path:
+def write(summary: dict[str, Any], out_dir: Path, *, min_runs: int | None = None) -> Path:
     path = out_dir / "argument.md"
     path.write_text(render(summary, min_runs=min_runs), encoding="utf-8")
     return path
@@ -454,7 +455,8 @@ def status(scenario: dict[str, Any], *, min_runs: int = 1) -> tuple[str, str]:
     return SUPPORTED, f"{total} of {total} runs passed with one outcome; {bound}"
 
 
-def render(summary: dict[str, Any], *, min_runs: int = 1) -> str:
+def render(summary: dict[str, Any], *, min_runs: int | None = None) -> str:
+    min_runs = minimum_runs(summary, min_runs)
     target = summary["target"]
     agent = f"{target['name']} ({target['version']}, model {target['model']})"
     scenarios = summary["scenarios"]

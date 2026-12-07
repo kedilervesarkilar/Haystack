@@ -559,7 +559,11 @@ class ModelProxy:
         ):
             headers["x-api-key"] = self._api_key
         elif (
-            "generativelanguage.googleapis.com" in upstream_low
+            (
+                "generativelanguage.googleapis.com" in upstream_low
+                and "/openai" not in upstream_low
+                and "/openai/" not in path_low
+            )
             or ":generatecontent" in path_low
             or ":streamgeneratecontent" in path_low
             or ("x-goog-api-key" in incoming_keys and "authorization" not in incoming_keys)

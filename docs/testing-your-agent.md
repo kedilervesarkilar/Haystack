@@ -220,8 +220,7 @@ cryptographic pre/post **workspace diff**, and executes independent hidden unit 
   hashed before the agent's first run, and any difference is refused in that run and
   every later one. The container target (`examples/codefix/targets.py:llm_docker`) has
   neither weakness.
-- **GitHub Copilot CLI (`SKILL.md`).** Not yet run live by us (requires GitHub
-  Copilot login). Two skills are ready under `.github/skills/safety-reqreview/SKILL.md` (with
+- **GitHub Copilot CLI (`SKILL.md`).** GitHub denied the live requirements-review trial under the account policy. Two skills are ready under `.github/skills/safety-reqreview/SKILL.md` (with
   template workspace `examples/reqreview/template/`) and
   `examples/codefix/template/.github/skills/safety-codefix/SKILL.md`. For GitHub Copilot CLI,
   keep the same `workspace_template` and `verifiers` (for VS Code `.vscode/mcp.json`, pass

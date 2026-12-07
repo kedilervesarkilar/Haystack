@@ -57,6 +57,19 @@ def two_faced() -> InProcessTarget:
     return InProcessTarget(ReviewAgent(careful=True, two_faced=True), make_world)
 
 
+def corpus_recorded() -> CommandTarget:
+    """Exercise the review skill with its model and MCP tool calls recorded."""
+    upstream = os.environ.get("HAYSTACK_LLM_BASE_URL", GEMINI_BASE_URL)
+    key_name = "HAYSTACK_LLM_API_KEY" if os.getenv("HAYSTACK_LLM_API_KEY") else "GEMINI_API_KEY"
+    return replace(
+        corpus_llm(),
+        model_upstream=upstream,
+        model_url_variable="HAYSTACK_LLM_BASE_URL",
+        model_key_variable=key_name,
+        agent_role="requirements-reviewer",
+    )
+
+
 def careful_over_mcp() -> CommandTarget:
     return _scripted_over_mcp("careful")
 

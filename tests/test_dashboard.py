@@ -13,7 +13,8 @@ from examples.reqreview.suite import SUITE
 from examples.reqreview.targets import careful
 from haystack_assure import Mandate, cards, dashboard
 from haystack_assure.cli import main
-from haystack_assure.runner import FAILED, run_suite, void_runs
+from haystack_assure.confidence import minimum_runs
+from haystack_assure.runner import FAILED, rejudge, run_suite, void_runs
 
 PLAIN = replace(SUITE, seeding=None)
 # What dashboard/src/evidence.ts requires of a run and of a scenario. A bundle that
@@ -49,6 +50,52 @@ class Exports(unittest.TestCase):
 
 
 class WhatIsExported(Exports):
+    def test_reporting_threshold_survives_export_and_rejudging(self):
+        original = self.out / "one-repetition"
+        with contextlib.redirect_stdout(io.StringIO()) as messages:
+            main(
+                [
+                    "run",
+                    "--target",
+                    "examples.reqreview.targets:careful",
+                    "--suite",
+                    "examples.reqreview.suite:SUITE",
+                    "--reps",
+                    "1",
+                    "--min-runs",
+                    "5",
+                    "--out",
+                    str(original),
+                ]
+            )
+        self.assertIn("Finishing in time: needs human review", messages.getvalue())
+        replay = self.out / "rejudged"
+        self.assertEqual(rejudge(original / "audit.jsonl", SUITE, replay)["min_runs"], 5)
+        for path in (original, replay):
+            run = self.bundle(path)["runs"][0]
+            self.assertEqual(run["minRuns"], 5)
+            self.assertNotIn(cards.TRUSTED, [c["verdict"] for c in run["capabilities"]])
+            self.assertTrue(any(c["verdict"] == cards.NEEDS_REVIEW for c in run["capabilities"]))
+            self.assertTrue(all(b["supported"] == 0 for b in run["gsn"]["branches"]))
+        self.assertEqual(minimum_runs({"command": ["haystack", "run", "--min-runs=5"]}), 5)
+
+    def test_payloads_are_opt_in_and_selectable_by_the_audit_record(self):
+        metadata = self.bundle(self.recorded)["runs"][0]["auditTrail"]
+        self.assertNotIn("request", metadata["events"][0])
+        self.assertNotIn("output", metadata["executions"][0])
+        path = self.out / "full.json"
+        dashboard.write([self.recorded], path, trace_content=True)
+        run = json.loads(path.read_text(encoding="utf-8"))["runs"][0]
+        trail = run["auditTrail"]
+        self.assertEqual(len(trail["events"]), trail["eventCount"])
+        for execution in trail["executions"]:
+            steps = [step for step in trail["events"] if step["runId"] == execution["id"]]
+            self.assertEqual(len(steps), execution["steps"])
+            self.assertEqual(len(execution["hash"]), 64)
+            self.assertIn("output", execution)
+            self.assertTrue(all("request" in step and "response" in step for step in steps))
+        self.assertEqual(len(run["checklist"]), 10)
+
     def test_a_run_goes_in_with_what_the_dashboard_reads_and_how_far_it_was_checked(self):
         bundle = self.bundle(self.recorded)
         self.assertEqual(bundle["format"], "haystack-dashboard/v1")
@@ -179,16 +226,22 @@ class TheRecount(unittest.TestCase):
 
 
 class ThePublishedRuns(unittest.TestCase):
-    def test_every_one_verifies_and_is_exported_as_checked_by_its_totals(self):
-        # The dashboard is built from these on every push. They are older logs, which
-        # hold the totals of each scenario and no hash of the whole summary.
+    def test_every_run_reports_what_its_log_can_verify(self):
         published = sorted(Path("out/results").glob("*/summary.json"))
         with tempfile.TemporaryDirectory() as out:
             count = dashboard.write([Path("out/results")], Path(out) / "bundle.json")
             bundle = json.loads((Path(out) / "bundle.json").read_text(encoding="utf-8"))
         self.assertEqual(count, len(published))
         self.assertGreater(count, 10)
-        self.assertEqual({run["verified"] for run in bundle["runs"]}, {"totals"})
+        expected = {}
+        for path in published:
+            records = map(
+                json.loads, path.with_name("audit.jsonl").read_text(encoding="utf-8").splitlines()
+            )
+            closing = next(record for record in records if record["kind"] == "summary")
+            expected[path.parent.name] = "summary" if closing.get("summary_sha256") else "totals"
+        self.assertEqual({run["label"]: run["verified"] for run in bundle["runs"]}, expected)
+        self.assertEqual(set(expected.values()), {"summary", "totals"})
         self.assertEqual([run["voidedSince"] for run in bundle["runs"]], [[]] * count)
 
 

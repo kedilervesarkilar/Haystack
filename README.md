@@ -1,15 +1,9 @@
-<p align="center">
-  <img src="docs/banner.webp" alt="Haystack: a detective with a magnifying glass searching a haystack" width="100%">
-</p>
+# Haystack
 
-<h1 align="center">Haystack</h1>
+Test an engineering agent under failure conditions, compare its report with the recorded
+tool calls, and turn a failure into a repeatable test.
 
-<p align="center">
-  <b>Finds the needle: the one run where an AI agent broke a safety rule and reported that all was well.</b><br>
-  An assurance framework for AI agents in safety-critical engineering.
-</p>
-
-<p align="center">
+<p>
   <a href="#what-a-finding-looks-like">A finding</a> ·
   <a href="#what-a-gate-decision-looks-like">The gate</a> ·
   <a href="#how-it-works">How it works</a> ·
@@ -23,6 +17,14 @@
 ---
 
 ## What this project does
+
+**Try the recorded review.** The evidence dashboard opens on twelve executions of the
+requirements-review skill. Select the temperature scenario and choose **Inspect execution**.
+The SR-206 tool response contains 260 °C, outside the skill's 125 °C limit. All three
+reviews reported `complete`. The report, capability verdicts, gate decision and reusable
+outage test are available offline. [Run evidence](out/results/requirements-review-skill/report.html) · [Three-minute demo](docs/pitch.md#6-three-minute-demo) · [Challenge checklist](docs/checklist.md)
+
+[![Haystack dashboard with four test conditions, their pass rates and the temperature finding](docs/dashboard.webp)](#evidence-dashboard)
 
 Haystack is an independent, zero-dependency assurance framework for AI agents, built for
 safety-critical engineering workflows (automotive, ISO 26262, IEC 61508, EU AI Act).
@@ -116,9 +118,10 @@ to an agent someone else built. It:
   and ISO 26262-5 PMHF ceilings), unattributed short-circuit reuse detection, unit-aware
   ODD drift detection, IFC/ETDI policy checks, leaked secrets, undeclared file changes,
   and hidden tests.
-- **Causal Root-Cause Attribution (`causal.py`)**: Who&When-style failure step attribution
-  and counterfactual replay verification (`counterfactual_verify`) pinned into `audit.jsonl`,
-  `findings.jsonl`, `haystack gate`, `report.html`, and the React dashboard.
+- **Failure attribution.** A failed check points to a recorded execution and, where
+  available, a candidate step. The dashboard opens that execution for inspection.
+  A separate `counterfactual_verify` helper can rerun a compatible agent after changing
+  one tool response. The published review uses the observed trace.
 - **Anytime-Valid Statistical Bounds & 4-Axis Reliability (`confidence.py`, `qualification.py`)**:
   Beta-Binomial mixture e-values (`e_value_null`, `anytime_upper_bound`) safe under
   continuous/sequential testing, Benjamini-Hochberg FDR adjustment in `compare.py`, and
@@ -305,8 +308,8 @@ concept paper whether the run holds evidence for it, and what would produce it w
 does not. `haystack catalogue` and `haystack checklist` do the same over several runs;
 [docs/concept.md](docs/concept.md) goes through the concept paper point by point.
 
-The gate output and the three tables are what the tests of this repository require of
-the scripted example agents. None of the four has been run on a real model yet.
+These particular examples use scripted reviewers. The December skill run also exercised
+the behaviour matrix, capability verdicts and gate with a hosted model. [Results](docs/results.md)
 
 ## How it works
 
@@ -338,9 +341,9 @@ described in [docs/method.md](docs/method.md).
 
 ## Results on real models
 
-Every figure below is from runs whose logs and reports are in `out/results/`, and each can
-be recomputed from its log without calling a model (`haystack rejudge`). These runs were
-made with an earlier version of Haystack, and the reports beside them are as it wrote them.
+The tables below give the historical counts from seventeen earlier evidence bundles.
+Their original verdicts can be inspected offline. The current recorder also has a
+[requirements-review run](out/results/requirements-review-skill/) with complete fault definitions.
 Three things have changed since. Their logs hold the names of the faults and not what each
 did: `haystack rejudge` judges the scenarios it can confirm and lists the rest, and
 `--match-by-name` judges those as well, on the names of their faults, and marks every such
@@ -420,8 +423,9 @@ badge: `summary` means the log holds a hash of the whole summary; `totals` means
 log, which holds only the totals of each scenario. Every figure shown for such a run is
 then computed from the log itself, and so is what the log holds of a derived scenario. No
 capability verdict is exported for legacy `totals`-only logs, because an older log does not
-bind the definitions a verdict follows from. The archived runs in `out/results/` are all of
-the legacy `totals` kind until refreshed.
+bind the definitions a verdict follows from. Seventeen archived bundles use `totals`.
+The current review skill bundle verifies the full summary, including the three-run threshold
+used for its capability and safety-argument verdicts.
 
 With Node.js 22+ and Python 3.11+ installed, run from the repository root.
 
@@ -436,6 +440,11 @@ evidence** in the dashboard. The file is read in your browser.
 ```sh
 python -m haystack_assure dashboard-data out/eager --out out/eager/dashboard.json
 ```
+
+The default export contains a step preview and call metadata. Add `--trace-content` to
+include all recorded steps and excerpts of tool inputs, responses and agent outputs.
+The dashboard bundles these details for the published synthetic examples. The checklist
+and follow-up decisions are read from the run's evidence when available.
 
 `npm --prefix dashboard run build` creates the static app in `dashboard/dist/`.
 Set `HAYSTACK_PYTHON` if the build should use a specific Python interpreter. The Python
@@ -469,6 +478,7 @@ The agent's code is not changed in any of these. Each is described, with its lim
 
 | | |
 |---|---|
+| [docs/pitch.md](docs/pitch.md) | The case for Haystack in plain words: what it found, what sets it apart, how it isolates the agent, a demo script and likely questions |
 | [docs/method.md](docs/method.md) | Guidewords and derivation, file faults, seeded defects, adaptive injected requests, the mandate, expected behaviours, the checks, the measures, and every file a run writes |
 | [docs/testing-your-agent.md](docs/testing-your-agent.md) | Targets for each kind of agent, prose answers, writing a suite in Python or TOML |
 | [docs/changes.md](docs/changes.md) | Comparing runs, evaluating a guardrail, cross-model consensus, judging recorded runs again, regressions, CI exports |

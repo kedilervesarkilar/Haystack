@@ -13,7 +13,8 @@ will be used, and the checks that call a run failure-free are themselves correct
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 CONFIDENCE = 0.95
 
@@ -30,6 +31,24 @@ ASSUMPTIONS = (
 def _check_int(name: str, value: int) -> None:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"{name} must be an integer, got {value!r}")
+
+
+def minimum_runs(session: Mapping[str, Any], override: int | None = None) -> int:
+    """Resolve the reporting threshold, including CLI runs recorded before it had a field."""
+    value = override if override is not None else session.get("min_runs")
+    if value is None:
+        value = 1
+        command = session.get("command") or []
+        if len(command) > 1 and command[1] in ("run", "rejudge"):
+            for index, arg in enumerate(command[2:], 2):
+                if arg == "--min-runs" and index + 1 < len(command):
+                    value = int(command[index + 1])
+                elif arg.startswith("--min-runs="):
+                    value = int(arg.split("=", 1)[1])
+    _check_int("min_runs", value)
+    if value < 1:
+        raise ValueError("min_runs must be at least 1")
+    return value
 
 
 def _check_finite_float(name: str, value: float) -> None:

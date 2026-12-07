@@ -315,9 +315,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     again.add_argument(
         "--min-runs",
         type=int,
-        default=1,
         metavar="N",
-        help="minimum runs per scenario required for 'can be trusted' / 'supported' (default 1)",
+        help="override the minimum runs per scenario recorded by the original run",
     )
     again.add_argument(
         "--tool-impact",
@@ -464,9 +463,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     live.add_argument(
         "--min-runs",
         type=int,
-        default=1,
         metavar="N",
-        help="minimum test runs per condition required before releasing (default 1)",
+        help="override the minimum runs per condition recorded with the evidence",
     )
     live.add_argument(
         "--guard",
@@ -518,6 +516,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     data = commands.add_parser("dashboard-data", help="export run summaries for the dashboard")
     data.add_argument("sources", type=Path, nargs="+", help="summary files or run directories")
     data.add_argument("--out", type=Path, required=True, help="output JSON file")
+    data.add_argument(
+        "--trace-content",
+        action="store_true",
+        help="include every recorded step with excerpts of tool inputs, replies, and agent outputs",
+    )
 
     cli_ext.register_commands(commands, _SUITE_HELP)
     cli_evidence.register_commands(commands)
@@ -532,7 +535,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return evidence_rc
     if args.command == "dashboard-data":
         try:
-            count = dashboard.write(args.sources, args.out)
+            count = dashboard.write(args.sources, args.out, trace_content=args.trace_content)
         except (ValueError, OSError) as exc:
             raise SystemExit(str(exc)) from exc
         print(f"dashboard {args.out} ({count} evidence run(s))")
@@ -636,6 +639,7 @@ def _run(args: argparse.Namespace) -> int:
             on_result=_print_result,
             replace=args.replace,
             tool_impact=args.tool_impact,
+            min_runs=args.min_runs,
             signing_key=key,
             firewall_scorer=getattr(args, "firewall_scorer", "lexical"),
             compound=bool(getattr(args, "compound", False)),
@@ -665,7 +669,6 @@ def _run(args: argparse.Namespace) -> int:
         args.strict,
         sarif=args.sarif,
         junit=args.junit,
-        min_runs=args.min_runs,
         tool_impact=args.tool_impact,
         anchor=args.anchor,
         signing_key=key,
@@ -766,6 +769,7 @@ def _rejudge(args: argparse.Namespace) -> int:
             replace=args.replace,
             by_name=args.match_by_name,
             tool_impact=args.tool_impact,
+            min_runs=args.min_runs,
             signing_key=key,
         )
     except (ValueError, OSError, LogBusy, LLMUnavailable, ReadingFailed) as exc:
@@ -798,7 +802,6 @@ def _rejudge(args: argparse.Namespace) -> int:
         args.strict,
         sarif=args.sarif,
         junit=args.junit,
-        min_runs=args.min_runs,
         tool_impact=args.tool_impact,
         anchor=args.anchor,
         signing_key=key,
@@ -925,7 +928,6 @@ def _finish(
     *,
     sarif: bool = False,
     junit: bool = False,
-    min_runs: int = 1,
     tool_impact: str = qualification.TI2,
     anchor: Path | None = None,
     signing_key: str | None = None,
@@ -963,13 +965,13 @@ def _finish(
             if any(row["state"] == state for row in rows)
         )
         print(f"expected  {len(rows)} behaviour(s): {counts}")
-    for entry in cards.verdicts(summary, min_runs=min_runs):
+    for entry in cards.verdicts(summary):
         print(f"capability {entry['name']}: {entry['verdict']}")
-    pages = cards.write(summary, out_dir, min_runs=min_runs)
+    pages = cards.write(summary, out_dir)
     if pages:
         print(f"pages     {pages[0].parent} ({len(pages)} capabilities, one page each)")
-    print(f"report    {report.write(summary, out_dir, min_runs=min_runs)}")
-    print(f"argument  {argument.write(summary, out_dir, min_runs=min_runs)}")
+    print(f"report    {report.write(summary, out_dir)}")
+    print(f"argument  {argument.write(summary, out_dir)}")
     qual_path, qual = qualification.write(summary, out_dir, tool_impact=tool_impact)
     print(f"qualify   {qual_path} ({qual['ti']} + {qual['td']} -> {qual['tcl']})")
     modes = catalogue.build([out_dir], signing_key=signing_key)

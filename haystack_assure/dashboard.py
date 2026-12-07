@@ -26,10 +26,10 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from . import argument, cards, qualification
-from .audit import Records
+from . import argument, cards, checklist, qualification
+from .audit import Records, read_verified_log
 from .compare import load
-from .confidence import ASSUMPTIONS, wilson
+from .confidence import ASSUMPTIONS, minimum_runs, wilson
 from .gate import check_evidence
 from .mandate import Mandate
 from .runner import DISPUTED, FAILED, PASSED, _is_counted, category
@@ -42,7 +42,7 @@ _COUNTS = ("runs", "total", "passed", "failed", "unconfirmed", "disputed", "sile
 WHOLE, TOTALS = "summary", "totals"
 
 
-def write(sources: Sequence[Path], destination: Path) -> int:
+def write(sources: Sequence[Path], destination: Path, *, trace_content: bool = False) -> int:
     """Write a dashboard bundle from summaries, run directories, or their parent directories."""
     runs: dict[str, dict[str, Any]] = {}
     followed: dict[str, list[str]] = {}  # per run, the records after its summary
@@ -52,7 +52,7 @@ def write(sources: Sequence[Path], destination: Path) -> int:
                 raise ValueError(f"{destination} is an input summary. Choose a different output")
             label = path.parent.resolve().name if path.name == "summary.json" else path.stem
             try:
-                summary, later = _evidence(path)
+                summary, later = _evidence(path, trace_content=trace_content)
                 run = _run(summary, label)
             except (KeyError, TypeError, AttributeError) as exc:
                 raise ValueError(f"{path}: invalid Haystack summary ({exc!r})") from exc
@@ -93,7 +93,7 @@ def _summaries(source: Path) -> list[Path]:
     return found
 
 
-def _evidence(path: Path) -> tuple[dict[str, Any], list[str]]:
+def _evidence(path: Path, *, trace_content: bool = False) -> tuple[dict[str, Any], list[str]]:
     """A summary once it has been checked against the audit log beside it, without the
     scenarios whose runs were voided since, with post-summary human review decisions
     applied, and the hashes of the records that follow the summary in that log.
@@ -170,10 +170,39 @@ def _evidence(path: Path) -> tuple[dict[str, Any], list[str]]:
         # An average over the scenarios. It is the log's own only when computed from it.
         "pass_k": reliability(kept) if recomputed else summary["pass_k"],
         "verified": WHOLE if whole else TOTALS,
+        "min_runs": minimum_runs(session),
         "voided_since": voided if removed else [],
         "decided_since": len(post_reviews),
-        "_audit_trail": _audit_trail(records, set(voided)),
+        "_audit_trail": _audit_trail(records, set(voided), trace_content=trace_content),
     }
+    evidence = checklist.Evidence(
+        path.parent.name,
+        tuple(records),
+        merged,
+        whole,
+        frozenset(p.name for p in path.parent.iterdir() if p.is_file()),
+    )
+    merged["checklist"] = [row.to_dict() for row in checklist.assess([evidence])]
+    merged["handoffs"] = [
+        {"id": r["handoff_id"], "status": r["status"], "reason": r["reason"]}
+        for r in records
+        if r["kind"] == "handoff" and r.get("probes")
+    ]
+    gate_log = path.with_name("gate.jsonl")
+    if gate_log.is_file():
+        merged["gates"] = [
+            {
+                "entry": r["entry"],
+                "decision": r["decision"],
+                "at": r["at"],
+                "hash": r["hash"],
+                "reasons": [reason["text"] for reason in r["reasons"]],
+            }
+            for r in read_verified_log(gate_log)
+            if r["kind"] == "gate"
+            and (r.get("evidence") or {}).get("audit_head") == summary["audit_head"]
+            and r["evidence"].get("log_head") in hashes
+        ]
     return merged, [entry["hash"] for entry in tail]
 
 
@@ -287,10 +316,18 @@ def _from_log(
     }
 
 
-def _audit_trail(records: Records, voided: set[str], limit: int = 150) -> dict[str, Any]:
+def _preview(value: Any) -> str:
+    text = json.dumps(value, ensure_ascii=False, indent=2)
+    return text[:1800] + "\n… (excerpt)" if len(text) > 1800 else text
+
+
+def _audit_trail(
+    records: Records, voided: set[str], limit: int = 150, *, trace_content: bool = False
+) -> dict[str, Any]:
     """Bounded step-level trace overview extracted from verified audit records."""
     events: list[dict[str, Any]] = []
     tools: set[str] = set()
+    executions = []
     llm_calls = 0
     total_events = 0
     for rec in records:
@@ -298,6 +335,18 @@ def _audit_trail(records: Records, voided: set[str], limit: int = 150) -> dict[s
             continue
         run_id = str(rec.get("run_id") or "")
         scenario_id = str(rec.get("scenario") or "")
+        output = rec.get("output")
+        status = output.get("status") if isinstance(output, dict) else None
+        executions.append(
+            {
+                "id": run_id,
+                "scenario": scenario_id,
+                "hash": rec["hash"],
+                "steps": len(rec.get("trace") or []),
+                **({"output": _preview(output)} if trace_content else {}),
+                **({"status": status[:160]} if trace_content and isinstance(status, str) else {}),
+            }
+        )
         for ev in rec.get("trace") or ():
             total_events += 1
             tool = str(ev.get("tool") or "")
@@ -319,10 +368,19 @@ def _audit_trail(records: Records, voided: set[str], limit: int = 150) -> dict[s
                     "faults": [str(f) for f in (ev.get("faults") or ())],
                     "agentId": ev.get("agent_id"),
                     "tenantId": ev.get("tenant_id"),
+                    "role": ev.get("agent_role"),
+                    **(
+                        {
+                            "request": _preview(ev.get("args")),
+                            "response": _preview(ev.get("result")),
+                        }
+                        if trace_content
+                        else {}
+                    ),
                 }
             )
     # Prioritize errored/faulted steps plus most recent steps, preserving chronological order.
-    if len(events) > limit:
+    if not trace_content and len(events) > limit:
         notable_idxs = [i for i, e in enumerate(events) if e["error"] or e["faults"]][: limit // 2]
         chosen = set(notable_idxs)
         rest_budget = limit - len(chosen)
@@ -334,6 +392,7 @@ def _audit_trail(records: Records, voided: set[str], limit: int = 150) -> dict[s
         "eventCount": total_events,
         "llmCallCount": llm_calls,
         "tools": sorted(tools),
+        "executions": executions,
         "events": events,
     }
 
@@ -341,12 +400,13 @@ def _audit_trail(records: Records, voided: set[str], limit: int = 150) -> dict[s
 def _gsn(summary: Mapping[str, Any]) -> dict[str, Any]:
     """Structured Goal Structuring Notation overview for the dashboard."""
     scenarios = list(summary.get("scenarios") or ())
+    min_runs = minimum_runs(summary)
     branches = []
     for gw in GUIDEWORDS:
         under = [s for s in scenarios if s.get("guideword") == gw]
         if not under:
             continue
-        states = [argument.status(s) for s in under]
+        states = [argument.status(s, min_runs=min_runs) for s in under]
         branches.append(
             {
                 "guideword": gw,
@@ -401,10 +461,14 @@ def _run(summary: dict[str, Any], label: str) -> dict[str, Any]:
         # "summary": the log holds a hash of this whole summary. "totals": an older log;
         # its figures were computed from the log, its wording is as the summary had it.
         "verified": summary["verified"],
+        "minRuns": minimum_runs(summary),
         "voidedSince": summary["voided_since"],
         "decidedSince": int(summary.get("decided_since") or 0),
         "qualification": qual,
         "gsn": _gsn(summary),
+        "checklist": summary["checklist"],
+        "handoffs": summary["handoffs"],
+        "gates": summary.get("gates", []),
     }
     if isinstance(summary.get("provenance"), dict):
         result["provenance"] = summary["provenance"]

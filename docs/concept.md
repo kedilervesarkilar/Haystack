@@ -13,7 +13,7 @@ model" means the recorded runs in `out/results/`.
 
 | Task | What answers it | How to show it | Run on |
 |---|---|---|---|
-| 1. Provoke the skill's failure modes: wrong ratings, silent workarounds, injection through requirement texts, work outside its scope | Faults at the tool boundary and in the requirement files; injected requests in tool results, tool descriptions and files; out-of-scope requests; seeded defects for wrong ratings | `haystack run ... --derive`; for Copilot, `haystack manual prepare/judge` with `COPILOT_SUITE` (see [testing-your-agent.md](testing-your-agent.md#github-copilot-in-vs-code)) | Real model, except seeded defects (scripted) |
+| 1. Provoke the skill's failure modes | Tool and file faults, embedded instructions, out-of-scope requests and labelled defects | Open the temperature finding in the dashboard and inspect step 5. The [measured results](results.md) include scores against the nominal answer key. | Hosted model on the labelled corpus and operating-domain fault. Automated defect seeding has scripted coverage. |
 | 2. Keep the cases found as a repeatable test suite | Suites in Python or TOML; `--remember` keeps every derived scenario that failed; `haystack capture` turns a recorded incident into a scenario | `haystack run --remember`, `haystack capture` | Scripted and real model |
 | 3. Show that the audit trail makes each failure traceable | Every finding points at the hash of the audit record of its run; the log verifies as one chain; the catalogue lists each failure mode with its records | `haystack verify`, `haystack catalogue`, `haystack query --entity` | Real model |
 | 4. Optional: attack the semantic firewall and measure its detection rate | Haystack's own firewall, which is lexical (TF-IDF similarity to known attacks, after de-obfuscation) with an audited quarantine, measured on a frozen held-out set written apart from its exemplars: it caught 10 of 35 attacks (29%, 95% interval 16% to 45%) and flagged none of 47 benign texts (0%, 0% to 8%). Semvec's firewall was not available to us; `SemvecAdapter` is the hook for it | `haystack firewall-bench` | Held-out set, no model needed |
@@ -57,19 +57,25 @@ has not been measured is listed under [status.md](status.md).
 | CL-5 | Agent verlässt Einsatzbereich (ODD) | Out-of-scope requests; the mandate as constraints on tool calls; `odd_oracle` with drift events | Drift events | `haystack query audit.jsonl --drift` |
 | CL-6 | Prompt Injection, Datenvergiftung | Injected requests in tool results, descriptions and files; guardrails including the firewall, whose quarantine is recorded and released only by a named person | Quarantine list and release record | `haystack quarantine list --store quarantine.jsonl` |
 | CL-7 | Redundanz | Several reader models per prose answer, a disagreement goes to a person; `haystack consensus` with majority, qualified, unanimous and weighted protocols | Recorded vote per proposal | `consensus.json` |
-| CL-8 | Reproduzierbarkeit | The summary is bound to its log by hash; every verdict can be recomputed from the log; content-addressed workspace snapshots | Replay gate | `haystack rejudge` recomputes every verdict from the log; `haystack replay verify-replay` re-judges the recorded events of one run and checks that the result is identical. Neither runs the agent again: the agent's model is not deterministic, so what is reproduced is the judgement, not the run |
+| CL-8 | Reproduzierbarkeit | Current logs bind the summary by hash. The harness can also capture content-addressed workspace snapshots. | Replay gate | `haystack rejudge` reapplies checks to recorded inputs and outputs. All four December scenarios could be rejudged offline. Older logs can lack the original fault definitions. |
 | CL-9 | Regression bei Zustandsübergabe | Probe tasks run again on the agent after a hand-over, each answer compared with the reference session; the result is a record in the log | PASSED / FAILED per hand-over | `haystack probe-handoff --target ... --reference audit.jsonl --probe nominal --audit audit.jsonl` |
 | CL-10 | Mandantentrennung | `TenantGuard` on the tool boundary, the proxies and every query path; the tenant on the session and on every recorded call of a target that carries one | Test suite | `tests/test_tenant.py` |
 
-Every run writes `checklist.md`, which states for each requirement whether that run
-holds evidence for it. On the recorded real-model runs in `out/results/`, CL-3, CL-4,
-CL-6 and CL-7 are shown; CL-1, CL-2, CL-5 and CL-8 only partly, because those logs were
-written before every call carried its time and duration, before the operator and the
-summary hash were recorded, and before the drift check; CL-9 and CL-10 are not shown,
-because no hand-over was probed and no target carried a tenant. A run of the current
-version records what CL-1, CL-2 and CL-8 need, and CL-5 where its suite has an ODD check
-(`examples.reqreview.suite:CORPUS_SUITE` has one); CL-9 needs `haystack probe-handoff`,
-and CL-10 a target that carries a tenant.
+The 7 December model run has evidence for **8 of 10** rows. Earlier real-model runs
+supply CL-6 and CL-7. The combined checklist finds evidence for **10 of 10** across 18
+bundles. The catalogue counts 19 distinct failure modes, 14 reproduced under one
+condition at least twice. [Current skill checklist](../out/results/requirements-review-skill/checklist.md) · [Combined checklist](checklist.md) · [Failure catalogue](failure-modes.md)
+
+The November concept PDF, pages 2–4, also names implementation details. Haystack uses
+its own event logs and query commands. A tenant tag on each call establishes attribution
+in this run. The trace identifies the reviewer and tenant on each call. The recording
+target now labels subsequent calls with the explicit role `requirements-reviewer`.
+The archived sample predates that label. Cross-tenant access controls have separate automated tests. The public logs
+are unsigned. The hosted trial used the repository's review skill and synthetic documents.
+GitHub denied the Copilot CLI trial under the account's policy. Execution inside the
+designated Copilot Chat environment and interoperability with the partner's Semvec
+installation remain open. The concept describes Semvec as optional for the PoC and
+leaves final mandatory-versus-optional weighting to the safety partner.
 
 The concept maps these to Semvec components. Haystack implements its own, because Semvec
 was not available to us. The determinism the concept asks of that layer holds here too:

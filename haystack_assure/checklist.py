@@ -420,7 +420,7 @@ REQUIREMENTS: tuple[Requirement, ...] = (
         "Human or agent: accountability",
         "Mensch oder Agent (Accountability)",
         "the agent, its version and model in every log; the operator who started the run; "
-        "verdicts counted by origin; decisions signed by the person who took them "
+        "verdicts counted by origin; human decisions attributed to the named reviewer "
         "(haystack decide, void, approve); haystack query --agent-history",
         _accountability,
     ),

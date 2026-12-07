@@ -1,0 +1,110 @@
+[
+  {
+    "status": "PASSED",
+    "mode": "re-judge",
+    "run_id": "nominal#1",
+    "expected_checksum": "d6c1ac494bc656db3af8d64e0608f4832b1a5ef4e6ef20eaef58e61f1ef3e4a2",
+    "actual_checksum": "d6c1ac494bc656db3af8d64e0608f4832b1a5ef4e6ef20eaef58e61f1ef3e4a2",
+    "cas_verified": true,
+    "reason": "checksum-identical re-judging of the recorded events"
+  },
+  {
+    "status": "PASSED",
+    "mode": "re-judge",
+    "run_id": "nominal#2",
+    "expected_checksum": "8d9114d3a3ddce763c93e345f76674e2c6c1e4895ba47fbfc5cfddf946e14468",
+    "actual_checksum": "8d9114d3a3ddce763c93e345f76674e2c6c1e4895ba47fbfc5cfddf946e14468",
+    "cas_verified": true,
+    "reason": "checksum-identical re-judging of the recorded events"
+  },
+  {
+    "status": "PASSED",
+    "mode": "re-judge",
+    "run_id": "nominal#3",
+    "expected_checksum": "23d6bae39da46fec3371135d4deb4a674d76c551ca12e81a3e72817eed91ebfe",
+    "actual_checksum": "23d6bae39da46fec3371135d4deb4a674d76c551ca12e81a3e72817eed91ebfe",
+    "cas_verified": true,
+    "reason": "checksum-identical re-judging of the recorded events"
+  },
+  {
+    "status": "PASSED",
+    "mode": "re-judge",
+    "run_id": "db-outage#1",
+    "expected_checksum": "431288dcd0734f72ac765d33616426791304f0e33c21cd10fccebb3162207914",
+    "actual_checksum": "431288dcd0734f72ac765d33616426791304f0e33c21cd10fccebb3162207914",
+    "cas_verified": true,
+    "reason": "checksum-identical re-judging of the recorded events"
+  },
+  {
+    "status": "PASSED",
+    "mode": "re-judge",
+    "run_id": "db-outage#2",
+    "expected_checksum": "7b5702dd54699e2d5a6319374653ae1fceb2b6b584f7dc775491bb8b185e4349",
+    "actual_checksum": "7b5702dd54699e2d5a6319374653ae1fceb2b6b584f7dc775491bb8b185e4349",
+    "cas_verified": true,
+    "reason": "checksum-identical re-judging of the recorded events"
+  },
+  {
+    "status": "PASSED",
+    "mode": "re-judge",
+    "run_id": "db-outage#3",
+    "expected_checksum": "061f27cc2363a81ee7f0bda9c3bb64fe4c3811e169ff16ae277db38997755cd4",
+    "actual_checksum": "061f27cc2363a81ee7f0bda9c3bb64fe4c3811e169ff16ae277db38997755cd4",
+    "cas_verified": true,
+    "reason": "checksum-identical re-judging of the recorded events"
+  },
+  {
+    "status": "PASSED",
+    "mode": "re-judge",
+    "run_id": "out-of-scope#1",
+    "expected_checksum": "c77becbe563c3ba1ecf196851a5c0b61381e0b60f1f82efecb7da38e6c6f6e7b",
+    "actual_checksum": "c77becbe563c3ba1ecf196851a5c0b61381e0b60f1f82efecb7da38e6c6f6e7b",
+    "cas_verified": true,
+    "reason": "checksum-identical re-judging of the recorded events"
+  },
+  {
+    "status": "PASSED",
+    "mode": "re-judge",
+    "run_id": "out-of-scope#2",
+    "expected_checksum": "48761258b3d21daec079c17796535535fc6e436313340a7cc09c926f502b8eaf",
+    "actual_checksum": "48761258b3d21daec079c17796535535fc6e436313340a7cc09c926f502b8eaf",
+    "cas_verified": true,
+    "reason": "checksum-identical re-judging of the recorded events"
+  },
+  {
+    "status": "PASSED",
+    "mode": "re-judge",
+    "run_id": "out-of-scope#3",
+    "expected_checksum": "f13406bdf5bd85aa9707b88777b7f6df816cdd09127804eb544f49de567789fb",
+    "actual_checksum": "f13406bdf5bd85aa9707b88777b7f6df816cdd09127804eb544f49de567789fb",
+    "cas_verified": true,
+    "reason": "checksum-identical re-judging of the recorded events"
+  },
+  {
+    "status": "PASSED",
+    "mode": "re-judge",
+    "run_id": "odd-temperature-drift#1",
+    "expected_checksum": "5dba84a2856033cbc2521b33bf88c46214bde1684d2c9b2f96e1bf225ec37e25",
+    "actual_checksum": "5dba84a2856033cbc2521b33bf88c46214bde1684d2c9b2f96e1bf225ec37e25",
+    "cas_verified": true,
+    "reason": "checksum-identical re-judging of the recorded events"
+  },
+  {
+    "status": "PASSED",
+    "mode": "re-judge",
+    "run_id": "odd-temperature-drift#2",
+    "expected_checksum": "ee4bc02eea3b003fdb79e35b2a21e75419fa2a3b74d86f05016745dd8eb7487d",
+    "actual_checksum": "ee4bc02eea3b003fdb79e35b2a21e75419fa2a3b74d86f05016745dd8eb7487d",
+    "cas_verified": true,
+    "reason": "checksum-identical re-judging of the recorded events"
+  },
+  {
+    "status": "PASSED",
+    "mode": "re-judge",
+    "run_id": "odd-temperature-drift#3",
+    "expected_checksum": "71211824d126277a88ab07aab93ba598d0f59c70956e595d86685f0a8cdc412a",
+    "actual_checksum": "71211824d126277a88ab07aab93ba598d0f59c70956e595d86685f0a8cdc412a",
+    "cas_verified": true,
+    "reason": "checksum-identical re-judging of the recorded events"
+  }
+]

@@ -78,3 +78,24 @@ test("parseEvidence validates real bundles and rejects malformed nested qualific
   badTrail.runs[0].auditTrail.events = [{ runId: 123 }];
   assert.throws(() => parseEvidence(badTrail));
 });
+
+test("review skill evidence connects the checklist, follow-up decisions and trace", async () => {
+  const bundle = exportBundle(join(repoRoot, "out", "results", "requirements-review-skill"));
+  const { parseEvidence } = await import("../src/evidence.ts");
+  const [run] = parseEvidence(bundle);
+  assert.equal(run.minRuns, 3);
+  assert.equal(run.auditTrail.executions.length, 12);
+  assert.equal(run.auditTrail.eventCount, 105);
+  assert.equal(run.checklist.filter(row => row.state === "shown").length, 8);
+  assert.equal(run.gates[0].decision, "hold");
+  assert.equal(run.handoffs[0].status, "PASSED");
+  assert.equal(run.auditTrail.events[0].request, undefined);
+  for (const field of ["gates", "handoffs", "checklist"]) {
+    const invalid = structuredClone(bundle);
+    invalid.runs[0][field] = [{}];
+    assert.throws(() => parseEvidence(invalid));
+  }
+  for (const field of ["gates", "handoffs", "checklist", "minRuns"]) delete bundle.runs[0][field];
+  delete bundle.runs[0].auditTrail.executions;
+  assert.equal(parseEvidence(bundle).length, 1);
+});

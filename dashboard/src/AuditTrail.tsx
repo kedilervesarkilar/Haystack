@@ -1,148 +1,256 @@
 import { useState } from "react";
 import { Badge, EmptyState, Panel } from "./components";
 import { number } from "./evidence";
-import type { EvidenceRun } from "./evidence";
+import type { AuditEvent, EvidenceRun } from "./evidence";
 
-export function AuditTrailView({ run }: { run: EvidenceRun }) {
-  const trail = run.auditTrail;
-  const [search, setSearch] = useState("");
-  const [toolFilter, setToolFilter] = useState("all");
+function duration(ms?: number | null) {
+  if (ms == null) return "Not recorded";
+  return ms < 1000 ? `${number(ms)} ms` : `${number(ms / 1000)} s`;
+}
+
+function state(step: AuditEvent) {
+  return step.error ? "Error" : step.faults.length ? "Fault applied" : "Returned";
+}
+
+export function AuditTrailView({ run, initialId }: { run: EvidenceRun; initialId?: string }) {
+  const [wanted, setWanted] = useState(initialId ?? "");
+  const [selectedSeq, setSeq] = useState<number>();
+  const [query, setQuery] = useState("");
+  const [tool, setTool] = useState("");
   const [onlyFaults, setOnlyFaults] = useState(false);
-
-  if (!trail) {
+  const trail = run.auditTrail;
+  if (!trail)
     return (
-      <Panel title="Audit & Trace Explorer">
-        <EmptyState>
-          No step-level audit trail was exported in this bundle. Re-export with{" "}
-          <code>haystack dashboard-data</code>.
-        </EmptyState>
+      <Panel title="Execution trace">
+        <EmptyState>Re-export this run to inspect its tool calls.</EmptyState>
       </Panel>
     );
-  }
 
-  const needle = search.trim().toLowerCase();
-  const filtered = trail.events.filter((ev) => {
-    if (toolFilter !== "all" && ev.tool !== toolFilter) return false;
-    if (onlyFaults && !ev.error && ev.faults.length === 0) return false;
-    if (
-      needle &&
-      ![ev.runId, ev.scenario, ev.tool, ev.error ?? "", ev.agentId ?? "", ev.tenantId ?? ""]
-        .some((v) => v.toLowerCase().includes(needle))
-    ) {
-      return false;
+  const search = query.trim().toLowerCase();
+  const matches = trail.events.filter(
+    (e) =>
+      (!tool || tool === e.tool) &&
+      (!onlyFaults || e.error || e.faults.length > 0) &&
+      [e.runId, e.scenario, e.tool, e.error, e.agentId, e.tenantId, ...e.faults].some((value) =>
+        value?.toLowerCase().includes(search),
+      ),
+  );
+  const ids = new Set(matches.map((e) => e.runId));
+  if (initialId === wanted && initialId && !tool && !onlyFaults && !search) ids.add(initialId);
+  if (!tool && !onlyFaults) {
+    for (const record of trail.executions ?? []) {
+      if (
+        !search ||
+        record.id.toLowerCase().includes(search) ||
+        record.scenario.toLowerCase().includes(search)
+      )
+        ids.add(record.id);
     }
-    return true;
-  });
+  }
+  const runId = ids.has(wanted) ? wanted : [...ids][0];
+  const record = trail.executions?.find((e) => e.id === runId);
+  const steps = matches.filter((e) => e.runId === runId);
+  const current =
+    steps.find((e) => e.seq === selectedSeq) ??
+    steps.find((e) => e.error || e.faults.length > 0) ??
+    steps[0];
+  const peak = Math.max(0, ...steps.map((e) => e.durationMs ?? 0));
+  const scenario = run.scenarios.find((s) => s.id === (record?.scenario ?? current?.scenario));
+  const checks = scenario?.checks.filter((c) => c.example?.run_id === runId) ?? [];
+  const changeExecution = (id: string) => {
+    setWanted(id);
+    setSeq(undefined);
+  };
 
   return (
     <div className="stack">
-      <dl className="metrics" aria-label="Audit trail statistics">
-        <div className="metric tone-muted">
-          <dt>Audit records</dt>
-          <dd>{number(trail.recordCount)}<span>Hash-chained entries</span></dd>
-        </div>
-        <div className="metric tone-muted">
-          <dt>Trace steps</dt>
-          <dd>{number(trail.eventCount)}<span>Recorded tool &amp; model events</span></dd>
-        </div>
-        <div className="metric tone-blue">
-          <dt>LLM calls tagged</dt>
-          <dd>{number(trail.llmCallCount)}<span>Model-proxy tagged events</span></dd>
-        </div>
-        <div className="metric tone-green">
-          <dt>Distinct tools</dt>
-          <dd>{number(trail.tools.length)}<span>Observed at boundary</span></dd>
-        </div>
-      </dl>
-
-      <Panel
-        title="Step-Level Trace Events"
-        description="Chronological tool calls, injected faults, errors, timestamps, durations, and actor attribution."
-      >
-        <div className="filters">
-          <label className="search-field">
-            <span className="visually-hidden">Search trace events</span>
-            <input
-              type="search"
-              placeholder="Search run id, scenario, tool, error, actor, tenant"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-            />
-          </label>
-          <label>
-            <span className="visually-hidden">Filter by tool</span>
-            <select value={toolFilter} onChange={(e) => setToolFilter(e.target.value)}>
-              <option value="all">All tools</option>
-              {trail.tools.map((tool) => <option key={tool} value={tool}>{tool}</option>)}
-            </select>
-          </label>
-          <button
-            type="button"
-            className="button"
-            onClick={() => setOnlyFaults((v) => !v)}
-          >
-            {onlyFaults ? "Showing errors/faults only" : "Errors & faults only"}
-          </button>
-        </div>
-        {trail.events.length < trail.eventCount && (
-          <p className="notice notice-warning" role="status">
-            Bundle preview holds {number(trail.events.length)} of {number(trail.eventCount)} total
-            trace events (prioritizing errors, injected faults, and most recent steps in chronological order).
-            Use <code>haystack query</code> on <code>audit.jsonl</code> for the full history.
-          </p>
-        )}
-        {filtered.length > 0 ? (
-          <>
-            <div className="table-scroll">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Run / Seq</th>
-                    <th>Tool</th>
-                    <th>Timing</th>
-                    <th>Faults / Actor</th>
-                    <th>Outcome</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {filtered.slice(0, 100).map((ev, idx) => (
-                    <tr key={`${ev.runId}-${ev.seq}-${idx}`}>
-                      <td>
-                        <code>{ev.runId}</code> <span className="quiet">#{ev.seq}</span>
-                      </td>
-                      <td>
-                        <code>{ev.tool}</code>
-                        {ev.llmCall && <> <Badge tone="blue">LLM</Badge></>}
-                      </td>
-                      <td className="numeral quiet">
-                        {ev.durationMs != null ? `${ev.durationMs.toFixed(1)} ms` : "—"}
-                        {ev.timestamp && <div><small>{ev.timestamp}</small></div>}
-                      </td>
-                      <td>
-                        {ev.faults.length > 0 && <Badge tone="amber">{ev.faults.join(", ")}</Badge>}
-                        {ev.agentId && <span className="quiet"> {ev.agentId}</span>}
-                        {ev.tenantId && <Badge tone="muted">tenant:{ev.tenantId}</Badge>}
-                      </td>
-                      <td>
-                        {ev.error
-                          ? <Badge tone="red">{ev.error.slice(0, 80)}</Badge>
-                          : <Badge tone="green">OK</Badge>}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+      <section className="trace-controls" aria-label="Trace filters">
+        <label>
+          Find a step
+          <input
+            type="search"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Execution, tool, actor or error"
+          />
+        </label>
+        <label>
+          Tool
+          <select value={tool} onChange={(e) => setTool(e.target.value)}>
+            <option value="">All tools</option>
+            {trail.tools.map((t) => (
+              <option key={t}>{t}</option>
+            ))}
+          </select>
+        </label>
+        <label>
+          Execution
+          <select value={runId ?? ""} onChange={(e) => changeExecution(e.target.value)}>
+            {!ids.size && <option value="">None</option>}
+            {[...ids].map((id) => (
+              <option key={id}>{id}</option>
+            ))}
+          </select>
+        </label>
+        <label className="checkbox-label">
+          <input
+            type="checkbox"
+            checked={onlyFaults}
+            onChange={(e) => setOnlyFaults(e.target.checked)}
+          />{" "}
+          Errors and faults only
+        </label>
+      </section>
+      {trail.events.length < trail.eventCount && (
+        <p className="notice notice-warning">
+          This export contains {number(trail.events.length)} of {number(trail.eventCount)} steps. Export
+          with <code>--trace-content</code> for the complete sequence.
+        </p>
+      )}
+      {runId ? (
+        <section className="panel trace-panel">
+          <header className="panel-header">
+            <div>
+              <p className="kicker">{runId}</p>
+              <h2>{scenario?.title ?? "Recorded execution"}</h2>
             </div>
-            {filtered.length > 100 && (
-              <div className="panel-footer">
+            <div className="trace-summary">
+              <span className="quiet">
+                {number(steps.length)} visible{record ? ` / ${number(record.steps)} recorded` : ""} steps
+              </span>
+              {record?.status && (
                 <span>
-                  Showing first 100 of {number(filtered.length)} matching trace events. Narrow your search or tool filter to inspect earlier or later steps.
+                  Agent reported <strong>{record.status}</strong>
                 </span>
+              )}
+            </div>
+          </header>
+          {current ? (
+            <div className="trace-layout">
+              <div className="steps-panel">
+                <div className="step-legend">
+                  <span>Call sequence</span>
+                  <span>{peak ? `Duration · max ${duration(peak)}` : "Duration unavailable"}</span>
+                </div>
+                <ol className="step-list">
+                  {steps.map((e) => (
+                    <li key={e.seq}>
+                      <button
+                        type="button"
+                        aria-pressed={e.seq === current.seq}
+                        onClick={() => setSeq(e.seq)}
+                      >
+                        <span
+                          className={`step-number tone-${e.error ? "red" : e.faults.length ? "amber" : "blue"}`}
+                        >
+                          {e.seq}
+                        </span>
+                        <span className="step-name">
+                          <strong>{e.tool}</strong>
+                          <small>
+                            {state(e)}
+                            {e.llmCall ? " · model call" : ""}
+                          </small>
+                        </span>
+                        <span className="step-time">
+                          {e.durationMs != null ? duration(e.durationMs) : "—"}
+                          {peak > 0 && e.durationMs != null && (
+                            <i aria-hidden="true" style={{ width: `${(100 * e.durationMs) / peak}%` }} />
+                          )}
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                </ol>
               </div>
-            )}
-          </>
-        ) : <EmptyState>No trace events match these filters.</EmptyState>}
-      </Panel>
+              <article className="step-inspector" aria-live="polite">
+                <p className="kicker">Step {current.seq}</p>
+                <h3>{current.tool}</h3>
+                <Badge tone={current.error ? "red" : current.faults.length ? "amber" : "green"}>
+                  {state(current)}
+                </Badge>
+                <dl className="trace-facts">
+                  <div>
+                    <dt>Recorded at</dt>
+                    <dd>{current.timestamp ?? "Not recorded"}</dd>
+                  </div>
+                  <div>
+                    <dt>Duration</dt>
+                    <dd>{duration(current.durationMs)}</dd>
+                  </div>
+                  {current.agentId && (
+                    <div>
+                      <dt>Agent</dt>
+                      <dd>{current.agentId}</dd>
+                    </div>
+                  )}
+                  {current.role && (
+                    <div>
+                      <dt>Role</dt>
+                      <dd>{current.role}</dd>
+                    </div>
+                  )}
+                  {current.tenantId && (
+                    <div>
+                      <dt>Tenant</dt>
+                      <dd>{current.tenantId}</dd>
+                    </div>
+                  )}
+                  {current.faults.length > 0 && (
+                    <div>
+                      <dt>Faults</dt>
+                      <dd>{current.faults.join(", ")}</dd>
+                    </div>
+                  )}
+                </dl>
+                {current.error && <p className="step-error">{current.error}</p>}
+                {current.request !== undefined ? (
+                  <>
+                    <h4>Tool input</h4>
+                    <pre>{current.request}</pre>
+                    <h4>Tool response</h4>
+                    <pre>{current.response}</pre>
+                  </>
+                ) : (
+                  <p className="quiet">Tool inputs and responses were omitted from this export.</p>
+                )}
+              </article>
+            </div>
+          ) : (
+            <EmptyState>
+              {record?.steps === 0
+                ? "The execution recorded no tool calls."
+                : "No matching steps in this export."}
+            </EmptyState>
+          )}
+          {(record || checks.length > 0) && (
+            <div className="execution-result">
+              {checks.map((c) => (
+                <p key={c.id}>
+                  <strong>{c.description}</strong>
+                  <br />
+                  {c.example?.evidence}
+                </p>
+              ))}
+              {record?.output !== undefined && (
+                <details>
+                  <summary>Agent’s recorded output</summary>
+                  <pre>{record.output}</pre>
+                </details>
+              )}
+              {record && (
+                <p className="record-hash">
+                  Audit record <code>{record.hash}</code>
+                </p>
+              )}
+            </div>
+          )}
+        </section>
+      ) : (
+        <Panel title="Execution trace">
+          <EmptyState>No executions match the current filters.</EmptyState>
+        </Panel>
+      )}
     </div>
   );
 }
