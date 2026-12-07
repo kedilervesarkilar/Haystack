@@ -280,6 +280,19 @@ def _canonical_event(event: Mapping[str, Any]) -> dict[str, Any]:
     return data
 
 
+def _judged_checksum(trace: list, output: Any, crash: str | None, verdicts_hash: str) -> str:
+    return digest({"trace": trace, "output": output, "crash": crash, "verdicts_sha256": verdicts_hash})
+
+
+def recorded_checksums(run: Mapping[str, Any]) -> tuple[str, str]:
+    """Expected checksums for re-judging and tool re-execution of this recorded run."""
+    trace = [_canonical_event(e) for e in run.get("trace") or []]
+    output, crash = run.get("output") or {}, run.get("crash")
+    judged = _judged_checksum(trace, output, crash, digest(run.get("verdicts") or []))
+    execution = digest({"trace": digest(trace), "output": digest(output), "crash": crash})
+    return judged, execution
+
+
 class ReplayGate:
     """Capture of recorded runs, and checksum-identical replay of them (see the module
     docstring for what each replay shows)."""
@@ -325,13 +338,8 @@ class ReplayGate:
             "workspace_snapshot": ws_hash,
             "trace_sha256": digest(canonical_trace),
             "output_sha256": digest(run_record.get("output") or {}),
-            "replay_checksum": digest(
-                {
-                    "trace": canonical_trace,
-                    "output": run_record.get("output") or {},
-                    "crash": run_record.get("crash"),
-                    "verdicts_sha256": verdicts_digest,
-                }
+            "replay_checksum": _judged_checksum(
+                canonical_trace, run_record.get("output") or {}, run_record.get("crash"), verdicts_digest
             ),
         }
         return self.cas.put_json(bundle)
@@ -418,13 +426,8 @@ class ReplayGate:
                 cached_examinations=saved_exams,
             )
         actual_trace = replayed_trace.canonical_list()
-        actual_checksum = digest(
-            {
-                "trace": actual_trace,
-                "output": replayed_output,
-                "crash": replayed_crash,
-                "verdicts_sha256": digest(judged["verdicts"]),
-            }
+        actual_checksum = _judged_checksum(
+            actual_trace, replayed_output, replayed_crash, digest(judged["verdicts"])
         )
         expected = bundle["replay_checksum"]
         passed = actual_checksum == expected

@@ -26,7 +26,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from . import argument, cards, checklist, qualification
+from . import argument, cards, catalogue, checklist, qualification
 from .audit import Records, read_verified_log
 from .compare import load
 from .confidence import ASSUMPTIONS, minimum_runs, wilson
@@ -130,12 +130,29 @@ def _evidence(path: Path, *, trace_content: bool = False) -> tuple[dict[str, Any
             if entry["kind"] == "derivation"
             for scenario in entry.get("derived") or []
         }
+        closing = next(r for r in records if r["hash"] == summary["audit_head"])
+        headlines = {row["id"]: row for row in closing["results"]}
+        # Only these labels may come from the unbound summary. Facts consumed by
+        # qualification, the checklist and the safety argument must come from the log.
         kept = [
-            _from_log(scenario, records, derived.get(scenario["id"]), decisions, mandate_ids)
-            for scenario in kept
+            _from_log(
+                {
+                    **{k: s[k] for k in ("title", "guideword", "severity", "condition", "expected")},
+                    **headlines[s["id"]],
+                    "oracles": s["oracles"],
+                },
+                records,
+                derived.get(s["id"]),
+                decisions,
+                mandate_ids,
+            )
+            for s in kept
         ]
-        taken.update({key: session[key] for key in ("suite", "contained") if key in session})
-        taken["guardrails"] = session.get("guardrails") or []
+        taken = {
+            **session,
+            "generated_at": closing["at"],
+            "audit_head": closing["hash"],
+        }
     elif reviewed_scenarios:
         kept = [
             _from_log(scenario, records, None, decisions, mandate_ids)
@@ -216,7 +233,7 @@ def _from_log(
     scenario: Mapping[str, Any],
     records: Records,
     derived: Mapping[str, Any] | None,
-    decisions: Mapping[tuple[str, str], Mapping[str, Any]] = (),
+    decisions: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
     mandate_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """A scenario with figures recomputed from the audit log (and any review decisions).
@@ -233,6 +250,9 @@ def _from_log(
     failed_examples: dict[str, dict[str, Any]] = {}
     disputed_examples: dict[str, dict[str, Any]] = {}
     total_runs = passed_runs = failed_runs = unconfirmed_runs = disputed_runs = silent_runs = 0
+    crashed_runs = 0
+    matched_by_name = False
+    fired: set[str] = set()
     seen_runs = 0
     for run in records:
         if run["kind"] != "run" or run["scenario"] != scenario["id"]:
@@ -241,16 +261,22 @@ def _from_log(
         if not _is_counted({**run, "exercised": bool(run.get("exercised"))}, mandate_ids):
             continue
         total_runs += 1
+        matched_by_name |= bool(run.get("faults_matched_by"))
+        fired.update(run.get("faults_fired") or ())
         effective_verdicts = []
         for verdict in run["verdicts"]:
             name = verdict["oracle"]
             state = verdict["state"]
             evidence = verdict["evidence"]
-            dec = decisions.get((run["run_id"], name)) if state == DISPUTED else None
+            dec = decisions.get((run["run_id"], name)) if decisions and state == DISPUTED else None
             if dec is not None:
                 state = dec["verdict"]
                 evidence = f"decided by {dec['by']}: {dec['reason']}. Before: {evidence}"
             effective_verdicts.append({**verdict, "state": state, "evidence": evidence})
+        # A check can appear more than once on the same run. As in the runner,
+        # count its worst verdict once, including a firm failure over an inferred one.
+        for verdict in catalogue._settled({"verdicts": effective_verdicts}, {}):
+            name, state, evidence = verdict["oracle"], verdict["state"], verdict["evidence"]
             check = checks.setdefault(
                 name,
                 {
@@ -273,6 +299,7 @@ def _from_log(
                 disputed_examples[name] = {"run_id": run["run_id"], "evidence": evidence}
         states = {v["state"] for v in effective_verdicts}
         crashed = run.get("crash") is not None
+        crashed_runs += crashed
         run_state = (
             FAILED if (crashed or FAILED in states) else DISPUTED if DISPUTED in states else PASSED
         )
@@ -311,6 +338,9 @@ def _from_log(
         **scenario,
         **defined,
         **recomputed_totals,
+        "faults": scenario.get("faults", sorted(fired)),
+        "crashed": crashed_runs,
+        "matched_by_name": matched_by_name or bool(scenario.get("matched_by_name")),
         "ci95": interval,
         "oracles": list(checks.values()),
     }
