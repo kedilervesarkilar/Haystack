@@ -31,12 +31,23 @@ export type Check = {
   example: { run_id: string; evidence: string } | null;
 };
 
+export type CausalLink = { step: number | null; tool: string; role: string; detail: string };
+
+/** The attribution of a scenario's example failure: the decisive step and the chain to it. */
 export type CausalSummary = {
   root_cause_kind: string;
   root_step?: number | null;
   root_tool?: string | null;
+  root_actor?: string | null;
   reviewer_summary: string;
+  decisive_reason?: string;
+  run_id?: string | null;
+  counterfactual_confirmed?: boolean | null;
+  chain?: CausalLink[];
 };
+
+/** What was injected. Older logs hold only the name of a fault that fired. */
+export type Fault = { id: string; tool?: string; description?: string; effect?: string };
 
 export type Scenario = Record<(typeof scenarioCounts)[number], number> & {
   id: string;
@@ -50,6 +61,72 @@ export type Scenario = Record<(typeof scenarioCounts)[number], number> & {
   checks: Check[];
   matchedByName?: boolean;
   causal?: CausalSummary;
+  faults?: Fault[];
+  derived?: boolean;
+  risks?: string[];
+};
+
+export type FailureOccurrence = {
+  scenario: string;
+  title: string;
+  guideword: string;
+  severity: string;
+  failed: number;
+  runs: number;
+  ci95: [number, number];
+  silent: number;
+  toConfirm: boolean;
+  runIds: string[];
+};
+
+/** One check that failed, with every condition it failed under. */
+export type FailureMode = {
+  check: string;
+  description: string;
+  dimension: string;
+  severity: string;
+  reproduced: boolean;
+  failed: number;
+  silent: number;
+  silenceNotAssessed: number;
+  occurrences: FailureOccurrence[];
+};
+
+export type RunMeta = {
+  framework?: string;
+  python?: string;
+  operator?: string;
+  gitCommit?: string;
+  tenant?: string;
+  reps?: number;
+  modelCalls?: number;
+  promptTokens?: number;
+  completionTokens?: number;
+};
+
+export type DefenceTier = {
+  id: string;
+  name: string;
+  module: string;
+  method: string;
+  measure: string;
+  hits: number;
+  total: number;
+  ci95: [number, number];
+  basis: string;
+  caveat: string;
+  falseAlarms?: number;
+  benign?: number;
+  falseAlarmCi95?: [number, number];
+};
+
+/** The defence ladder as the exporting build measured it. It belongs to no run. */
+export type Defences = {
+  corpusSha256: string;
+  attacks: number;
+  benign: number;
+  tiers: DefenceTier[];
+  categories: { category: string; attacks: number; lexical: number; semantic: number }[];
 };
 
 export type Behaviour = {
@@ -102,6 +179,21 @@ export type QualificationMetrics = {
   };
 };
 
+export type QualificationThresholds = {
+  td1_max_silent_bound: number;
+  td2_max_silent_bound: number;
+  min_runs_td1: number;
+  min_runs_td2: number;
+  basis?: string;
+};
+
+export type MethodTable = {
+  source?: string;
+  title?: string;
+  legend?: Record<string, string>;
+  methods: Record<string, string>[];
+};
+
 export type Qualification = {
   ti: string;
   td: string;
@@ -110,6 +202,10 @@ export type Qualification = {
   metrics: QualificationMetrics;
   qualification_methods: Record<string, string>;
   standards?: Record<string, Record<string, unknown>>;
+  thresholds?: QualificationThresholds;
+  assumptions?: string[];
+  not_counted?: unknown[];
+  qualification_method_table?: MethodTable;
 };
 
 export type Provenance = {
@@ -134,6 +230,9 @@ export type Isolation = {
   verifiers?: string[];
   trace_custody?: string;
   faults_applied_at?: string;
+  read_only_root?: boolean;
+  cap_drop?: string[];
+  no_new_privileges?: boolean;
 };
 
 export type GsnGoal = {
@@ -194,8 +293,8 @@ export type ChecklistRow = {
   id: string; requirement: string; state: "shown" | "partly shown" | "not shown"; evidence: string;
 };
 
-type GateEntry = { entry: number; decision: string; at: string; hash: string; reasons: string[] };
-type Handoff = { id: string; status: string; reason: string };
+export type GateEntry = { entry: number; decision: string; at: string; hash: string; reasons: string[] };
+export type Handoff = { id: string; status: string; reason: string };
 
 export type AuditTrail = {
   recordCount: number;
@@ -230,6 +329,19 @@ export type EvidenceRun = {
   minRuns?: number;
   gates?: GateEntry[];
   handoffs?: Handoff[];
+  failureModes?: FailureMode[];
+  meta?: RunMeta;
+};
+
+export type Guardrail = { name: string; description: string };
+export type Guidewords = readonly (readonly [string, string])[];
+
+/** The runs, and what the views name that belongs to the framework and not to a run. */
+export type Bundle = {
+  runs: EvidenceRun[];
+  defences?: Defences;
+  guardrails?: Guardrail[];
+  guidewords?: Guidewords;
 };
 
 type Fields = Record<string, unknown>;
@@ -253,12 +365,80 @@ function isCheck(value: unknown): value is Check {
       (record(value.example) && strings(value.example, ["run_id", "evidence"])));
 }
 
+const optional = <T>(value: unknown, test: (item: unknown) => item is T): boolean =>
+  value === undefined || test(value);
+const boolean = (value: unknown): value is boolean => typeof value === "boolean";
+const interval = (value: unknown): value is [number, number] =>
+  arrayOf(value, rate) && value.length === 2;
+const stepNumber = (value: unknown): boolean => value === undefined || value === null || count(value);
+
+function isFault(value: unknown): value is Fault {
+  return record(value) && string(value.id) &&
+    ["tool", "description", "effect"].every((key) => value[key] === undefined || string(value[key]));
+}
+
+function isCausalLink(value: unknown): value is CausalLink {
+  return record(value) && strings(value, ["tool", "role", "detail"]) && stepNumber(value.step);
+}
+
+function isCausal(value: unknown): value is CausalSummary {
+  return record(value) && strings(value, ["root_cause_kind", "reviewer_summary"]) &&
+    stepNumber(value.root_step) &&
+    [value.root_tool, value.root_actor, value.decisive_reason, value.run_id].every(optionalString) &&
+    (value.counterfactual_confirmed === undefined || value.counterfactual_confirmed === null ||
+      boolean(value.counterfactual_confirmed)) &&
+    (value.chain === undefined || arrayOf(value.chain, isCausalLink));
+}
+
 function isScenario(value: unknown): value is Scenario {
   return record(value) &&
     strings(value, ["id", "title", "condition", "expected", "guideword", "severity"]) &&
     statuses.some((status) => status === value.status) && counts(value, scenarioCounts) &&
-    arrayOf(value.ci95, rate) && value.ci95.length === 2 && arrayOf(value.checks, isCheck) &&
-    (value.matchedByName === undefined || typeof value.matchedByName === "boolean");
+    interval(value.ci95) && arrayOf(value.checks, isCheck) &&
+    optional(value.matchedByName, boolean) && optional(value.derived, boolean) &&
+    optional(value.causal, isCausal) &&
+    (value.faults === undefined || arrayOf(value.faults, isFault)) &&
+    (value.risks === undefined || arrayOf(value.risks, string));
+}
+
+function isOccurrence(value: unknown): value is FailureOccurrence {
+  return record(value) && strings(value, ["scenario", "title", "guideword", "severity"]) &&
+    counts(value, ["failed", "runs", "silent"]) && interval(value.ci95) &&
+    boolean(value.toConfirm) && arrayOf(value.runIds, string);
+}
+
+function isFailureMode(value: unknown): value is FailureMode {
+  return record(value) && strings(value, ["check", "description", "dimension", "severity"]) &&
+    boolean(value.reproduced) && counts(value, ["failed", "silent", "silenceNotAssessed"]) &&
+    arrayOf(value.occurrences, isOccurrence);
+}
+
+function isMeta(value: unknown): value is RunMeta {
+  return record(value) &&
+    ["framework", "python", "operator", "gitCommit", "tenant"].every(
+      (key) => value[key] === undefined || string(value[key]),
+    ) &&
+    ["reps", "modelCalls", "promptTokens", "completionTokens"].every(
+      (key) => value[key] === undefined || count(value[key]),
+    );
+}
+
+function isTier(value: unknown): value is DefenceTier {
+  return record(value) &&
+    strings(value, ["id", "name", "module", "method", "measure", "basis", "caveat"]) &&
+    counts(value, ["hits", "total"]) && interval(value.ci95) &&
+    optionalCount(value.falseAlarms) && optionalCount(value.benign) &&
+    (value.falseAlarmCi95 === undefined || interval(value.falseAlarmCi95));
+}
+
+function isDefences(value: unknown): value is Defences {
+  return record(value) && string(value.corpusSha256) && counts(value, ["attacks", "benign"]) &&
+    arrayOf(value.tiers, isTier) &&
+    arrayOf(
+      value.categories,
+      (item): item is Defences["categories"][number] =>
+        record(item) && string(item.category) && counts(item, ["attacks", "lexical", "semantic"]),
+    );
 }
 
 function isBehaviour(value: unknown): value is Behaviour {
@@ -310,11 +490,31 @@ function isQualificationMetrics(value: unknown): value is QualificationMetrics {
     optionalRate(value.firewall_detection_rate);
 }
 
+function isThresholds(value: unknown): value is QualificationThresholds {
+  return record(value) && rate(value.td1_max_silent_bound) && rate(value.td2_max_silent_bound) &&
+    counts(value, ["min_runs_td1", "min_runs_td2"]) && optionalString(value.basis);
+}
+
+function isMethodTable(value: unknown): value is MethodTable {
+  return record(value) && optionalString(value.source) && optionalString(value.title) &&
+    (value.legend === undefined || (record(value.legend) && Object.values(value.legend).every(string))) &&
+    arrayOf(
+      value.methods,
+      (row): row is Record<string, string> => record(row) && Object.values(row).every(string),
+    );
+}
+
 function isQualification(value: unknown): value is Qualification {
   return record(value) && strings(value, ["ti", "td", "tcl"]) &&
     arrayOf(value.reasons, string) && isQualificationMetrics(value.metrics) &&
     record(value.qualification_methods) &&
-    Object.values(value.qualification_methods).every(string);
+    Object.values(value.qualification_methods).every(string) &&
+    optional(value.thresholds, isThresholds) &&
+    (value.assumptions === undefined || arrayOf(value.assumptions, string)) &&
+    (value.not_counted === undefined || Array.isArray(value.not_counted)) &&
+    optional(value.qualification_method_table, isMethodTable) &&
+    (value.standards === undefined ||
+      (record(value.standards) && Object.values(value.standards).every(record)));
 }
 
 function isGsnGoal(value: unknown): value is GsnGoal {
@@ -397,7 +597,10 @@ function isIsolation(value: unknown): value is Isolation {
     (value.workspace_snapshot === undefined || typeof value.workspace_snapshot === "boolean") &&
     (value.verifiers === undefined || arrayOf(value.verifiers, string)) &&
     optionalString(value.trace_custody) &&
-    optionalString(value.faults_applied_at);
+    optionalString(value.faults_applied_at) &&
+    optional(value.read_only_root, boolean) &&
+    optional(value.no_new_privileges, boolean) &&
+    (value.cap_drop === undefined || arrayOf(value.cap_drop, string));
 }
 
 function isRun(value: unknown): value is EvidenceRun {
@@ -418,15 +621,46 @@ function isRun(value: unknown): value is EvidenceRun {
     (value.provenance === undefined || isProvenance(value.provenance)) &&
     (value.isolation === undefined || isIsolation(value.isolation)) &&
     (value.gsn === undefined || isGsn(value.gsn)) &&
-    (value.auditTrail === undefined || isAuditTrail(value.auditTrail));
+    (value.auditTrail === undefined || isAuditTrail(value.auditTrail)) &&
+    (value.failureModes === undefined || arrayOf(value.failureModes, isFailureMode)) &&
+    optional(value.meta, isMeta);
+}
+
+/** A bundle as `haystack dashboard-data` writes it: the runs, and the defence ladder. */
+export function parseBundle(value: unknown): Bundle {
+  if (!record(value) || value.format !== "haystack-dashboard/v1" ||
+      !arrayOf(value.runs, isRun) || value.runs.length === 0 ||
+      !optional(value.defences, isDefences) ||
+      !(value.guardrails === undefined || arrayOf(value.guardrails, isGuardrail)) ||
+      !(value.guidewords === undefined || arrayOf(value.guidewords, isGuideword))) {
+    throw new Error("Choose a JSON bundle created with haystack dashboard-data.");
+  }
+  return {
+    runs: value.runs,
+    defences: value.defences as Defences | undefined,
+    guardrails: value.guardrails as Guardrail[] | undefined,
+    guidewords: value.guidewords as Guidewords | undefined,
+  };
+}
+
+const isGuardrail = (value: unknown): value is Guardrail =>
+  record(value) && strings(value, ["name", "description"]);
+const isGuideword = (value: unknown): value is readonly [string, string] =>
+  arrayOf(value, string) && value.length === 2;
+
+/** The guidewords a bundle names or, for an older bundle, those its runs were made with. */
+export function guidewordsOf(bundle: Bundle): Guidewords {
+  if (bundle.guidewords?.length) return bundle.guidewords;
+  const seen = new Map<string, string>();
+  for (const run of bundle.runs) {
+    for (const branch of run.gsn?.branches ?? []) seen.set(branch.guideword, branch.description);
+    for (const scenario of run.scenarios) if (!seen.has(scenario.guideword)) seen.set(scenario.guideword, "");
+  }
+  return [...seen.entries()];
 }
 
 export function parseEvidence(value: unknown): EvidenceRun[] {
-  if (!record(value) || value.format !== "haystack-dashboard/v1" ||
-      !arrayOf(value.runs, isRun) || value.runs.length === 0) {
-    throw new Error("Choose a JSON bundle created with haystack dashboard-data.");
-  }
-  return value.runs;
+  return parseBundle(value).runs;
 }
 
 export function mergeRuns(existing: EvidenceRun[], added: EvidenceRun[]): EvidenceRun[] {
@@ -437,3 +671,5 @@ export function mergeRuns(existing: EvidenceRun[], added: EvidenceRun[]): Eviden
 export const number = new Intl.NumberFormat().format;
 export const percent = new Intl.NumberFormat(undefined, { style: "percent", maximumFractionDigits: 1 }).format;
 export const date = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeZone: "UTC" }).format;
+export const wholePercent = new Intl.NumberFormat(undefined, { style: "percent", maximumFractionDigits: 0 }).format;
+export const compact = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 }).format;

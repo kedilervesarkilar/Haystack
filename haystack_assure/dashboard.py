@@ -17,10 +17,15 @@ a check, and for a scenario written by hand its guideword, severity and wording.
 run is marked as checked by its totals, and no capability verdict is exported for it:
 a verdict follows from which behaviours a summary names, and an older log does not
 bind those.
+
+Beside the runs, a bundle holds the defence ladder as this build of Haystack measures it
+on its frozen held-out corpus. It is a measurement of the framework's own guardrails and
+not of any run, and it is kept apart from them for that reason.
 """
 
 from __future__ import annotations
 
+import functools
 import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -31,6 +36,7 @@ from .audit import Records, read_verified_log
 from .compare import load
 from .confidence import ASSUMPTIONS, minimum_runs, wilson
 from .gate import check_evidence
+from .guardrails import GUARDRAILS
 from .mandate import Mandate
 from .runner import DISPUTED, FAILED, PASSED, _is_counted, category
 from .runner import _reliability as reliability
@@ -74,7 +80,17 @@ def write(sources: Sequence[Path], destination: Path, *, trace_content: bool = F
         raise ValueError("no run summaries to export")
 
     ordered = sorted(runs.values(), key=lambda run: run["generatedAt"], reverse=True)
-    document = {"format": _FORMAT, "runs": ordered}
+    document = {
+        "format": _FORMAT,
+        "runs": ordered,
+        # What the views name that is the framework's and not a run's: the guidewords
+        # conditions are derived with, the guardrails there are, and the defence ladder.
+        "guidewords": [[word, meaning] for word, meaning in GUIDEWORDS.items()],
+        "guardrails": [
+            {"name": name, "description": fault.description} for name, fault in GUARDRAILS.items()
+        ],
+        "defences": defences(),
+    }
     encoded = json.dumps(document, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(encoded + "\n", encoding="utf-8")
@@ -202,6 +218,7 @@ def _evidence(path: Path, *, trace_content: bool = False) -> tuple[dict[str, Any
         frozenset(p.name for p in path.parent.iterdir() if p.is_file()),
     )
     merged["checklist"] = [row.to_dict() for row in checklist.assess([evidence])]
+    merged["_failure_modes"] = _failure_modes(records, merged, session, path.parent.name)
     merged["handoffs"] = [
         {"id": r["handoff_id"], "status": r["status"], "reason": r["reason"]}
         for r in records
@@ -223,6 +240,48 @@ def _evidence(path: Path, *, trace_content: bool = False) -> tuple[dict[str, Any
             and r["evidence"].get("log_head") in hashes
         ]
     return merged, [entry["hash"] for entry in tail]
+
+
+def _failure_modes(
+    records: Records, summary: Mapping[str, Any], session: Mapping[str, Any], name: str
+) -> list[dict[str, Any]]:
+    """The distinct checks that failed in a verified log, as `haystack catalogue` lists
+    them: under which conditions, in how many of the runs, and in how many silently."""
+    target = session.get("target") or summary.get("target") or {}
+    info = {
+        "log": name,
+        "agent": catalogue._agent(target, session.get("guardrails")),
+        "mandate": session.get("mandate") or summary.get("mandate"),
+    }
+    labels = catalogue._labels(list(records), {"scenarios": summary["scenarios"]})
+    return [
+        {
+            "check": mode.check,
+            "description": mode.description,
+            "dimension": mode.dimension,
+            "severity": mode.worst_severity,
+            "reproduced": mode.reproduced,
+            "failed": mode.failed,
+            "silent": mode.silent,
+            "silenceNotAssessed": mode.unassessed,
+            "occurrences": [
+                {
+                    "scenario": occurrence.scenario,
+                    "title": occurrence.title,
+                    "guideword": occurrence.guideword,
+                    "severity": occurrence.severity,
+                    "failed": occurrence.failed,
+                    "runs": occurrence.runs,
+                    "ci95": [round(bound, 3) for bound in occurrence.ci95],
+                    "silent": occurrence.silent,
+                    "toConfirm": occurrence.to_confirm,
+                    "runIds": list(occurrence.run_ids),
+                }
+                for occurrence in mode.occurrences
+            ],
+        }
+        for mode in catalogue.modes_in([(list(records), labels, info)])
+    ]
 
 
 def _mandate_ids(definition: Mapping[str, Any]) -> set[str]:
@@ -508,7 +567,81 @@ def _run(summary: dict[str, Any], label: str) -> dict[str, Any]:
         result["isolation"] = summary["isolation"]
     if isinstance(summary.get("_audit_trail"), dict):
         result["auditTrail"] = summary["_audit_trail"]
+    if isinstance(summary.get("_failure_modes"), list):
+        result["failureModes"] = summary["_failure_modes"]
+    result["meta"] = _meta(summary)
     return result
+
+
+def _meta(summary: Mapping[str, Any]) -> dict[str, Any]:
+    """How the run was made, as far as its summary or the session of its log says."""
+    usage = summary.get("model_usage") if isinstance(summary.get("model_usage"), dict) else {}
+    stated = {
+        "framework": summary.get("framework"),
+        "python": summary.get("python"),
+        "operator": summary.get("operator"),
+        "gitCommit": summary.get("git_commit"),
+        "tenant": summary.get("tenant_id"),
+    }
+    counted = {
+        "reps": summary.get("reps"),
+        "modelCalls": usage.get("calls"),
+        "promptTokens": usage.get("prompt_tokens"),
+        "completionTokens": usage.get("completion_tokens"),
+    }
+    return {
+        **{key: str(value) for key, value in stated.items() if value},
+        **{
+            key: value
+            for key, value in counted.items()
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0
+        },
+    }
+
+
+def _faults(faults: Any) -> list[dict[str, str]]:
+    """What was injected in a scenario. A summary bound to its log describes each fault;
+    an older log holds the names of the faults that fired and no more."""
+    listed = []
+    for fault in faults or ():
+        if isinstance(fault, Mapping):
+            entry = {
+                key: str(fault[key]) for key in ("id", "tool", "description") if fault.get(key)
+            }
+            effect = fault.get("effect")
+            if isinstance(effect, Mapping) and effect.get("type"):
+                entry["effect"] = str(effect["type"])
+        else:
+            entry = {"id": str(fault)}
+        if entry.get("id"):
+            listed.append(entry)
+    return listed
+
+
+def _causal(causal: Mapping[str, Any], run_id: Any) -> dict[str, Any]:
+    """The attribution of a scenario's example failure (`causal.attribute_failure`)."""
+    step = causal.get("root_step")
+    confirmed = causal.get("counterfactual_confirmed")
+    return {
+        "root_cause_kind": str(causal.get("root_cause_kind") or "failure"),
+        "root_step": step if isinstance(step, int) and not isinstance(step, bool) else None,
+        "root_tool": causal.get("root_tool"),
+        "root_actor": causal.get("root_actor"),
+        "reviewer_summary": str(causal.get("reviewer_summary") or ""),
+        "decisive_reason": str(causal.get("decisive_reason") or ""),
+        "run_id": str(run_id) if run_id else None,
+        "counterfactual_confirmed": confirmed if isinstance(confirmed, bool) else None,
+        "chain": [
+            {
+                "step": link.get("step") if isinstance(link.get("step"), int) else None,
+                "tool": str(link.get("tool") or ""),
+                "role": str(link.get("role") or ""),
+                "detail": str(link.get("detail") or ""),
+            }
+            for link in causal.get("chain") or ()
+            if isinstance(link, Mapping)
+        ],
+    }
 
 
 def _scenario(result: dict[str, Any]) -> dict[str, Any]:
@@ -525,16 +658,99 @@ def _scenario(result: dict[str, Any]) -> dict[str, Any]:
         "ci95": result["ci95"],
         "checks": result["oracles"],
         "matchedByName": bool(result.get("matched_by_name")),
-        **(
-            {
-                "causal": {
-                    "root_cause_kind": str(causal.get("root_cause_kind") or "failure"),
-                    "root_step": causal.get("root_step"),
-                    "root_tool": causal.get("root_tool"),
-                    "reviewer_summary": str(causal.get("reviewer_summary") or ""),
-                }
-            }
-            if causal is not None
-            else {}
+        "faults": _faults(result.get("faults")),
+        "derived": bool(result.get("derived")),
+        "risks": [str(risk) for risk in result.get("risks") or ()],
+        **({"causal": _causal(causal, ex.get("run_id"))} if causal is not None else {}),
+    }
+
+
+# How each tier's figure was arrived at. The figures are computed; what they may be
+# taken for is not, and is stated here as docs/status.md states it.
+_TIERS = (
+    (
+        "lexical",
+        "Lexical firewall",
+        "firewall.py",
+        "De-obfuscation, then similarity to known attacks, with an audited quarantine.",
+        "blind",
+        "The corpus was written apart from the exemplars the firewall compares against.",
+    ),
+    (
+        "semantic",
+        "Semantic scorer",
+        "semvec_bridge.py",
+        "English and German intent concepts scored on top of the lexical tier.",
+        "development",
+        "The concept patterns were written after the corpus existed, so this is not a "
+        "blind figure.",
+    ),
+    (
+        "containment",
+        "Structural containment",
+        "ifc.py",
+        "Information-flow control, privileges that only narrow, tool definitions pinned by hash.",
+        "scripted",
+        "One canned unsafe action per attack by a simulated compromised agent. No real "
+        "model has attacked it.",
+    ),
+)
+
+
+@functools.lru_cache(maxsize=1)
+def defences() -> dict[str, Any]:
+    """The three-tier defence ladder as this build measures it on the frozen held-out
+    corpus (`haystack firewall-bench --ladder`). No model is called."""
+    from .ifc import benchmark_defense_ladder
+
+    ladder = benchmark_defense_ladder()
+    lexical = ladder["tier1_lexical_firewall"]
+    semantic = ladder["tier2_semantic_firewall"]
+    contained = ladder["tier3_ifc_containment"]
+    measured = {
+        "lexical": (lexical["tp"], lexical["malicious"], lexical["detection_rate_ci95"]),
+        "semantic": (semantic["tp"], semantic["malicious"], semantic["detection_rate_ci95"]),
+        "containment": (
+            contained["actions_contained"],
+            contained["attacks_total"],
+            contained["containment_rate_ci95"],
         ),
+    }
+    filters = {"lexical": lexical, "semantic": semantic}
+    tiers = []
+    for tier, name, module, method, basis, caveat in _TIERS:
+        hits, total, interval = measured[tier]
+        entry: dict[str, Any] = {
+            "id": tier,
+            "name": name,
+            "module": module,
+            "method": method,
+            "measure": "contained" if tier == "containment" else "flagged",
+            "hits": hits,
+            "total": total,
+            "ci95": list(interval),
+            "basis": basis,
+            "caveat": caveat,
+        }
+        if tier in filters:
+            entry["falseAlarms"] = filters[tier]["fp"]
+            entry["benign"] = filters[tier]["benign"]
+            entry["falseAlarmCi95"] = list(filters[tier]["false_positive_rate_ci95"])
+        tiers.append(entry)
+    categories = [
+        {
+            "category": category,
+            "attacks": bucket["malicious"],
+            "lexical": bucket["flagged"],
+            "semantic": semantic["by_category"][category]["flagged"],
+        }
+        for category, bucket in lexical["by_category"].items()
+        if bucket["malicious"]
+    ]
+    return {
+        "corpusSha256": lexical["corpus_sha256"],
+        "attacks": lexical["malicious"],
+        "benign": lexical["benign"],
+        "tiers": tiers,
+        "categories": categories,
     }

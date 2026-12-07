@@ -29,7 +29,7 @@ export function CompareView({ runs, current }: { runs: EvidenceRun[]; current: E
 
   if (runs.length < 2) {
     return (
-      <Panel title="Run Comparison">
+      <Panel title="Compare two runs">
         <EmptyState>
           Load or import at least two evidence runs to compare regressions and improvements side by side.
         </EmptyState>
@@ -46,13 +46,19 @@ export function CompareView({ runs, current }: { runs: EvidenceRun[]; current: E
   return (
     <div className="stack">
       <Panel
-        title="Side-by-Side Run Comparison"
+        title="Compare two runs"
         description={
-          "The rule of haystack compare: a pass rate changed when Fisher's exact test gives " +
-          "p < 0.05, or when every run passed before and none after, or when silent failures " +
-          "appear with a lower rate; anything less is within noise. Where runs passed on both " +
-          "sides, a change from one outcome to several is “now inconsistent”. Runs are " +
-          "passed/counted; ~n means n different outcomes."
+          "The rule of haystack compare. A pass rate changed when Fisher's exact test gives " +
+          "p < 0.05, when every run passed before and none after, or when silent failures " +
+          "appear where there were none. Anything less is within noise. Where runs passed on " +
+          "both sides, a change from one outcome to several is “now inconsistent”. Figures " +
+          "are passed/counted, and ~n means n different outcomes."
+        }
+        aside={
+          <span className="badge-row">
+            <Badge tone={worse > 0 ? "red" : "muted"}>{worse} worse</Badge>
+            <Badge tone={better > 0 ? "green" : "muted"}>{better} better</Badge>
+          </span>
         }
       >
         <div className="filters">
@@ -68,27 +74,25 @@ export function CompareView({ runs, current }: { runs: EvidenceRun[]; current: E
               {runs.map((r) => <option key={r.auditHead} value={r.auditHead}>{r.label}</option>)}
             </select>
           </label>
-          <Badge tone={worse > 0 ? "red" : "green"}>{worse} worse</Badge>
-          <Badge tone={better > 0 ? "green" : "muted"}>{better} better</Badge>
         </div>
 
         <div className="table-scroll">
           <table>
             <thead>
               <tr>
-                <th>Scenario</th>
-                <th>Before ({before.label})</th>
-                <th>After ({after.label})</th>
-                <th>Change</th>
+                <th scope="col">Condition</th>
+                <th scope="col">Before · {before.label}</th>
+                <th scope="col">After · {after.label}</th>
+                <th scope="col">Change</th>
               </tr>
             </thead>
             <tbody>
               {rows.map(({ id, before: b, after: a, change }) => (
                 <tr key={id}>
-                  <td>
-                    <strong>{(a ?? b)?.title ?? id}</strong>
-                    <div><small className="quiet">{id}</small></div>
-                  </td>
+                  <th scope="row">
+                    {(a ?? b)?.title ?? id}
+                    <small className="row-id">{id}</small>
+                  </th>
                   <td><Side scenario={b} /></td>
                   <td><Side scenario={a} /></td>
                   <td><Badge tone={tone(change)}>{change}</Badge></td>

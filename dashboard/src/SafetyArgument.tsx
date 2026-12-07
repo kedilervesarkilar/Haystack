@@ -1,8 +1,8 @@
 import { useState } from "react";
-import { Badge, EmptyState, Panel } from "./components";
+import { Badge, EmptyState, Panel, SegmentBar } from "./components";
 import type { Tone } from "./components";
 import { number } from "./evidence";
-import type { EvidenceRun } from "./evidence";
+import type { EvidenceRun, GsnDefeater } from "./evidence";
 
 function goalTone(status: string): Tone {
   if (status === "supported") return "green";
@@ -12,8 +12,55 @@ function goalTone(status: string): Tone {
 
 function defeaterTone(status: string): Tone {
   if (status === "eliminated") return "green";
-  if (status === "mitigated") return "amber";
+  if (status === "mitigated") return "blue";
   return "red";
+}
+
+const kinds: Record<string, string> = {
+  rebutting: "Rebuts the claim: evidence that it is false",
+  undermining: "Undermines the evidence: it may be weaker than it looks",
+  undercutting: "Undercuts the inference: the evidence may not support the claim",
+};
+
+/** Inline code in a defeater's text is written with backticks. */
+function Marked({ text }: { text: string }) {
+  return (
+    <>
+      {text.split("`").map((part, index) => (index % 2 ? <code key={index}>{part}</code> : part))}
+    </>
+  );
+}
+
+function Defeater({ defeater }: { defeater: GsnDefeater }) {
+  const tone = defeaterTone(defeater.status);
+  return (
+    <li className={`defeater tone-${tone}`}>
+      <header>
+        <code>{defeater.id}</code>
+        <span className="defeater-kind" title={kinds[defeater.kind]}>
+          {defeater.kind} · against {defeater.target_goal}
+        </span>
+        <Badge tone={tone}>{defeater.status}</Badge>
+      </header>
+      <p className="defeater-claim">
+        <Marked text={defeater.claim} />
+      </p>
+      <dl>
+        <div>
+          <dt>Evidence</dt>
+          <dd>
+            <Marked text={defeater.evidence} />
+          </dd>
+        </div>
+        <div>
+          <dt>{defeater.status === "open" ? "To close it" : "Mitigation"}</dt>
+          <dd>
+            <Marked text={defeater.mitigation} />
+          </dd>
+        </div>
+      </dl>
+    </li>
+  );
 }
 
 export function SafetyArgument({ run }: { run: EvidenceRun }) {
@@ -22,7 +69,7 @@ export function SafetyArgument({ run }: { run: EvidenceRun }) {
 
   if (!gsn) {
     return (
-      <Panel title="Goal Structuring Notation (GSN)">
+      <Panel title="Safety argument">
         <EmptyState>
           No structured safety argument is included in this bundle. Re-export with{" "}
           <code>haystack dashboard-data</code>.
@@ -33,13 +80,18 @@ export function SafetyArgument({ run }: { run: EvidenceRun }) {
 
   const branchTone = (branch: (typeof gsn.branches)[number]): Tone =>
     branch.notSupported > 0 ? "red" : branch.undeveloped > 0 ? "amber" : branch.supported > 0 ? "green" : "muted";
-  const openBranch = gsn.branches.find((branch) => branch.guideword === opened);
+  const openBranch =
+    gsn.branches.find((branch) => branch.guideword === opened) ??
+    gsn.branches.find((branch) => branch.notSupported > 0) ??
+    gsn.branches[0];
+  const defeaters = gsn.defeaters ?? [];
+  const tally = (status: string) => defeaters.filter((d) => d.status === status).length;
 
   return (
     <div className="stack">
       <Panel
-        title="Argument structure (GSN)"
-        description="Goal G1 is split by HAZOP guideword. A branch is green when every goal under it is supported by the evidence. Click a branch to see its goals."
+        title="Argument structure"
+        description="Goal Structuring Notation. The top goal is argued over each HAZOP guideword; a branch is supported only when every goal under it is."
       >
         <div className="gsn">
           <div className="gsn-row gsn-top">
@@ -73,8 +125,8 @@ export function SafetyArgument({ run }: { run: EvidenceRun }) {
                   type="button"
                   key={branch.guideword}
                   className={`gsn-node gsn-branch tone-${tone}`}
-                  aria-pressed={opened === branch.guideword}
-                  onClick={() => setOpened(opened === branch.guideword ? undefined : branch.guideword)}
+                  aria-pressed={openBranch?.guideword === branch.guideword}
+                  onClick={() => setOpened(branch.guideword)}
                 >
                   <span className="gsn-id">{branch.guideword}</span>
                   <span className="gsn-desc">{branch.description}</span>
@@ -84,76 +136,69 @@ export function SafetyArgument({ run }: { run: EvidenceRun }) {
                     <i className="tone-amber" style={{ flexGrow: branch.undeveloped }} />
                   </span>
                   <span className="gsn-counts">
-                    {number(branch.supported)}/{number(total)} supported
-                    {branch.notSupported > 0 && <>, <b>{number(branch.notSupported)} not</b></>}
+                    {number(branch.supported)} of {number(total)} supported
+                    {branch.notSupported > 0 && `, ${number(branch.notSupported)} not`}
+                    {branch.undeveloped > 0 && `, ${number(branch.undeveloped)} undeveloped`}
                   </span>
                 </button>
               );
             })}
           </div>
         </div>
+        {openBranch && (
+          <div className="goal-list">
+            <h3>
+              <code>{openBranch.guideword}</code> {openBranch.description}
+            </h3>
+            <ul className="check-list">
+              {openBranch.goals.map((goal) => (
+                <li key={goal.id} className="check-row">
+                  <div>
+                    <strong>{goal.condition}</strong>
+                    <p>
+                      <code>{goal.id}</code> · {goal.reason}
+                    </p>
+                  </div>
+                  <Badge tone={goalTone(goal.status)}>{goal.status}</Badge>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
       </Panel>
 
-      {openBranch && (
-        <Panel title={`${openBranch.guideword}: ${openBranch.description}`} description="Each goal is one scenario, with the reason for its status.">
-          <ul className="check-list goal-list">
-            {openBranch.goals.map((goal) => (
-              <li key={goal.id} className="check-row">
-                <div>
-                  <strong>{goal.id}</strong>
-                  <p>{goal.condition}</p>
-                  <p className="check-example">{goal.reason}</p>
-                </div>
-                <Badge tone={goalTone(goal.status)}>{goal.status}</Badge>
-              </li>
+      {defeaters.length > 0 && (
+        <Panel
+          title="Defeaters"
+          description="Eliminative argumentation: the reasons this argument could be wrong, derived from the run itself. An argument is as strong as the defeaters it has closed."
+          aside={
+            <SegmentBar
+              label="Defeaters by status"
+              segments={[
+                { key: "open", label: "Open", value: tally("open"), tone: "red" },
+                { key: "mitigated", label: "Mitigated", value: tally("mitigated"), tone: "blue" },
+                { key: "eliminated", label: "Eliminated", value: tally("eliminated"), tone: "green" },
+              ]}
+            />
+          }
+        >
+          <ul className="defeaters">
+            {defeaters.map((defeater, index) => (
+              <Defeater key={`${defeater.id}-${index}`} defeater={defeater} />
             ))}
           </ul>
         </Panel>
       )}
 
-      {gsn.defeaters && gsn.defeaters.length > 0 && (
-        <Panel
-          title="Eliminative Defeaters (D1–Dn)"
-          description="Explicit rebutting, undermining, and undercutting challenges to this safety case (Eliminative Argumentation)."
-        >
-          <div className="table-scroll">
-            <table>
-              <thead>
-                <tr>
-                  <th>ID</th>
-                  <th>Target</th>
-                  <th>Kind</th>
-                  <th>Status</th>
-                  <th>Challenge &amp; Evidence</th>
-                  <th>Mitigation</th>
-                </tr>
-              </thead>
-              <tbody>
-                {gsn.defeaters.map((d) => (
-                  <tr key={d.id}>
-                    <td><code>{d.id}</code></td>
-                    <td>{d.target_goal}</td>
-                    <td>{d.kind}</td>
-                    <td><Badge tone={defeaterTone(d.status)}>{d.status}</Badge></td>
-                    <td>{d.claim} <small className="quiet">{d.evidence}</small></td>
-                    <td>{d.mitigation}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </Panel>
-      )}
-
       <Panel
-        title="A1: Statistical & Verification Assumptions"
-        description="Conditions under which the IEC 61508-7 Annex D bounds hold."
+        title="Assumptions"
+        description="What the statistical statements rest on (IEC 61508-7 Annex D). If one does not hold for your use, neither does the bound."
       >
-        <div className="chart-body">
-          <ul className="plain-list">
-            {gsn.assumptions.map((item) => <li key={item}>{item}</li>)}
-          </ul>
-        </div>
+        <ul className="plain-list">
+          {gsn.assumptions.map((item) => (
+            <li key={item}>{item}</li>
+          ))}
+        </ul>
       </Panel>
     </div>
   );

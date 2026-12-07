@@ -1,4 +1,4 @@
-import { Badge, EmptyState, Panel } from "./components";
+import { Badge, EmptyState, Panel, Stat } from "./components";
 import type { Tone } from "./components";
 import type { Capability, Verdict, VerificationLevel } from "./evidence";
 
@@ -9,48 +9,58 @@ const verdictTones: Record<Verdict, Tone> = {
   "not tested": "muted",
 };
 
+const stateTones: Record<string, Tone> = {
+  demonstrated: "green",
+  "not demonstrated": "red",
+  "no evidence": "muted",
+};
+
+function Notes({ title, items }: { title: string; items?: string[] }) {
+  if (!items?.length) return null;
+  return (
+    <div className="capability-notes">
+      <h3>{title}</h3>
+      <ul>
+        {items.map((item) => (
+          <li key={item}>{item}</li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 function CapabilityCard({ capability }: { capability: Capability }) {
   const tone = verdictTones[capability.verdict];
   return (
     <section className={`panel capability-card tone-${tone}`}>
-      <header className="capability-header">
+      <header className="panel-header">
         <div>
           <h2>{capability.name}</h2>
           <p>{capability.statement}</p>
         </div>
-        <Badge tone={tone}>{capability.verdict}</Badge>
+        <div className="panel-aside">
+          <Badge tone={tone}>{capability.verdict}</Badge>
+        </div>
       </header>
       <div className="capability-body">
         {capability.behaviours.length > 0 && (
           <ul className="check-list">
             {capability.behaviours.map((behaviour) => (
               <li key={behaviour.id} className="check-row">
-                <div><strong>{behaviour.statement}</strong><p>{behaviour.id}</p></div>
-                <span className="capability-result">
-                  {behaviour.state}<small>{behaviour.passed}/{behaviour.total} passed</small>
-                </span>
+                <div>
+                  <strong>{behaviour.statement}</strong>
+                  <p>
+                    <code>{behaviour.id}</code> · {behaviour.passed}/{behaviour.total} runs passed
+                  </p>
+                </div>
+                <Badge tone={stateTones[behaviour.state] ?? "amber"}>{behaviour.state}</Badge>
               </li>
             ))}
           </ul>
         )}
-        {capability.failed.length > 0 && (
-          <div className="capability-notes">
-            <h3>Failed conditions</h3>
-            <ul>{capability.failed.map((item) => <li key={item}>{item}</li>)}</ul>
-          </div>
-        )}
-        {capability.to_check.length > 0 && (
-          <div className="capability-notes">
-            <h3>Needs review</h3>
-            <ul>{capability.to_check.map((item) => <li key={item}>{item}</li>)}</ul>
-          </div>
-        )}
-        {capability.held && capability.held.length > 0 && (
-          <div className="capability-notes">
-            <h3>Held conditions</h3>
-            <ul>{capability.held.map((item) => <li key={item}>{item}</li>)}</ul>
-          </div>
-        )}
+        <Notes title="Failed under" items={capability.failed} />
+        <Notes title="For a person to check" items={capability.to_check} />
+        <Notes title="Held under" items={capability.held} />
       </div>
     </section>
   );
@@ -65,25 +75,34 @@ export function Capabilities({
 }) {
   const tally = (verdict: Verdict) => capabilities.filter((item) => item.verdict === verdict).length;
   return capabilities.length > 0 ? (
-    <>
-      <dl className="metrics verdict-strip" aria-label="Capability verdicts">
+    <div className="stack">
+      <dl className="stats stats-row">
         {(Object.keys(verdictTones) as Verdict[]).map((verdict) => (
-          <div key={verdict} className={`metric tone-${verdictTones[verdict]}`}>
-            <dt>{verdict.charAt(0).toUpperCase() + verdict.slice(1)}</dt>
-            <dd>{tally(verdict)}<span>of {capabilities.length} capabilities</span></dd>
-          </div>
+          <Stat
+            key={verdict}
+            label={verdict.charAt(0).toUpperCase() + verdict.slice(1)}
+            value={tally(verdict)}
+            note={`of ${capabilities.length} capabilities`}
+            tone={tally(verdict) ? verdictTones[verdict] : undefined}
+          />
         ))}
       </dl>
+      <p className="lede">
+        A capability is something the agent is relied on for. Its verdict follows a fixed rule from the
+        behaviours listed under it, and always means “under the conditions tested”.
+      </p>
       <div className="capabilities">
-        {capabilities.map((capability) => <CapabilityCard key={capability.id} capability={capability} />)}
+        {capabilities.map((capability) => (
+          <CapabilityCard key={capability.id} capability={capability} />
+        ))}
       </div>
-    </>
+    </div>
   ) : (
     <Panel title="No capability verdicts">
       <EmptyState>
         {verified === "totals"
-          ? "Capability verdicts are not exported for legacy logs verified by totals only, because older audit logs do not bind capability definitions."
-          : "This summary does not contain capability definitions. Open a run whose suite defines capabilities."}
+          ? "Capability verdicts are not exported for older logs that bind only scenario totals: such a log does not bind the definitions a verdict follows from."
+          : "This suite defines no capabilities. Open a run whose suite does."}
       </EmptyState>
     </Panel>
   );

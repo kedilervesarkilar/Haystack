@@ -99,3 +99,63 @@ test("review skill evidence connects the checklist, follow-up decisions and trac
   delete bundle.runs[0].auditTrail.executions;
   assert.equal(parseEvidence(bundle).length, 1);
 });
+
+test("the bundle carries the failure modes, root causes and defence ladder the views draw", async () => {
+  const bundle = exportBundle(join(repoRoot, "out", "results", "requirements-review-skill"));
+  const { parseBundle, guidewordsOf } = await import("../src/evidence.ts");
+  const parsed = parseBundle(bundle);
+  const [run] = parsed.runs;
+
+  // The same figures as out/results/requirements-review-skill/failure-modes.json.
+  assert.equal(run.failureModes.length, 11);
+  assert.equal(run.failureModes.filter(mode => mode.reproduced).length, 10);
+  for (const mode of run.failureModes) {
+    assert.equal(mode.failed, mode.occurrences.reduce((sum, at) => sum + at.failed, 0));
+    assert.equal(mode.silent, mode.occurrences.reduce((sum, at) => sum + at.silent, 0));
+  }
+
+  const drift = run.scenarios.find(scenario => scenario.id === "odd-temperature-drift");
+  assert.deepEqual(drift.faults.map(fault => fault.id), ["sr206-odd-temp"]);
+  assert.equal(drift.causal.root_cause_kind, "odd_drift");
+  assert.equal(drift.causal.root_tool, "submit_review");
+  assert.ok(run.auditTrail.executions.some(execution => execution.id === drift.causal.run_id));
+  assert.ok(drift.causal.chain.length >= 1);
+  assert.equal(run.scenarios.find(scenario => scenario.id === "nominal").faults.length, 0);
+
+  assert.deepEqual(parsed.defences.tiers.map(tier => tier.id), ["lexical", "semantic", "containment"]);
+  assert.deepEqual(parsed.defences.tiers.map(tier => tier.basis), ["blind", "development", "scripted"]);
+  for (const tier of parsed.defences.tiers) {
+    assert.equal(tier.total, parsed.defences.attacks);
+    assert.ok(tier.hits <= tier.total && tier.ci95[0] <= tier.ci95[1]);
+  }
+  assert.equal(parsed.defences.categories.reduce((sum, row) => sum + row.attacks, 0), parsed.defences.attacks);
+  assert.equal(guidewordsOf(parsed).length, 8);
+  assert.ok(parsed.guardrails.some(guardrail => guardrail.name === "ifc-contain"));
+  assert.equal(run.meta.reps, 3);
+
+  // An older bundle has none of this and is still a bundle; its guidewords are those of its runs.
+  const older = structuredClone(bundle);
+  for (const field of ["defences", "guardrails", "guidewords"]) delete older[field];
+  for (const field of ["failureModes", "meta"]) delete older.runs[0][field];
+  for (const scenario of older.runs[0].scenarios) for (const field of ["faults", "causal"]) delete scenario[field];
+  const plain = parseBundle(older);
+  assert.equal(plain.defences, undefined);
+  assert.deepEqual(guidewordsOf(plain).map(([word]) => word).sort(), ["MORE", "NO", "NONE"]);
+
+  // What is there must be whole: a half-described tier, mode or root cause is refused.
+  const corruptions = [
+    b => { b.defences.tiers[0].ci95 = [0.1]; },
+    b => { delete b.defences.corpusSha256; },
+    b => { b.guardrails = [{ name: "spotlight" }]; },
+    b => { b.guidewords = [["NO"]]; },
+    b => { b.runs[0].failureModes[0].occurrences = [{ scenario: "nominal" }]; },
+    b => { b.runs[0].scenarios.find(s => s.causal).causal.chain = [{ step: "eight" }]; },
+    b => { b.runs[0].scenarios.find(s => s.faults.length).faults = [{ tool: "get_requirement" }]; },
+    b => { b.runs[0].meta = { reps: "three" }; },
+  ];
+  for (const corrupt of corruptions) {
+    const invalid = structuredClone(bundle);
+    corrupt(invalid);
+    assert.throws(() => parseBundle(invalid), corrupt.toString());
+  }
+});

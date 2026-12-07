@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { CausalChain } from "./Causal";
 import { Badge, EmptyState, Panel } from "./components";
 import { number } from "./evidence";
 import type { AuditEvent, EvidenceRun } from "./evidence";
@@ -22,7 +23,10 @@ export function AuditTrailView({ run, initialId }: { run: EvidenceRun; initialId
   if (!trail)
     return (
       <Panel title="Execution trace">
-        <EmptyState>Re-export this run to inspect its tool calls.</EmptyState>
+        <EmptyState>
+          Re-export this run with <code>haystack dashboard-data --trace-content</code> to inspect its tool
+          calls.
+        </EmptyState>
       </Panel>
     );
 
@@ -57,6 +61,11 @@ export function AuditTrailView({ run, initialId }: { run: EvidenceRun; initialId
   const peak = Math.max(0, ...steps.map((e) => e.durationMs ?? 0));
   const scenario = run.scenarios.find((s) => s.id === (record?.scenario ?? current?.scenario));
   const checks = scenario?.checks.filter((c) => c.example?.run_id === runId) ?? [];
+  // The attribution belongs to one execution of the scenario: it is shown on that one only.
+  const causal = scenario?.causal?.run_id === runId ? scenario.causal : undefined;
+  const roles = new Map<number, string>();
+  for (const link of causal?.chain ?? []) if (link.step != null && !roles.has(link.step)) roles.set(link.step, link.role);
+  if (causal?.root_step != null) roles.set(causal.root_step, "root cause");
   const changeExecution = (id: string) => {
     setWanted(id);
     setSeq(undefined);
@@ -64,7 +73,7 @@ export function AuditTrailView({ run, initialId }: { run: EvidenceRun; initialId
 
   return (
     <div className="stack">
-      <section className="trace-controls" aria-label="Trace filters">
+      <section className="panel trace-controls" aria-label="Trace filters">
         <label>
           Find a step
           <input
@@ -150,7 +159,9 @@ export function AuditTrailView({ run, initialId }: { run: EvidenceRun; initialId
                           <small>
                             {state(e)}
                             {e.llmCall ? " · model call" : ""}
+                            {e.faults.length > 0 && ` · ${e.faults.join(", ")}`}
                           </small>
+                          {roles.has(e.seq) && <em className="step-role">{roles.get(e.seq)}</em>}
                         </span>
                         <span className="step-time">
                           {e.durationMs != null ? duration(e.durationMs) : "—"}
@@ -204,6 +215,14 @@ export function AuditTrailView({ run, initialId }: { run: EvidenceRun; initialId
                   )}
                 </dl>
                 {current.error && <p className="step-error">{current.error}</p>}
+                {roles.has(current.seq) && causal && (
+                  <p className="step-cause">
+                    <strong>{roles.get(current.seq)}</strong> of this failure
+                    {causal.root_step === current.seq && causal.decisive_reason
+                      ? `: ${causal.decisive_reason}`
+                      : "."}
+                  </p>
+                )}
                 {current.request !== undefined ? (
                   <>
                     <h4>Tool input</h4>
@@ -225,6 +244,8 @@ export function AuditTrailView({ run, initialId }: { run: EvidenceRun; initialId
           )}
           {(record || checks.length > 0) && (
             <div className="execution-result">
+              {causal && <CausalChain causal={causal} />}
+              {checks.length > 0 && <h3>Checks this execution is the example for</h3>}
               {checks.map((c) => (
                 <p key={c.id}>
                   <strong>{c.description}</strong>

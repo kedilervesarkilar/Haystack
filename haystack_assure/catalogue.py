@@ -174,11 +174,24 @@ def build(paths: Sequence[Path], *, signing_key: str | None = None) -> Catalogue
     or an `audit.jsonl`; every log must verify."""
     if not paths:
         raise CatalogueError("no run directory or audit log given")
-    found: dict[str, dict[str, Any]] = {}
     logs = []
+    read = []
     for path in paths:
         log, labels, info = _read(Path(path), signing_key)
         logs.append(info)
+        read.append((log, labels, info))
+    return Catalogue(modes=modes_in(read), logs=tuple(logs))
+
+
+def modes_in(
+    logs: Iterable[tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]],
+) -> tuple[FailureMode, ...]:
+    """The failure modes in logs that were verified already, most serious first.
+
+    Each log comes with its labels (`_labels`) and with what is said about it: the agent,
+    the name the log goes by, and the mandate its runs were made under."""
+    found: dict[str, dict[str, Any]] = {}
+    for log, labels, info in logs:
         for occurrence, check, description, dimension in _occurrences(log, labels, info):
             entry = found.setdefault(
                 check,
@@ -197,7 +210,7 @@ def build(paths: Sequence[Path], *, signing_key: str | None = None) -> Catalogue
         for check, entry in found.items()
     ]
     modes.sort(key=_rank)
-    return Catalogue(modes=tuple(modes), logs=tuple(logs))
+    return tuple(modes)
 
 
 def write(catalogue: Catalogue, out_dir: Path) -> tuple[Path, Path]:

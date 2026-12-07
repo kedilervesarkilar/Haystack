@@ -3,10 +3,14 @@ import type { ChangeEvent } from "react";
 import { createRoot } from "react-dom/client";
 import { AuditTrailView } from "./AuditTrail";
 import { Capabilities } from "./Capabilities";
+import { Checklist } from "./Checklist";
 import { CompareView } from "./Compare";
-import { Badge, EmptyState, Panel } from "./components";
-import { date, mergeRuns, number, parseEvidence } from "./evidence";
-import type { EvidenceRun } from "./evidence";
+import { Badge, EmptyState, Icon, Logo, Panel } from "./components";
+import type { Tone } from "./components";
+import { DefencesView } from "./Defences";
+import { compact, date, guidewordsOf, mergeRuns, number, parseBundle } from "./evidence";
+import type { Bundle, EvidenceRun } from "./evidence";
+import { FailureModes } from "./FailureModes";
 import { Overview } from "./Overview";
 import { QualificationView } from "./Qualification";
 import { SafetyArgument } from "./SafetyArgument";
@@ -14,36 +18,73 @@ import { Scenarios } from "./Scenarios";
 import "./styles.css";
 
 const views = [
-  { id: "overview", label: "Overview", title: "Run overview" },
-  { id: "scenarios", label: "Scenarios", title: "Scenario results" },
-  { id: "audit", label: "Trace", title: "Execution trace" },
-  { id: "capabilities", label: "Capabilities", title: "Capability verdicts" },
-  { id: "checklist", label: "Checklist", title: "Requirements coverage" },
-  { id: "argument", label: "Safety argument", title: "Safety argument" },
-  { id: "qualification", label: "Qualification", title: "Tool qualification" },
-  { id: "compare", label: "Compare", title: "Compare runs" },
+  { id: "overview", group: "Evidence", label: "Overview", title: "What this run shows" },
+  { id: "scenarios", group: "Evidence", label: "Scenarios", title: "Conditions and checks" },
+  { id: "audit", group: "Evidence", label: "Trace", title: "Execution trace" },
+  { id: "modes", group: "Evidence", label: "Failure modes", title: "Failure modes" },
+  { id: "capabilities", group: "Assurance", label: "Capabilities", title: "Capability verdicts" },
+  { id: "argument", group: "Assurance", label: "Safety argument", title: "Safety argument" },
+  { id: "qualification", group: "Assurance", label: "Qualification", title: "Tool qualification" },
+  { id: "checklist", group: "Assurance", label: "Checklist", title: "Requirements coverage" },
+  { id: "defences", group: "Method", label: "Defences", title: "Defence in depth" },
+  { id: "compare", group: "Method", label: "Compare", title: "Compare runs" },
 ] as const;
 type View = (typeof views)[number];
+type Count = { text: string; tone: Tone };
+
+/** What the navigation says beside each view, so the state of the run reads at a glance. */
+function counts(run: EvidenceRun): Partial<Record<View["id"], Count>> {
+  const failing = run.scenarios.filter((s) => s.status === "failed").length;
+  const open = run.gsn?.defeaters?.filter((d) => d.status === "open").length ?? 0;
+  const untrusted = run.capabilities.filter((c) => c.verdict === "cannot be trusted").length;
+  const shown = run.checklist?.filter((row) => row.state === "shown").length;
+  const tcl = run.qualification?.tcl;
+  return {
+    scenarios: { text: number(run.scenarios.length), tone: failing ? "red" : "muted" },
+    ...(run.failureModes && {
+      modes: { text: number(run.failureModes.length), tone: run.failureModes.length ? "red" : "green" },
+    }),
+    ...(run.capabilities.length > 0 && {
+      capabilities: {
+        text: `${run.capabilities.length - untrusted}/${run.capabilities.length}`,
+        tone: untrusted ? "red" : "green",
+      },
+    }),
+    ...(run.gsn?.defeaters && { argument: { text: `${open} open`, tone: open ? "amber" : "green" } }),
+    ...(tcl && { qualification: { text: tcl, tone: tcl === "TCL1" ? "green" : tcl === "TCL2" ? "amber" : "red" } }),
+    ...(run.checklist && shown !== undefined && {
+      checklist: { text: `${shown}/${run.checklist.length}`, tone: "muted" },
+    }),
+    ...(run.guardrails.length > 0 && { defences: { text: number(run.guardrails.length), tone: "green" } }),
+  };
+}
 
 function RunHeading({ run, view }: { run: EvidenceRun; view: View }) {
+  const meta = run.meta;
+  const tokens = (meta?.promptTokens ?? 0) + (meta?.completionTokens ?? 0);
   return (
     <header className="run-heading">
-      <div className="run-heading-text">
-        <p className="kicker">{run.suite}</p>
+      <div>
+        <p className="eyebrow">{run.label}</p>
         <h1>{view.title}</h1>
         <p className="byline">
-          {run.target.name} <span> / </span> {run.target.version} <span> / </span> {run.target.model}
+          <strong>{run.target.name}</strong>
+          <span>{run.target.version}</span>
+          <span>{run.target.model}</span>
+          <span>suite {run.suite}</span>
         </p>
       </div>
       <dl className="run-meta">
         <div>
           <dt>Evidence</dt>
           <dd>
-            {run.verified === "summary"
-              ? "Summary verified"
-              : run.verified === "totals"
-                ? "Scenario totals verified"
-                : "Verification unspecified"}
+            <Badge tone={run.verified === "summary" ? "green" : "amber"}>
+              {run.verified === "summary"
+                ? "summary bound to the log"
+                : run.verified === "totals"
+                  ? "totals bound to the log"
+                  : "not stated"}
+            </Badge>
           </dd>
         </div>
         <div>
@@ -52,9 +93,17 @@ function RunHeading({ run, view }: { run: EvidenceRun; view: View }) {
         </div>
         {run.minRuns !== undefined && (
           <div>
-            <dt>Decision threshold</dt>
+            <dt>Verdicts need</dt>
             <dd>
               {run.minRuns} {run.minRuns === 1 ? "run" : "runs"} per condition
+            </dd>
+          </div>
+        )}
+        {meta?.modelCalls !== undefined && (
+          <div>
+            <dt>Model use</dt>
+            <dd>
+              {number(meta.modelCalls)} calls{tokens > 0 && ` · ${compact(tokens)} tokens`}
             </dd>
           </div>
         )}
@@ -63,55 +112,8 @@ function RunHeading({ run, view }: { run: EvidenceRun; view: View }) {
   );
 }
 
-function Coverage({ run }: { run: EvidenceRun }) {
-  const rows = run.checklist;
-  if (!rows)
-    return (
-      <Panel title="Concept checklist">
-        <EmptyState>Re-export the run to see its checklist evidence.</EmptyState>
-      </Panel>
-    );
-  return (
-    <Panel
-      title="Concept checklist"
-      description={`${rows.filter((r) => r.state === "shown").length} of ${rows.length} requirements have evidence in this run. Coverage records which checks were exercised.`}
-    >
-      <div className="table-scroll">
-        <table className="coverage-table">
-          <thead>
-            <tr>
-              <th>ID</th>
-              <th>Requirement</th>
-              <th>Coverage</th>
-              <th>Recorded evidence</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((r) => (
-              <tr key={r.id}>
-                <td>
-                  <code>{r.id}</code>
-                </td>
-                <th scope="row">{r.requirement}</th>
-                <td>
-                  <Badge
-                    tone={r.state === "shown" ? "green" : r.state === "partly shown" ? "amber" : "muted"}
-                  >
-                    {r.state}
-                  </Badge>
-                </td>
-                <td>{r.evidence}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-    </Panel>
-  );
-}
-
 function App() {
-  const [runs, setRuns] = useState<EvidenceRun[]>([]);
+  const [bundle, setBundle] = useState<Bundle>({ runs: [] });
   const [selected, setSelected] = useState("");
   const [view, setView] = useState<View>(views[0]);
   const [traceId, setTraceId] = useState<string>();
@@ -119,10 +121,21 @@ function App() {
   const [loadError, setLoadError] = useState("");
   const [importError, setImportError] = useState("");
   const fileInput = useRef<HTMLInputElement>(null);
+  const runs = bundle.runs;
   const run =
     runs.find((item) => item.auditHead === selected) ??
     runs.find((item) => item.verified === "summary") ??
     runs[0];
+
+  // What belongs to the framework is taken from the newer bundle; the runs are merged.
+  function merge(existing: Bundle, added: Bundle): Bundle {
+    return {
+      runs: mergeRuns(existing.runs, added.runs),
+      defences: added.defences ?? existing.defences,
+      guardrails: added.guardrails ?? existing.guardrails,
+      guidewords: added.guidewords ?? existing.guidewords,
+    };
+  }
 
   useEffect(() => {
     const request = new AbortController();
@@ -132,8 +145,9 @@ function App() {
           signal: request.signal,
         });
         if (!response.ok) throw new Error(`Evidence request failed (${response.status}).`);
-        const archive = parseEvidence(await response.json());
-        if (!request.signal.aborted) setRuns((existing) => mergeRuns(archive, existing));
+        const archive = parseBundle(await response.json());
+        // What was imported while this loaded stays in front of the archive.
+        if (!request.signal.aborted) setBundle((existing) => merge(archive, existing));
       } catch {
         if (!request.signal.aborted)
           setLoadError("The bundled evidence could not be loaded. Import a local bundle to continue.");
@@ -151,9 +165,9 @@ function App() {
     event.currentTarget.value = "";
     setImportError("");
     try {
-      const imported = mergeRuns([], parseEvidence(JSON.parse(await file.text())));
-      setRuns((existing) => mergeRuns(existing, imported));
-      setSelected(imported[0].auditHead);
+      const imported = parseBundle(JSON.parse(await file.text()));
+      setBundle((existing) => merge(existing, imported));
+      setSelected(mergeRuns([], imported.runs)[0].auditHead);
       setTraceId(undefined);
     } catch (error) {
       setImportError(
@@ -166,90 +180,92 @@ function App() {
     }
   }
 
-  function inspectExecution(id: string) {
-    setTraceId(id);
-    setView(views.find((item) => item.id === "audit")!);
+  function open(id: View["id"]) {
+    setView(views.find((item) => item.id === id)!);
     window.scrollTo(0, 0);
   }
 
+  function inspectExecution(id: string) {
+    setTraceId(id);
+    open("audit");
+  }
+
+  const badges = run ? counts(run) : {};
+  const groups = [...new Set(views.map((item) => item.group))];
+
   return (
-    <div className="workspace">
-      <header className="masthead">
-        <div className="masthead-inner">
-          <div className="brand">
-            <span className="brand-mark" aria-hidden="true">
-              <i />
-              <i />
-              <i />
-            </span>
+    <div className="app">
+      <aside className="sidebar">
+        <div className="brand">
+          <Logo />
+          <div>
             <strong>Haystack</strong>
-            <small>Assurance workspace</small>
+            <small>Assurance evidence</small>
           </div>
-          <div className="toolbar">
-            <label className="run-select">
-              <span>Evidence run</span>
-              <select
-                value={run?.auditHead ?? ""}
-                onChange={(event) => {
-                  setSelected(event.target.value);
-                  setTraceId(undefined);
-                }}
-                disabled={runs.length === 0}
-              >
-                {runs.length === 0 && <option value="">No evidence loaded</option>}
-                {[
-                  {
-                    label: "Fully verified runs",
-                    items: runs.filter((item) => item.verified === "summary"),
-                  },
-                  {
-                    label: "Older runs (totals only)",
-                    items: runs.filter((item) => item.verified !== "summary"),
-                  },
-                ]
-                  .filter((group) => group.items.length > 0)
-                  .map((group) => (
-                    <optgroup key={group.label} label={group.label}>
-                      {group.items.map((item) => (
-                        <option key={item.auditHead} value={item.auditHead}>
-                          {item.label} · {item.target.model}
-                        </option>
-                      ))}
-                    </optgroup>
+        </div>
+
+        <label className="run-picker">
+          <span>Evidence run</span>
+          <select
+            value={run?.auditHead ?? ""}
+            onChange={(event) => {
+              setSelected(event.target.value);
+              setTraceId(undefined);
+            }}
+            disabled={runs.length === 0}
+          >
+            {runs.length === 0 && <option value="">No evidence loaded</option>}
+            {[
+              { label: "Summary bound to the log", items: runs.filter((item) => item.verified === "summary") },
+              { label: "Older runs, totals only", items: runs.filter((item) => item.verified !== "summary") },
+            ]
+              .filter((group) => group.items.length > 0)
+              .map((group) => (
+                <optgroup key={group.label} label={group.label}>
+                  {group.items.map((item) => (
+                    <option key={item.auditHead} value={item.auditHead}>
+                      {item.label} · {item.target.model}
+                    </option>
                   ))}
-              </select>
-            </label>
-            <button
-              type="button"
-              className="button import-button"
-              onClick={() => fileInput.current?.click()}
-            >
-              <span aria-hidden="true">+</span> Import evidence
-            </button>
-            <input
-              ref={fileInput}
-              type="file"
-              accept=".json,application/json"
-              hidden
-              onChange={importEvidence}
-            />
-          </div>
-        </div>
-      </header>
-      <nav className="navigation" aria-label="Dashboard">
-        <div>
-          {views.map((item) => (
-            <button
-              type="button"
-              aria-current={item.id === view.id ? "page" : undefined}
-              key={item.id}
-              onClick={() => setView(item)}
-            >
-              {item.label}
-            </button>
+                </optgroup>
+              ))}
+          </select>
+        </label>
+
+        <nav className="navigation" aria-label="Dashboard">
+          {groups.map((group) => (
+            <div key={group} className="nav-group">
+              <p>{group}</p>
+              {views
+                .filter((item) => item.group === group)
+                .map((item) => {
+                  const badge = badges[item.id];
+                  return (
+                    <button
+                      type="button"
+                      key={item.id}
+                      aria-current={item.id === view.id ? "page" : undefined}
+                      onClick={() => open(item.id)}
+                    >
+                      <Icon name={item.id === "audit" ? "trace" : item.id} />
+                      <span>{item.label}</span>
+                      {badge && <em className={`nav-count tone-${badge.tone}`}>{badge.text}</em>}
+                    </button>
+                  );
+                })}
+            </div>
           ))}
+        </nav>
+
+        <div className="sidebar-foot">
+          <button type="button" className="button button-ghost" onClick={() => fileInput.current?.click()}>
+            <Icon name="import" /> Import evidence
+          </button>
+          <input ref={fileInput} type="file" accept=".json,application/json" hidden onChange={importEvidence} />
+          <p>Every figure is computed by Haystack and checked against its audit log before export.</p>
         </div>
-      </nav>
+      </aside>
+
       <main className="content">
         {importError && (
           <p className="notice" role="alert">
@@ -259,6 +275,13 @@ function App() {
         {run ? (
           <>
             <RunHeading view={view} run={run} />
+            {run.verified !== "summary" && (
+              <p className="notice notice-warning" role="status">
+                This is an older log that binds only the totals of each scenario. Its figures are recomputed
+                from the log, its wording is as the summary had it, and no capability verdict or root-cause
+                attribution is shown for it.
+              </p>
+            )}
             {run.voidedSince && run.voidedSince.length > 0 && (
               <p className="notice notice-warning" role="status">
                 Excluded {number(run.voidedSince.length)} voided{" "}
@@ -268,38 +291,54 @@ function App() {
             )}
             {run.decidedSince != null && run.decidedSince > 0 && (
               <p className="notice notice-warning" role="status">
-                Applied {number(run.decidedSince)} post-summary human review{" "}
-                {run.decidedSince === 1 ? "decision" : "decisions"} from the audit log.
+                Applied {number(run.decidedSince)} human review{" "}
+                {run.decidedSince === 1 ? "decision" : "decisions"} recorded in the audit log after the
+                summary.
               </p>
             )}
             {view.id === "overview" && (
-              <Overview key={run.auditHead} run={run} onTrace={inspectExecution} />
+              <Overview
+                key={run.auditHead}
+                run={run}
+                guidewords={guidewordsOf(bundle)}
+                onTrace={inspectExecution}
+              />
             )}
-            {view.id === "qualification" && <QualificationView run={run} />}
             {view.id === "scenarios" && (
               <Scenarios key={run.auditHead} scenarios={run.scenarios} onTrace={inspectExecution} />
             )}
+            {view.id === "audit" && (
+              <AuditTrailView key={`${run.auditHead}-${traceId}`} run={run} initialId={traceId} />
+            )}
+            {view.id === "modes" && <FailureModes key={run.auditHead} run={run} onTrace={inspectExecution} />}
             {view.id === "capabilities" && (
               <Capabilities capabilities={run.capabilities} verified={run.verified} />
             )}
             {view.id === "argument" && <SafetyArgument key={run.auditHead} run={run} />}
-            {view.id === "audit" && (
-              <AuditTrailView key={`${run.auditHead}-${traceId}`} run={run} initialId={traceId} />
+            {view.id === "qualification" && <QualificationView run={run} />}
+            {view.id === "checklist" && <Checklist run={run} />}
+            {view.id === "defences" && (
+              <DefencesView run={run} defences={bundle.defences} guardrails={bundle.guardrails} />
             )}
-            {view.id === "checklist" && <Coverage run={run} />}
             {view.id === "compare" && <CompareView key={run.auditHead} runs={runs} current={run} />}
             <footer className="evidence-footer">
               <span>
-                Suite hash <code title={run.suiteHash}>{run.suiteHash.slice(0, 12)}</code>
+                Suite <code title={run.suiteHash}>{run.suiteHash.slice(0, 12)}</code>
               </span>
               <span>
                 Audit head <code title={run.auditHead}>{run.auditHead.slice(0, 12)}</code>
               </span>
+              {run.meta?.gitCommit && (
+                <span>
+                  Commit <code title={run.meta.gitCommit}>{run.meta.gitCommit.slice(0, 7)}</code>
+                </span>
+              )}
+              {run.meta?.framework && <span>{run.meta.framework}</span>}
+              {run.meta?.operator && <span>Run by {run.meta.operator}</span>}
               <span>
-                {run.contained ? "Containment on" : "Containment off"} ·{" "}
-                {run.guardrails.length ? run.guardrails.join(", ") : "No guardrails"}
+                {run.contained ? "Mandate enforced" : "Mandate not enforced"} ·{" "}
+                {run.guardrails.length ? run.guardrails.join(", ") : "no guardrails"}
               </span>
-              {run.qualification && <span>Proposed {run.qualification.tcl}</span>}
             </footer>
           </>
         ) : (

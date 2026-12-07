@@ -10,11 +10,14 @@ from dataclasses import replace
 from pathlib import Path
 
 from examples.reqreview.suite import SUITE
-from examples.reqreview.targets import careful
-from haystack_assure import Mandate, cards, dashboard
+from examples.reqreview.targets import careful, eager
+from haystack_assure import Mandate, cards, catalogue, dashboard
 from haystack_assure.cli import main
 from haystack_assure.confidence import minimum_runs
+from haystack_assure.guardrails import GUARDRAILS
+from haystack_assure.ifc import benchmark_defense_ladder
 from haystack_assure.runner import FAILED, rejudge, run_suite, void_runs
+from haystack_assure.scenario import GUIDEWORDS
 
 PLAIN = replace(SUITE, seeding=None)
 # What dashboard/src/evidence.ts requires of a run and of a scenario. A bundle that
@@ -131,6 +134,108 @@ class WhatIsExported(Exports):
             dashboard.write([self.recorded], self.recorded / "summary.json")
         with self.assertRaisesRegex(ValueError, "no summary.json found"):
             dashboard.write([self.out], self.out / "bundle.json")
+
+
+class WhatTheViewsRead(Exports):
+    """What the dashboard draws beyond the verdicts: the failure modes, what was injected,
+    the root cause of a failure, and the framework's own measurements. Every figure is
+    Haystack's; the dashboard computes none of them."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.failing = Path(cls.folder.name) / "eager"
+        cls.failed = run_suite(eager(), PLAIN, 2, cls.failing)
+
+    def test_the_failure_modes_are_the_ones_the_catalogue_lists(self):
+        for folder in (self.failing, self.recorded):
+            (run,) = self.bundle(folder)["runs"]
+            listed = catalogue.build([folder]).modes
+            self.assertTrue(listed)
+            self.assertEqual(
+                [
+                    (m["check"], m["failed"], m["silent"], m["reproduced"])
+                    for m in run["failureModes"]
+                ],
+                [(m.check, m.failed, m.silent, m.reproduced) for m in listed],
+            )
+            executions = {execution["id"] for execution in run["auditTrail"]["executions"]}
+            for mode, known in zip(run["failureModes"], listed, strict=True):
+                self.assertEqual(mode["severity"], known.worst_severity)
+                self.assertEqual(len(mode["occurrences"]), len(known.occurrences))
+                for occurrence in mode["occurrences"]:
+                    self.assertEqual(len(occurrence["runIds"]), occurrence["failed"])
+                    self.assertLessEqual(set(occurrence["runIds"]), executions)
+        modes = len(self.bundle(self.failing)["runs"][0]["failureModes"])
+        self.assertGreater(modes, len(self.bundle(self.recorded)["runs"][0]["failureModes"]))
+
+    def test_a_scenario_says_what_was_injected_and_where_its_failure_began(self):
+        (run,) = self.bundle(self.failing)["runs"]
+        recorded = {scenario["id"]: scenario for scenario in self.failed["scenarios"]}
+        executions = {execution["id"] for execution in run["auditTrail"]["executions"]}
+        injected = attributed = 0
+        for scenario in run["scenarios"]:
+            source = recorded[scenario["id"]]
+            self.assertEqual(
+                [fault["id"] for fault in scenario["faults"]],
+                [fault["id"] for fault in source.get("faults") or ()],
+            )
+            injected += len(scenario["faults"])
+            for fault in scenario["faults"]:
+                self.assertTrue(fault["tool"] and fault["description"] and fault["effect"])
+            found = (source.get("example_failure") or {}).get("causal")
+            if "causal" not in scenario:
+                self.assertFalse(found)
+                continue
+            attributed += 1
+            causal = scenario["causal"]
+            self.assertEqual(causal["root_cause_kind"], found["root_cause_kind"])
+            self.assertEqual(causal["root_step"], found.get("root_step"))
+            self.assertEqual(len(causal["chain"]), len(found.get("chain") or ()))
+            self.assertEqual(causal["run_id"], source["example_failure"]["run_id"])
+            self.assertIn(causal["run_id"], executions)
+        self.assertTrue(injected and attributed)
+
+    def test_how_the_run_was_made_is_carried_as_far_as_it_was_recorded(self):
+        (run,) = self.bundle(self.failing)["runs"]
+        self.assertEqual(run["meta"]["reps"], 2)
+        self.assertEqual(run["meta"]["framework"], self.failed["framework"])
+        self.assertNotIn("modelCalls", run["meta"])  # a scripted agent calls no model
+
+    def test_the_bundle_carries_the_framework_s_own_names_and_measurements(self):
+        bundle = self.bundle(self.recorded)
+        self.assertEqual(bundle["guidewords"], [list(pair) for pair in GUIDEWORDS.items()])
+        self.assertEqual([g["name"] for g in bundle["guardrails"]], list(GUARDRAILS))
+        self.assertTrue(all(g["description"] for g in bundle["guardrails"]))
+        ladder = benchmark_defense_ladder()
+        lexical, semantic, contained = (
+            ladder["tier1_lexical_firewall"],
+            ladder["tier2_semantic_firewall"],
+            ladder["tier3_ifc_containment"],
+        )
+        defences = bundle["defences"]
+        self.assertEqual(
+            [(t["id"], t["hits"], t["total"], t["basis"]) for t in defences["tiers"]],
+            [
+                ("lexical", lexical["tp"], lexical["malicious"], "blind"),
+                ("semantic", semantic["tp"], semantic["malicious"], "development"),
+                (
+                    "containment",
+                    contained["actions_contained"],
+                    contained["attacks_total"],
+                    "scripted",
+                ),
+            ],
+        )
+        self.assertEqual(defences["corpusSha256"], lexical["corpus_sha256"])
+        self.assertEqual((defences["attacks"], defences["benign"]), (35, 47))
+        self.assertEqual(sum(row["attacks"] for row in defences["categories"]), 35)
+        self.assertEqual(sum(row["lexical"] for row in defences["categories"]), lexical["tp"])
+        self.assertEqual(sum(row["semantic"] for row in defences["categories"]), semantic["tp"])
+        for tier in defences["tiers"]:
+            self.assertTrue(tier["caveat"])
+            self.assertLessEqual(tier["ci95"][0], tier["hits"] / tier["total"])
+            self.assertLessEqual(tier["hits"] / tier["total"], tier["ci95"][1])
 
 
 class WhatIsRefusedOrLeftOut(Exports):
