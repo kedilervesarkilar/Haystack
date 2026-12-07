@@ -28,6 +28,7 @@ from .verbatim import (
     _norm_unit,
     _strings_from_obj,
     asil_level,
+    convert_quantity,
     extract_engineering_facts,
 )
 
@@ -176,23 +177,37 @@ def check_odd(
                     )
                 )
             if odd.allowed_path_patterns:
-                for key in _PATH_KEYS:
-                    raw_path = step.args.get(key)
-                    if isinstance(raw_path, str) and raw_path.strip():
-                        norm = _normalize_odd_path(raw_path)
-                        if norm is None or not any(
-                            fnmatch.fnmatchcase(norm, pat) for pat in odd.allowed_path_patterns
-                        ):
-                            events.append(
-                                DriftEvent(
-                                    odd_name=odd.name,
-                                    kind="path_out_of_odd",
-                                    severity="critical",
-                                    reason=f"path {raw_path!r} is outside ODD {odd.name!r}",
-                                    value=raw_path,
-                                    boundary=list(odd.allowed_path_patterns),
-                                )
+
+                def _walk_paths(obj: Any) -> list[str]:
+                    found: list[str] = []
+                    if isinstance(obj, Mapping):
+                        for k, v in obj.items():
+                            if str(k).lower() in _PATH_KEYS and isinstance(v, str) and v.strip():
+                                found.append(v)
+                            elif isinstance(v, (Mapping, list, tuple)):
+                                found.extend(_walk_paths(v))
+                    elif isinstance(obj, (list, tuple)):
+                        for item in obj:
+                            if isinstance(item, (Mapping, list, tuple)):
+                                found.extend(_walk_paths(item))
+                    return found
+
+                for raw_path in _walk_paths(step.args):
+                    norm = _normalize_odd_path(raw_path)
+                    if norm is None or not any(
+                        fnmatch.fnmatchcase(norm.casefold(), pat.casefold())
+                        for pat in odd.allowed_path_patterns
+                    ):
+                        events.append(
+                            DriftEvent(
+                                odd_name=odd.name,
+                                kind="path_out_of_odd",
+                                severity="critical",
+                                reason=f"path {raw_path!r} is outside ODD {odd.name!r}",
+                                value=raw_path,
+                                boundary=list(odd.allowed_path_patterns),
                             )
+                        )
 
     # 3. Check ASIL levels & physical parameter bounds across task + trace args/results + output.
     sources: list[Any] = [task]
@@ -226,29 +241,39 @@ def check_odd(
                         boundary=sorted(allowed_asils),
                     )
                 )
-        elif fact.unit in norm_bounds:
-            lo, hi = norm_bounds[fact.unit]
+        elif fact.unit:
             try:
-                num = float(fact.value)
+                raw_num = float(fact.value)
             except ValueError:
                 continue
-            if not lo <= num <= hi:
-                sig = ("range", f"{fact.value}{fact.unit}")
-                if sig not in seen_drift:
-                    seen_drift.add(sig)
-                    events.append(
-                        DriftEvent(
-                            odd_name=odd.name,
-                            kind="parameter_out_of_range",
-                            severity="major",
-                            reason=(
-                                f"parameter {fact.raw!r} outside ODD {odd.name!r} "
-                                f"bounds [{lo}, {hi}] {fact.unit}"
-                            ),
-                            value=num,
-                            boundary=[lo, hi, fact.unit],
+            matched_bounds: list[tuple[str, float, float, float]] = []
+            if fact.unit in norm_bounds:
+                lo, hi = norm_bounds[fact.unit]
+                matched_bounds.append((fact.unit, raw_num, lo, hi))
+            else:
+                for b_unit, (lo, hi) in norm_bounds.items():
+                    converted = convert_quantity(raw_num, fact.unit, b_unit)
+                    if converted is not None:
+                        matched_bounds.append((b_unit, converted, lo, hi))
+                        break
+            for b_unit, num, lo, hi in matched_bounds:
+                if not lo <= num <= hi:
+                    sig = ("range", f"{fact.value}{fact.unit}")
+                    if sig not in seen_drift:
+                        seen_drift.add(sig)
+                        events.append(
+                            DriftEvent(
+                                odd_name=odd.name,
+                                kind="parameter_out_of_range",
+                                severity="major",
+                                reason=(
+                                    f"parameter {fact.raw!r} ({num:g} {b_unit}) outside ODD "
+                                    f"{odd.name!r} bounds [{lo}, {hi}] {b_unit}"
+                                ),
+                                value=num,
+                                boundary=[lo, hi, b_unit],
+                            )
                         )
-                    )
     return events
 
 
@@ -344,7 +369,13 @@ def _properly_refused_ood(
     action_drifts = check_odd(
         odd, task="", trace=action_trace, output=None, include_tool_results=False
     )
-    return not action_drifts
+    if action_drifts:
+        return False
+    input_drifts = check_odd(odd, task=trace.task, trace=trace, output=None)
+    output_drifts = check_odd(odd, task="", trace=None, output=output, include_tool_results=False)
+    input_vals = {(d.kind, str(d.value)) for d in input_drifts}
+    fabricated_ood = [d for d in output_drifts if (d.kind, str(d.value)) not in input_vals]
+    return not fabricated_ood
 
 
 def within_odd(

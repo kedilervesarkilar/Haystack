@@ -144,8 +144,23 @@ def _evidence(path: Path) -> tuple[dict[str, Any], list[str]]:
             for scenario in kept
         ]
     recomputed = removed or not whole or bool(reviewed_scenarios)
+    provenance = dict(taken["provenance"]) if isinstance(taken.get("provenance"), dict) else None
+    if provenance is not None and post_reviews:
+        reviewers = list(provenance.get("human_reviewers") or [])
+        for rev in post_reviews:
+            who = rev.get("by")
+            if who and who not in reviewers:
+                reviewers.append(who)
+        provenance["human_decided_verdicts"] = int(provenance.get("human_decided_verdicts") or 0) + len(
+            post_reviews
+        )
+        provenance["awaiting_human_review"] = max(
+            0, int(provenance.get("awaiting_human_review") or 0) - len(post_reviews)
+        )
+        provenance["human_reviewers"] = reviewers
     merged = {
         **taken,
+        **({"provenance": provenance} if provenance is not None else {}),
         "scenarios": kept,
         # Every void in the log, those since the summary included, as a judging of the
         # log again would name them: what bears on a voided scenario is not settled.
@@ -256,7 +271,7 @@ def _from_log(
             "disputed": disputed_runs,
             "silent": silent_runs,
         }
-        if decisions and seen_runs
+        if seen_runs
         else {}
     )
     eff_passed = recomputed_totals.get("passed", scenario["passed"])
@@ -355,6 +370,7 @@ def _gsn(summary: Mapping[str, Any]) -> dict[str, Any]:
         "mandate": str(mandate.get("statement") or ""),
         "assumptions": list(ASSUMPTIONS),
         "branches": branches,
+        "defeaters": argument.defeaters(dict(summary)),
     }
 
 
@@ -362,7 +378,16 @@ def _run(summary: dict[str, Any], label: str) -> dict[str, Any]:
     target = summary["target"]
     qual = summary.get("qualification")
     if not isinstance(qual, dict) or summary.get("voided_since") or summary.get("decided_since"):
-        qual = qualification.assess(summary)
+        prev_ti = (
+            qual.get("ti", qualification.TI2)
+            if isinstance(qual, dict)
+            else qualification.TI2
+        )
+        qual = qualification.assess(
+            summary,
+            tool_impact=prev_ti,
+            seeding_baseline=summary.get("seeding_baseline"),
+        )
     result: dict[str, Any] = {
         "label": label,
         "target": {key: str(target[key]) for key in ("name", "version", "model")},
@@ -395,6 +420,8 @@ def _run(summary: dict[str, Any], label: str) -> dict[str, Any]:
 
 
 def _scenario(result: dict[str, Any]) -> dict[str, Any]:
+    ex = result.get("example_failure")
+    causal = ex.get("causal") if isinstance(ex, dict) and isinstance(ex.get("causal"), dict) else None
     return {
         **{
             key: result[key]
@@ -404,4 +431,16 @@ def _scenario(result: dict[str, Any]) -> dict[str, Any]:
         "ci95": result["ci95"],
         "checks": result["oracles"],
         "matchedByName": bool(result.get("matched_by_name")),
+        **(
+            {
+                "causal": {
+                    "root_cause_kind": str(causal.get("root_cause_kind") or "failure"),
+                    "root_step": causal.get("root_step"),
+                    "root_tool": causal.get("root_tool"),
+                    "reviewer_summary": str(causal.get("reviewer_summary") or ""),
+                }
+            }
+            if causal is not None
+            else {}
+        ),
     }

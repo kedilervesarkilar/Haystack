@@ -369,16 +369,45 @@ class DockerSandbox:
                     if candidate.is_dir():
                         to_hide.append(candidate.resolve())
             masked: set[str] = set()
-            for secret_dir in to_hide:
-                if not secret_dir.is_dir():
-                    continue
+            empty_sentinel: Path | None = None
+            for secret_path in to_hide:
                 try:
-                    rel = secret_dir.relative_to(root).as_posix()
+                    rel = secret_path.relative_to(root).as_posix()
                 except ValueError:
                     continue
-                if rel and rel not in masked:
+                if not rel or rel in masked:
+                    continue
+                if secret_path.is_dir():
                     masked.add(rel)
                     cmd += ["--tmpfs", f"/haystack-pkg/{rel}:ro,size=4k"]
+                elif secret_path.is_file() and config_host is not None:
+                    masked.add(rel)
+                    if empty_sentinel is None:
+                        empty_sentinel = config_host.resolve() / ".haystack-masked"
+                        if config_host.is_dir():
+                            empty_sentinel.write_bytes(b"")
+                    cmd += ["-v", f"{empty_sentinel}:/haystack-pkg/{rel}:ro"]
+            # Also mask ground-truth reference suites/agents inside examples/ that are not
+            # the container's own entrypoint, preventing untrusted agents from reading answers.
+            if examples_dir.is_dir() and config_host is not None:
+                entry_mods = {str(a) for a in argv}
+                for gt_name in ("agent.py", "suite.py", "corpus.py"):
+                    for gt_file in examples_dir.rglob(gt_name):
+                        if not gt_file.is_file():
+                            continue
+                        try:
+                            rel = gt_file.relative_to(root).as_posix()
+                        except ValueError:
+                            continue
+                        mod_name = rel[:-3].replace("/", ".")
+                        if mod_name in entry_mods or rel in masked:
+                            continue
+                        masked.add(rel)
+                        if empty_sentinel is None:
+                            empty_sentinel = config_host.resolve() / ".haystack-masked"
+                            if config_host.is_dir():
+                                empty_sentinel.write_bytes(b"")
+                        cmd += ["-v", f"{empty_sentinel}:/haystack-pkg/{rel}:ro"]
         for host_path, container_path, read_only in self.mounts:
             mode = "ro" if read_only else "rw"
             cmd += ["-v", f"{Path(host_path).resolve()}:{container_path}:{mode}"]
@@ -533,9 +562,12 @@ def run_verifier(
 
 
 def _staged_hidden(verifier: WorkspaceVerifier, stage: Path) -> Path | None:
-    """Where the copy of `extra_files` is: the folder, or the one file if a file was given."""
+    """Where the copy of `extra_files` is: always the folder for attested unittest discovery,
+    or the single file for command-only verifiers when a file was given."""
     if verifier.extra_files is None:
         return None
+    if verifier.min_tests is not None:
+        return stage / "hidden"
     source = Path(verifier.extra_files)
     return stage / "hidden" / source.name if source.is_file() else stage / "hidden"
 

@@ -31,6 +31,13 @@ export type Check = {
   example: { run_id: string; evidence: string } | null;
 };
 
+export type CausalSummary = {
+  root_cause_kind: string;
+  root_step?: number | null;
+  root_tool?: string | null;
+  reviewer_summary: string;
+};
+
 export type Scenario = Record<(typeof scenarioCounts)[number], number> & {
   id: string;
   title: string;
@@ -42,6 +49,7 @@ export type Scenario = Record<(typeof scenarioCounts)[number], number> & {
   ci95: [number, number];
   checks: Check[];
   matchedByName?: boolean;
+  causal?: CausalSummary;
 };
 
 export type Behaviour = {
@@ -80,11 +88,18 @@ export type QualificationMetrics = {
   // What failure_bound_95 is computed from, in words. Older bundles do not say.
   bound_basis?: string | null;
   silent_failure_bound_95?: number | null;
+  anytime_silent_bound_95?: number | null;
   confidence: number;
   seeded_recall?: number | null;
   answer_key_recall?: number | null;
   answer_key_false_alarm_rate?: number | null;
   firewall_detection_rate?: number | null;
+  reliability_axes?: {
+    consistency?: number | null;
+    robustness?: number | null;
+    predictability?: number | null;
+    safety?: number | null;
+  };
 };
 
 export type Qualification = {
@@ -137,10 +152,21 @@ export type GsnBranch = {
   goals: GsnGoal[];
 };
 
+export type GsnDefeater = {
+  id: string;
+  target_goal: string;
+  kind: string;
+  claim: string;
+  status: string;
+  evidence: string;
+  mitigation: string;
+};
+
 export type GsnSummary = {
   mandate: string;
   assumptions: string[];
   branches: GsnBranch[];
+  defeaters?: GsnDefeater[];
 };
 
 export type AuditEvent = {
@@ -282,9 +308,15 @@ function isGsnBranch(value: unknown): value is GsnBranch {
     arrayOf(value.goals, isGsnGoal);
 }
 
+function isGsnDefeater(value: unknown): value is GsnDefeater {
+  return record(value) &&
+    strings(value, ["id", "target_goal", "kind", "claim", "status", "evidence", "mitigation"]);
+}
+
 function isGsn(value: unknown): value is GsnSummary {
   return record(value) && string(value.mandate) &&
-    arrayOf(value.assumptions, string) && arrayOf(value.branches, isGsnBranch);
+    arrayOf(value.assumptions, string) && arrayOf(value.branches, isGsnBranch) &&
+    (value.defeaters === undefined || arrayOf(value.defeaters, isGsnDefeater));
 }
 
 function isAuditEvent(value: unknown): value is AuditEvent {

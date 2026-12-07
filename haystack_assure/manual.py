@@ -29,9 +29,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import __version__, argument, qualification, report
+from . import __version__, argument, catalogue, checklist, qualification, report
 from .answer_key import AnswerKey, score_review
-from .audit import digest, session_metadata
+from .audit import digest, read_verified_log, session_metadata
 from .faults import WORKSPACE
 from .mcp import proxy_command
 from .replay import CASStore, IntegrityError
@@ -338,6 +338,95 @@ def judge_manual_run(
     qualification.write(summary, out_dir)
     argument.write(summary, out_dir)
     report.write(summary, out_dir)
+    return summary
+
+
+def aggregate_manual_runs(
+    run_dirs: Sequence[Path],
+    suite: Suite,
+    out_dir: Path,
+    *,
+    tool_impact: str = "TI2",
+    signing_key: str | None = None,
+    replace: bool = False,
+) -> dict[str, Any]:
+    """Combine multiple single-scenario `haystack manual judge` output directories into one
+    unified multi-scenario verified audit log, summary, qualification, GSN argument,
+    failure-mode catalogue, checklist, and HTML report."""
+    if not run_dirs:
+        raise ValueError("aggregate_manual_runs requires at least one manual run directory")
+    by_id = {s.id: s for s in suite.scenarios}
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    first_session: dict[str, Any] | None = None
+    answer_key_result: dict[str, Any] | None = None
+    for run_dir in run_dirs:
+        audit_path = run_dir / "audit.jsonl" if run_dir.is_dir() else run_dir
+        records = read_verified_log(audit_path, signing_key=signing_key)
+        sess = next((r for r in records if r.get("kind") == "session"), None)
+        if sess is not None and first_session is None:
+            first_session = sess
+        if sess is not None and sess.get("answer_key") and answer_key_result is None:
+            answer_key_result = sess["answer_key"]
+        for rec in records:
+            if rec.get("kind") != "run":
+                continue
+            sid = str(rec.get("scenario") or "")
+            if sid not in by_id:
+                raise ValueError(f"scenario {sid!r} in {audit_path} not found in suite {suite.name!r}")
+            body = {
+                k: v for k, v in rec.items() if k not in ("kind", "at", "prev", "hash", "sig")
+            }
+            grouped.setdefault(sid, []).append(body)
+    if not grouped:
+        raise ValueError("no run records found across the provided manual directories")
+
+    executed_scenarios = [s for s in suite.scenarios if s.id in grouped]
+    # Renumber repetitions sequentially per scenario.
+    for sid, runs in grouped.items():
+        for idx, run in enumerate(runs, start=1):
+            run["rep"] = idx
+            run["run_id"] = f"{sid}#{idx}"
+
+    target_meta = (first_session or {}).get("target") or {
+        "name": "vscode-copilot-manual",
+        "version": "manual",
+        "model": "github-copilot",
+    }
+    session: dict[str, Any] = {
+        "target": target_meta,
+        **_suite_identity(suite, executed_scenarios),
+        "contained": False,
+        "guardrails": list((first_session or {}).get("guardrails") or []),
+        "reps": max(len(v) for v in grouped.values()),
+        "claim": None,
+        "framework": f"haystack_assure {__version__}",
+        "python": platform.python_version(),
+        "mode": "manual-ide-aggregated",
+        "isolation": (first_session or {}).get("isolation")
+        or {"workspace": "isolated-manual", "trace_custody": "proxy"},
+        **({"answer_key": answer_key_result} if answer_key_result is not None else {}),
+        **session_metadata(tenant_id=(first_session or {}).get("tenant_id")),
+    }
+    with _Recorder(
+        out_dir,
+        session,
+        suite,
+        on_result=None,
+        replace=replace,
+        tool_impact=tool_impact,
+        signing_key=signing_key,
+    ) as rec:
+        for scenario in executed_scenarios:
+            rec.add(scenario, grouped[scenario.id])
+
+    summary = rec.summary
+    qualification.write(summary, out_dir, tool_impact=tool_impact)
+    argument.write(summary, out_dir)
+    report.write(summary, out_dir)
+    modes = catalogue.build([out_dir], signing_key=signing_key)
+    catalogue.write(modes, out_dir)
+    covered = checklist.assess([checklist.load(out_dir, signing_key=signing_key)])
+    checklist.write(covered, out_dir)
     return summary
 
 

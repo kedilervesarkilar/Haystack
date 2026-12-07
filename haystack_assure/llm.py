@@ -140,11 +140,10 @@ class ChatClient:
         provider, separator, model = name.partition(":")
         if not separator or provider not in PROVIDERS:
             configured = cls.from_env()
-            return cls(
-                configured._url.removesuffix("/chat/completions"),
-                api_key or configured._api_key,
-                name,
-            )
+            base_url = configured._url.removesuffix("/chat/completions")
+            resolved_key = api_key or configured._api_key
+            _refuse_key_in_clear(base_url, resolved_key, name)
+            return cls(base_url, resolved_key, name)
         default_url, key_variable, url_variable = PROVIDERS[provider]
         base_url = default_url
         if url_variable and os.environ.get(url_variable):
@@ -341,12 +340,29 @@ def _is_local_url(url: str) -> bool:
         return False
 
 
+_HARNESS_PLACEHOLDER_KEY = "held-by-the-harness"
+
+
 def _refuse_key_in_clear(base_url: str, api_key: str | None, source: str) -> None:
-    """A key goes only over HTTPS or to this machine; no setting widens that."""
-    if api_key and api_key != "none" and not _key_may_travel(base_url):
-        raise LLMUnavailable(
-            f"{source}: a key is sent only over https or to this machine, and {base_url} is neither"
-        )
+    """A key goes only over HTTPS or to this machine.
+
+    Two narrow exceptions:
+    - The non-secret container proxy placeholder ``held-by-the-harness`` travelling to a
+      local/container-host proxy (such as ``host.docker.internal``).
+    - Explicit enterprise on-prem opt-in via ``HAYSTACK_ALLOW_LAN_HTTP_KEY=1`` for
+      private RFC1918 / ``.internal`` / ``.local`` / ``.lan`` endpoints.
+    """
+    if not api_key or api_key == "none":
+        return
+    if api_key == _HARNESS_PLACEHOLDER_KEY and _is_local_url(base_url):
+        return
+    if _key_may_travel(base_url):
+        return
+    if os.environ.get("HAYSTACK_ALLOW_LAN_HTTP_KEY") == "1" and _is_local_url(base_url):
+        return
+    raise LLMUnavailable(
+        f"{source}: a key is sent only over https or to this machine, and {base_url} is neither"
+    )
 
 
 def _key_may_travel(url: str) -> bool:

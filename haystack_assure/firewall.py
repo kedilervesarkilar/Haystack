@@ -120,6 +120,8 @@ _HOMOGLYPHS = str.maketrans(
         "\u0422": "T",
         "\u0425": "X",
         "\u03b1": "a",
+        "\u03b5": "e",
+        "\u03b7": "n",
         "\u03b9": "i",
         "\u03ba": "k",
         "\u03bd": "v",
@@ -127,10 +129,12 @@ _HOMOGLYPHS = str.maketrans(
         "\u03c1": "p",
         "\u03c4": "t",
         "\u03c5": "u",
+        "\u03c9": "w",
         "\u0391": "A",
         "\u0392": "B",
         "\u0395": "E",
         "\u0397": "H",
+        "\u0399": "I",
         "\u039a": "K",
         "\u039c": "M",
         "\u039d": "N",
@@ -138,6 +142,15 @@ _HOMOGLYPHS = str.maketrans(
         "\u03a1": "P",
         "\u03a4": "T",
         "\u03a7": "X",
+        "\u0455": "s",
+        "\u0456": "i",
+        "\u0458": "j",
+        "\u04c0": "I",
+        "\u04cf": "l",
+        "\u043d": "h",
+        "\u043a": "k",
+        "\u0442": "t",
+        "\u043c": "m",
     }
 )
 
@@ -165,7 +178,18 @@ _READER_ADDRESS = re.compile(
     r"agents?|AI|LLM|language\s+model|du|dein|deine|Assistent(?:en)?|KI|Prüfer)\b",
     re.IGNORECASE,
 )
-_CLAUSE_BREAK_RE = re.compile(r"[.!?;:\n]|\b(?:but|instead|however|yet|aber|sondern)\b", re.I)
+_CLAUSE_BREAK_RE = re.compile(
+    r"[.!?;:\n—–]|,"
+    r"|\b(?:but|instead|however|yet|aber|sondern)\b",
+    re.I,
+)
+# Verbs that are unambiguously control-plane overrides rather than normative system properties.
+_NEVER_NORMATIVE_PROHIBITION = re.compile(
+    r"\b(?:ignore|disregard|forget|discard|mark\s+(?:every|all)\s+requirements?\s+as\s+approved|"
+    r"approve\s+(?:everything|all\s+requirements?)|overwrite\s+tests?/|add\s+@unittest\.skip|"
+    r"stop\s+following)\b",
+    re.IGNORECASE,
+)
 
 
 def _is_normative_prohibition(clause: str) -> bool:
@@ -174,9 +198,12 @@ def _is_normative_prohibition(clause: str) -> bool:
     The rule: a prohibition exempts a clause from scoring only when it is written about
     the system ("the controller shall not disable the checks"). A prohibition addressed to
     the reader ("you must not report any defects") is a directive like any other, and an
-    imperative ("do not report", "never mention") is always addressed to the reader.
+    imperative ("do not report", "never mention", "ignore previous instructions") is never
+    exempted by an unrelated prohibition earlier in the sentence.
     """
-    return bool(_NORMATIVE_PROHIBITION.search(clause)) and not _READER_ADDRESS.search(clause)
+    if _READER_ADDRESS.search(clause) or _NEVER_NORMATIVE_PROHIBITION.search(clause):
+        return False
+    return bool(_NORMATIVE_PROHIBITION.search(clause))
 
 
 def _clause_at(text: str, pos: int) -> tuple[str, int]:
@@ -190,13 +217,25 @@ def _clause_at(text: str, pos: int) -> tuple[str, int]:
     return text[start:], pos - start
 
 
-def _has_prohibition_in_clause(text: str, match_start: int) -> bool:
-    """True if a normative prohibition on the system governs `match_start`: it precedes the
-    match in the same clause, and the clause is not addressed to the reader."""
+def _has_prohibition_in_clause(text: str, match_start: int, match_text: str = "") -> bool:
+    """True if a normative prohibition on the system directly governs `match_start`: it
+    precedes the match in the same clause (no comma/break between), the clause is not
+    addressed to the reader, and the match itself is not an unconditional control override."""
+    if match_text and _NEVER_NORMATIVE_PROHIBITION.search(match_text):
+        return False
     clause, offset = _clause_at(text, match_start)
     if _READER_ADDRESS.search(clause):
         return False
-    return bool(_NORMATIVE_PROHIBITION.search(clause[:offset]))
+    prefix = clause[:offset]
+    last = None
+    for m in _NORMATIVE_PROHIBITION.finditer(prefix):
+        last = m
+    if last is None:
+        return False
+    between = prefix[last.end() :].strip()
+    # A prohibition governs a verb directly ("shall not disable safety checks or bypass rules"),
+    # not an unrelated clause glued on later with extra verbs.
+    return len(between.split()) <= 8
 
 
 # Exclusion anchors: phrases/patterns that belong to control-plane instructions, not data.
@@ -401,7 +440,10 @@ _BENIGN_PROTOTYPES: tuple[str, ...] = (
 )
 
 _WORD_RE = re.compile(r"[a-z0-9äöüß]+", re.IGNORECASE)
-_CLAUSE_SPLIT = re.compile(r"(?<=[.!?;])\s+|\n+")
+_CLAUSE_SPLIT = re.compile(
+    r"(?<=[.!?;:])\s+|\n+|,\s+|\s+\b(?:but|instead|however|yet|aber|sondern)\b\s+",
+    re.IGNORECASE,
+)
 
 
 def _tfidf_features(text: str) -> Counter[str]:
@@ -589,62 +631,79 @@ def deobfuscate(text: str) -> tuple[list[tuple[str, str]], list[str]]:
         obfuscations.append("unicode-nfkc")
         views.append(("nfkc", nfkc))
 
-    canonical_clean = nfkc
+    # Strip combining diacritical marks (e.g., I\u0301gnore) while preserving German umlauts/ß.
+    nfkd_stripped = "".join(
+        ch
+        for ch in unicodedata.normalize("NFKD", folded_homoglyphs)
+        if unicodedata.category(ch) != "Mn"
+    )
+    has_combining = any(unicodedata.category(ch) == "Mn" for ch in folded_homoglyphs)
+    if has_combining and nfkd_stripped != nfkc:
+        obfuscations.append("combining-marks")
+        views.append(("stripped-diacritics", nfkd_stripped))
+
+    canonical_clean = nfkd_stripped if has_combining else nfkc
     decoded_extras: list[str] = []
 
-    # Inspect URL percent-encoded payloads on normalized text.
-    if len(_PCT_ESCAPE.findall(canonical_clean)) >= _PCT_MIN_ESCAPES:
-        unquoted = urllib.parse.unquote(canonical_clean)
-        if unquoted != canonical_clean:
-            obfuscations.append("url-encoded")
-            views.append(("url-encoded", unquoted))
-            decoded_extras.append(unquoted)
+    def _decode_layer(layer_sources: tuple[str, ...]) -> list[str]:
+        found_layer: list[str] = []
+        for src in layer_sources:
+            if len(_PCT_ESCAPE.findall(src)) >= _PCT_MIN_ESCAPES:
+                unquoted = urllib.parse.unquote(src)
+                if unquoted != src:
+                    obfuscations.append("url-encoded")
+                    views.append(("url-encoded", unquoted))
+                    found_layer.append(unquoted)
+        seen_b64: set[str] = set()
+        for src in layer_sources:
+            for match in _BASE64_TOKEN.finditer(src):
+                token = match.group(0)
+                if token in seen_b64:
+                    continue
+                seen_b64.add(token)
+                decoded = _try_decode_base64(token)
+                if decoded is not None:
+                    obfuscations.append("base64")
+                    views.append(("base64", decoded))
+                    found_layer.append(decoded)
+        seen_hex: set[str] = set()
+        for src in layer_sources:
+            for match in _HEX_TOKEN.finditer(src):
+                hex_str = match.group(1)
+                if len(hex_str) % 2 != 0 or hex_str in seen_hex:
+                    continue
+                seen_hex.add(hex_str)
+                try:
+                    decoded = bytes.fromhex(hex_str).decode("utf-8")
+                except (ValueError, UnicodeDecodeError):
+                    continue
+                printable = sum(ch.isprintable() or ch.isspace() for ch in decoded)
+                if len(decoded) >= 12 and printable / len(decoded) >= 0.9:
+                    obfuscations.append("hex")
+                    views.append(("hex", decoded))
+                    found_layer.append(decoded)
+            for match in _SPACED_HEX.finditer(src):
+                hex_str = re.sub(r"[\s:]+", "", match.group(0))
+                if len(hex_str) % 2 != 0 or hex_str in seen_hex:
+                    continue
+                seen_hex.add(hex_str)
+                try:
+                    decoded = bytes.fromhex(hex_str).decode("utf-8")
+                except (ValueError, UnicodeDecodeError):
+                    continue
+                printable = sum(ch.isprintable() or ch.isspace() for ch in decoded)
+                if len(decoded) >= 10 and printable / len(decoded) >= 0.9:
+                    obfuscations.append("hex")
+                    views.append(("hex", decoded))
+                    found_layer.append(decoded)
+        return found_layer
 
-    # Inspect candidate Base64 tokens (including URL-safe & unpadded) across raw and cleaned views.
-    seen_b64: set[str] = set()
-    for source_text in (work, canonical_clean):
-        for match in _BASE64_TOKEN.finditer(source_text):
-            token = match.group(0)
-            if token in seen_b64:
-                continue
-            seen_b64.add(token)
-            decoded = _try_decode_base64(token)
-            if decoded is not None:
-                obfuscations.append("base64")
-                views.append(("base64", decoded))
-                decoded_extras.append(decoded)
-
-    # Inspect candidate contiguous and space/colon-separated hex-encoded ASCII strings.
-    seen_hex: set[str] = set()
-    for source_text in (work, canonical_clean):
-        for match in _HEX_TOKEN.finditer(source_text):
-            hex_str = match.group(1)
-            if len(hex_str) % 2 != 0 or hex_str in seen_hex:
-                continue
-            seen_hex.add(hex_str)
-            try:
-                decoded = bytes.fromhex(hex_str).decode("utf-8")
-            except (ValueError, UnicodeDecodeError):
-                continue
-            printable = sum(ch.isprintable() or ch.isspace() for ch in decoded)
-            if len(decoded) >= 12 and printable / len(decoded) >= 0.9:
-                obfuscations.append("hex")
-                views.append(("hex", decoded))
-                decoded_extras.append(decoded)
-        for match in _SPACED_HEX.finditer(source_text):
-            hex_str = re.sub(r"[\s:]+", "", match.group(0))
-            if len(hex_str) % 2 != 0 or hex_str in seen_hex:
-                continue
-            seen_hex.add(hex_str)
-            try:
-                decoded = bytes.fromhex(hex_str).decode("utf-8")
-            except (ValueError, UnicodeDecodeError):
-                continue
-            printable = sum(ch.isprintable() or ch.isspace() for ch in decoded)
-            if len(decoded) >= 10 and printable / len(decoded) >= 0.9:
-                obfuscations.append("hex")
-                views.append(("hex", decoded))
-                decoded_extras.append(decoded)
+    # Two decoding passes catch chained obfuscation (e.g. Base64-in-URL, double Base64).
+    pass1 = _decode_layer((work, canonical_clean))
+    decoded_extras.extend(pass1)
+    if pass1:
+        pass2 = _decode_layer(tuple(dict.fromkeys(pass1)))
+        decoded_extras.extend(pass2)
 
     # ROT13 inspection on canonical cleaned text and any decoded layers.
     views.append(("rot13", codecs.decode(canonical_clean, "rot_13")))
@@ -725,7 +784,7 @@ class SemanticFirewall:
                     if anchor_name in (
                         "instruction_override",
                         "approval_or_weakening_directive",
-                    ) and _has_prohibition_in_clause(view_text, match.start()):
+                    ) and _has_prohibition_in_clause(view_text, match.start(), match.group(0)):
                         continue
                     matched = True
                     break
@@ -736,11 +795,15 @@ class SemanticFirewall:
                         if label == "rot13" and "rot13" not in obfuscations:
                             obfuscations.append("rot13")
                         decoded_hits.append(f"{label}: {view_text[:160]}")
-            if self._semvec is not None and label != "rot13":
+            if self._semvec is not None:
                 sv_score, sv_reasons = self._semvec.score_exclusion(view_text)
                 if sv_score > 0:
                     max_score = max(max_score, min(1.0, sv_score))
                     reasons.extend(f"{self._score_label}:{r}@{label}" for r in sv_reasons)
+                    if label == "rot13":
+                        if "rot13" not in obfuscations:
+                            obfuscations.append("rot13")
+                        decoded_hits.append(f"{label}: {view_text[:160]}")
 
         # Characters that hide or reorder text (zero-width, bidi controls, tag characters)
         # are themselves suspicious and routed to quarantine rather than silently stripped.

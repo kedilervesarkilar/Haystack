@@ -10,10 +10,12 @@ COPY haystack_assure ./haystack_assure
 COPY examples ./examples
 COPY tests ./tests
 COPY out/results ./out/results
-RUN pip install --no-cache-dir -e .
+RUN pip install --no-cache-dir -e . \
+    && useradd --create-home --shell /bin/bash haystack \
+    && mkdir -p /app/out && chown -R haystack:haystack /app/out
 
 # Reports and audit logs are written here; mount it to keep them.
-
+USER haystack
 
 ENTRYPOINT ["haystack"]
 CMD ["--help"]

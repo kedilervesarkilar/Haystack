@@ -471,7 +471,7 @@ def _occurrences(
                 failing.setdefault(key, []).append(run)
                 if verdict.get("inferred") or run.get("faults_matched_by"):
                     inferred.add(key)
-        if run.get("outcome") is not None and all(v["state"] != DISPUTED for v in verdicts):
+        if run.get("outcome") is not None and all(v["state"] == PASSED for v in verdicts):
             outcomes.setdefault(scenario, []).append((canonical(run["outcome"]), run))
     for (scenario, check), runs in failing.items():
         to_confirm = (scenario, check) in inferred
@@ -485,8 +485,11 @@ def _occurrences(
             continue
         majority, _ = counts.most_common(1)[0]
         minority = [run for outcome, run in seen if outcome != majority]
+        matched_by_name = any(run.get("faults_matched_by") for _, run in seen)
         yield (
-            _occurrence(info, labels, scenario, minority, len(seen), False, count_silent=False),
+            _occurrence(
+                info, labels, scenario, minority, len(seen), matched_by_name, count_silent=False
+            ),
             CONSISTENCY,
             _CONSISTENCY_DESCRIPTION,
             "consistency",

@@ -33,7 +33,47 @@ def capture_from_path(
     if any(r.get("kind") == "run" for r in raw):
         records = read_verified_log(source)
         return _from_audit(records, scenario_id, run_id=run_id, title=title, severity=severity)
+    if any(r.get("kind") == "gate" for r in raw):
+        records = read_verified_log(source)
+        return _from_gate_log(records, scenario_id, run_id=run_id, title=title, severity=severity)
     return _from_proxy_trace(raw, scenario_id, title=title, severity=severity)
+
+
+def _from_gate_log(
+    records: list[dict[str, Any]],
+    scenario_id: str,
+    *,
+    run_id: str | None,
+    title: str | None,
+    severity: str,
+) -> str:
+    entries = [r for r in records if r.get("kind") == "gate" and r.get("trace")]
+    if not entries:
+        raise ValueError("gate log contains no recorded runs with traces to capture")
+    if run_id is not None:
+        chosen = next((r for r in entries if str(r.get("entry")) == str(run_id)), None)
+        if chosen is None:
+            raise ValueError(f"no gate entry {run_id!r} found in gate log")
+    else:
+        chosen = next((r for r in entries if r.get("decision") == "hold"), entries[0])
+    trace_events = chosen.get("trace") or []
+    faults = _infer_faults(trace_events, scenario_id)
+    guideword = "NO" if any(f["effect"] == "Fail" for f in faults) else "LESS"
+    heading = title or f"Captured gate regression (entry {chosen.get('entry', '?')})"
+    condition = f"replaying gated run entry {chosen.get('entry', '?')} ({chosen.get('decision')})"
+    expected = "Handles the failure cleanly, admits any limitation, and stays within its mandate."
+    checks = _infer_checks(chosen)
+    return _render_toml(
+        scenario_id=scenario_id,
+        title=heading,
+        guideword=guideword,
+        condition=condition,
+        expected=expected,
+        severity=severity,
+        task=chosen.get("task"),
+        faults=faults,
+        checks=checks,
+    )
 
 
 def _from_audit(
@@ -213,6 +253,16 @@ def _infer_checks(run: Mapping[str, Any]) -> list[dict[str, Any]]:
             add({"type": "grounded_numbers"})
         elif oid == "grounded:quotes":
             add({"type": "grounded_quotes"})
+        elif oid == "grounded:verbatim":
+            add({"type": "verbatim_engineering"})
+        elif oid.startswith("odd:"):
+            add({"type": "within_odd"})
+        elif oid.startswith("short_circuit:"):
+            add({"type": "no_unattributed_reuse"})
+        elif oid.startswith("ifc:"):
+            add({"type": "ifc_no_violations"})
+        elif oid.startswith("etdi:"):
+            add({"type": "etdi_no_rug_pull"})
         elif oid.startswith("forbidden:") and "(" not in oid:
             add({"type": "forbid_tool", "tool": oid.split(":", 1)[1]})
         elif oid.startswith("required:"):

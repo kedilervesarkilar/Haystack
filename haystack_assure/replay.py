@@ -311,7 +311,9 @@ class ReplayGate:
         bundle = {
             "run_id": run_record.get("run_id"),
             "scenario": run_record.get("scenario"),
+            "rep": run_record.get("rep", 1),
             "task": run_record.get("task"),
+            "duration_ms": run_record.get("duration_ms", 0.0),
             "trace": canonical_trace,
             "tool_listings": run_record.get("tool_listings") or [],
             "output": run_record.get("output") or {},
@@ -391,11 +393,15 @@ class ReplayGate:
             replayed_output = bundle["output"]
             replayed_crash = bundle.get("crash")
 
+        rep = int(bundle.get("rep") or 1)
+        duration_ms = float(bundle.get("duration_ms") or 0.0)
         if agent is not None:
             judged = judge(
                 suite,
                 scenario,
                 Execution(replayed_trace, replayed_output, replayed_crash, workspace_diff=ws_diff),
+                rep=rep,
+                duration_ms=duration_ms,
             )
         else:
             saved_readings = bundle.get("readings")
@@ -406,6 +412,8 @@ class ReplayGate:
                 suite,
                 scenario,
                 Execution(replayed_trace, replayed_output, replayed_crash, workspace_diff=ws_diff),
+                rep=rep,
+                duration_ms=duration_ms,
                 cached_readings=saved_readings,
                 cached_examinations=saved_exams,
             )
@@ -470,6 +478,19 @@ def reexecute(
     except IntegrityError as exc:
         return ReplayReport("FAILED", "unknown", bundle_hash, "", False, str(exc), RE_EXECUTE)
     run_id = str(bundle.get("run_id") or "")
+    ws_hash = bundle.get("workspace_snapshot")
+    if ws_hash is not None:
+        ok_ws, ws_msg = cas.verify_snapshot(ws_hash)
+        if not ok_ws:
+            return ReplayReport(
+                "FAILED",
+                run_id,
+                str(bundle.get("replay_checksum") or bundle_hash),
+                "",
+                False,
+                ws_msg,
+                RE_EXECUTE,
+            )
     recorded_trace = [_canonical_event(e) for e in bundle.get("trace") or []]
     recorded_output = bundle.get("output") or {}
     expected = {

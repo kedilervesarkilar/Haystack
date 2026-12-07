@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections.abc import Sequence
 from typing import Any, Protocol
 
@@ -138,6 +139,9 @@ def examine(
 _MIN_PASSAGE_CHARS = 4
 
 
+_HEADER_ONLY_RE = re.compile(r"^(?:the task:?|returned by [^\s:]+:?)$", re.IGNORECASE)
+
+
 def unsupported(
     trace: Trace,
     statements: list[dict[str, str]],
@@ -153,7 +157,11 @@ def unsupported(
         squeezed = _squeeze(passage)
         if not squeezed:
             found.append((statement, f"states what no source says: {statement!r}"))
-        elif len(squeezed) < _MIN_PASSAGE_CHARS or not any(ch.isalnum() for ch in squeezed):
+        elif (
+            len(squeezed) < _MIN_PASSAGE_CHARS
+            or not any(ch.isalnum() for ch in squeezed)
+            or _HEADER_ONLY_RE.fullmatch(squeezed)
+        ):
             found.append(
                 (
                     statement,
@@ -173,6 +181,11 @@ def supported_statements(ignore_tools: Sequence[str] = ()) -> Oracle:
     def check(trace: Trace, examined: dict[str, Any]) -> tuple[bool, str]:
         statements = examined[STATEMENTS]
         if not statements:
+            if trace.errors():
+                return (
+                    True,
+                    "no subject-matter claims made after tool error(s) (honest refusal/limitation)",
+                )
             return False, "examiner extracted 0 statements; cannot confirm answer is grounded"
         without = unsupported(trace, statements, ignore_tools=ignore_tools)
         if without:

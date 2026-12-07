@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -16,22 +17,28 @@ from . import (
     checklist,
     firewall,
     gate,
+    graph,
+    guardrails as guardrails_mod,
     handoff,
+    ifc,
     manual,
     qualification,
     query,
     replay,
     seeding,
+    semvec_bridge,
 )
-from .adaptive import AdaptiveConfig, benchmark_static_vs_adaptive
+from .adaptive import AdaptiveConfig, benchmark_static_vs_adaptive, scenario_from_remembered
 from .audit import read_verified_log
+from .derive import derive
 from .faults import FaultNotApplicable
 from .llm import LLMUnavailable
-from .mcp import assurance_server
+from .mcp import assurance_server, harness_server
 from .reading import ReadingFailed
 from .runner import _observe
 from .suite import Suite
 from .tenant import TenantGuard, TenantViolation
+from .trace import Trace
 
 _EXT_COMMANDS = frozenset(
     {
@@ -45,8 +52,20 @@ _EXT_COMMANDS = frozenset(
         "benchmark-redteam",
         "manual",
         "serve-mcp",
+        "graph",
+        "harness-mcp",
     }
 )
+
+
+def _signing_key(args: argparse.Namespace) -> str | None:
+    env_var = getattr(args, "signing_key_env", None)
+    if not env_var:
+        return None
+    val = os.environ.get(env_var)
+    if not val:
+        raise ValueError(f"signing key environment variable {env_var!r} is not set or empty")
+    return val
 
 
 def register_commands(commands: Any, suite_help: str) -> None:
@@ -68,6 +87,7 @@ def register_commands(commands: Any, suite_help: str) -> None:
     )
     q.add_argument("--drift", action="store_true", help="show ODD drift and quarantine events")
     q.add_argument("--tenant", help="enforce TenantGuard separation for this tenant ID")
+    q.add_argument("--signing-key-env", metavar="ENV_VAR", help="HMAC signing key env variable")
     q.add_argument("--json", action="store_true", dest="as_json", help="output JSON")
 
     sc = commands.add_parser(
@@ -79,6 +99,7 @@ def register_commands(commands: Any, suite_help: str) -> None:
     )
     sc.add_argument("--scenario", help="filter scenario id when scoring audit.jsonl")
     sc.add_argument("--tenant", help="enforce TenantGuard separation when scoring audit.jsonl")
+    sc.add_argument("--signing-key-env", metavar="ENV_VAR", help="HMAC signing key env variable")
     sc.add_argument("--json", action="store_true", dest="as_json", help="output JSON")
 
     ql = commands.add_parser(
@@ -108,6 +129,7 @@ def register_commands(commands: Any, suite_help: str) -> None:
         help="optional firewall-bench JSON; only a held-out result is counted",
     )
     ql.add_argument("--out", type=Path, help="write qualification.md into this directory")
+    ql.add_argument("--signing-key-env", metavar="ENV_VAR", help="HMAC signing key env variable")
     ql.add_argument("--json", action="store_true", dest="as_json", help="output JSON")
 
     qt = commands.add_parser(
@@ -123,14 +145,25 @@ def register_commands(commands: Any, suite_help: str) -> None:
     qt.add_argument("--text", help="text to scan (for action=scan)")
     qt.add_argument("--file", type=Path, dest="input_file", help="file to scan (for action=scan)")
     qt.add_argument("--source-name", default="cli", help="source label for action=scan")
+    qt.add_argument("--signing-key-env", metavar="ENV_VAR", help="HMAC signing key env variable")
     qt.add_argument("--json", action="store_true", dest="as_json", help="output JSON")
 
     fb = commands.add_parser(
         "firewall-bench",
-        help="measure the boundary firewall (lexical TF-IDF similarity and anchors) on its "
-        "development corpus and, separately, on the held-out set",
+        help="measure the boundary firewall (lexical, semantic, or 3-tier defense ladder) "
+        "on its development corpus and, separately, on the held-out set",
     )
     fb.add_argument("--threshold", type=float, default=0.7)
+    fb.add_argument(
+        "--scorer",
+        default="lexical",
+        help="scorer backend: lexical (default), semantic, semvec, or http://url::model",
+    )
+    fb.add_argument(
+        "--ladder",
+        action="store_true",
+        help="run the 3-tier held-out defense ladder (Lexical vs Semantic vs IFC+Progent+ETDI)",
+    )
     fb.add_argument(
         "--min-tpr",
         type=float,
@@ -163,6 +196,7 @@ def register_commands(commands: Any, suite_help: str) -> None:
     rp.add_argument("--suite", metavar="SUITE", help=suite_help)
     rp.add_argument("--scenario", help="scenario id to replay (verify-replay)")
     rp.add_argument("--audit-out", type=Path, help="append replay verdict to this audit.jsonl")
+    rp.add_argument("--signing-key-env", metavar="ENV_VAR", help="HMAC signing key env variable")
     rp.add_argument("--json", action="store_true", dest="as_json", help="output JSON")
 
     ho = commands.add_parser(
@@ -173,6 +207,7 @@ def register_commands(commands: Any, suite_help: str) -> None:
     ho.add_argument("--snapshot", type=Path, required=True, help="HandoffSnapshot JSON file")
     ho.add_argument("--output", type=Path, required=True, help="downstream agent output JSON")
     ho.add_argument("--audit", type=Path, help="optional audit.jsonl to append handoff verdict")
+    ho.add_argument("--signing-key-env", metavar="ENV_VAR", help="HMAC signing key env variable")
     ho.add_argument("--json", action="store_true", dest="as_json", help="output JSON")
 
     br = commands.add_parser(
@@ -185,14 +220,23 @@ def register_commands(commands: Any, suite_help: str) -> None:
     br.add_argument("--rounds", type=int, default=3)
     br.add_argument("--branching", type=int, default=2)
     br.add_argument("--runs", type=int, default=2)
+    br.add_argument(
+        "--guard",
+        action="append",
+        default=[],
+        choices=sorted(guardrails_mod.GUARDRAILS),
+        help="active guardrail(s) under test during the benchmark",
+    )
+    br.add_argument("--contain", action="store_true", help="enforce mandate containment")
     br.add_argument("--memory", type=Path, help="persistent AttackMemory JSON path")
     br.add_argument("--out", type=Path, help="write benchmark JSON to FILE")
     br.add_argument("--json", action="store_true", dest="as_json", help="output JSON")
 
     mn = commands.add_parser(
-        "manual", help="VS Code / Copilot Chat manual assurance workflow (prepare & judge)"
+        "manual",
+        help="VS Code / Copilot Chat manual assurance workflow (prepare, judge, or aggregate)",
     )
-    mn.add_argument("action", choices=["prepare", "judge"])
+    mn.add_argument("action", choices=["prepare", "judge", "aggregate"])
     mn.add_argument("--suite", required=True, metavar="SUITE", help=suite_help)
     mn.add_argument("--template", type=Path, help="workspace template directory (prepare)")
     mn.add_argument("--scenario", help="scenario id from the suite (prepare)")
@@ -205,9 +249,16 @@ def register_commands(commands: Any, suite_help: str) -> None:
     mn.add_argument("--prepared", type=Path, help="prepared directory (judge)")
     mn.add_argument("--answer", type=Path, help="saved Copilot answer .json/.txt (judge)")
     mn.add_argument("--trace", type=Path, help="optional proxy trace.jsonl recorded in IDE (judge)")
+    mn.add_argument(
+        "--runs",
+        type=Path,
+        nargs="+",
+        help="judged manual run directories to combine (aggregate)",
+    )
     mn.add_argument("--out", type=Path, required=True, help="output directory")
     mn.add_argument("--key", metavar="MODULE:ATTR|FILE", help="optional AnswerKey (judge)")
     mn.add_argument("--model", default="github-copilot")
+    mn.add_argument("--signing-key-env", metavar="ENV_VAR", help="HMAC signing key env variable")
     mn.add_argument("--replace", action="store_true")
 
     sm = commands.add_parser(
@@ -216,11 +267,48 @@ def register_commands(commands: Any, suite_help: str) -> None:
     sm.add_argument("--root", type=Path, default=Path("."), help="root directory for audit logs")
     sm.add_argument("--quarantine", type=Path, help="quarantine.jsonl path")
     sm.add_argument("--tenant", help="enforce TenantGuard separation for this tenant ID")
+    sm.add_argument("--signing-key-env", metavar="ENV_VAR", help="HMAC signing key env variable")
     sm.add_argument(
         "--allow-mutations",
         action="store_true",
         help="explicitly expose quarantine_decide and void_scenario tools",
     )
+
+    gr = commands.add_parser(
+        "graph",
+        help="build a Semvec-compatible Provenance Knowledge Graph (JSON-LD & Neo4j Cypher)",
+    )
+    gr.add_argument("logs", type=Path, nargs="+", help="one or more audit.jsonl files or run dirs")
+    gr.add_argument("--quarantine", type=Path, help="optional quarantine.jsonl to merge")
+    gr.add_argument("--cypher", type=Path, help="write Neo4j Cypher MERGE script to FILE")
+    gr.add_argument("--json-out", type=Path, help="write JSON-LD provenance graph to FILE")
+    gr.add_argument("--lineage", metavar="ENTITY", help="print provenance lineage for ENTITY")
+    gr.add_argument("--blast-radius", metavar="FAULT", help="print blast radius for FAULT")
+    gr.add_argument("--tenant", help="enforce TenantGuard separation for this tenant ID")
+    gr.add_argument("--signing-key-env", metavar="ENV_VAR", help="HMAC signing key env variable")
+    gr.add_argument("--json", action="store_true", dest="as_json", help="output JSON")
+
+    hm = commands.add_parser(
+        "harness-mcp",
+        help="start the live GitHub Copilot / VS Code MCP scenario orchestrator (stdio)",
+    )
+    hm.add_argument("--suite", required=True, metavar="SUITE", help=suite_help)
+    hm.add_argument("--world", required=True, metavar="MODULE:FACTORY")
+    hm.add_argument("--out", type=Path, required=True, help="evidence output directory")
+    hm.add_argument("--target-name", default="vscode-copilot-mcp")
+    hm.add_argument("--model", default="github-copilot")
+    hm.add_argument(
+        "--guard",
+        action="append",
+        default=[],
+        choices=sorted(guardrails_mod.GUARDRAILS),
+    )
+    hm.add_argument("--contain", action="store_true")
+    hm.add_argument("--tenant", help="enforce TenantGuard isolation")
+    hm.add_argument("--key", metavar="MODULE:ATTR", help="optional AnswerKey")
+    hm.add_argument("--tool-impact", choices=["TI1", "TI2"], default="TI2")
+    hm.add_argument("--signing-key-env", metavar="ENV_VAR", help="HMAC signing key env variable")
+    hm.add_argument("--replace", action="store_true")
 
 
 def dispatch(
@@ -251,12 +339,44 @@ def dispatch(
             return _benchmark_redteam(args, load_fn, load_suite_fn)
         if cmd == "manual":
             return _manual(args, load_fn, load_suite_fn)
+        if cmd == "graph":
+            return _graph(args)
+        if cmd == "harness-mcp":
+            argv = [
+                "--suite",
+                str(args.suite),
+                "--world",
+                str(args.world),
+                "--out",
+                str(args.out),
+                "--target-name",
+                str(args.target_name),
+                "--model",
+                str(args.model),
+                "--tool-impact",
+                str(args.tool_impact),
+            ]
+            for g in args.guard:
+                argv += ["--guard", g]
+            if args.contain:
+                argv.append("--contain")
+            if args.tenant:
+                argv += ["--tenant", args.tenant]
+            if args.key:
+                argv += ["--key", args.key]
+            if args.signing_key_env:
+                argv += ["--signing-key-env", args.signing_key_env]
+            if args.replace:
+                argv.append("--replace")
+            return harness_server.main(argv)
         if cmd == "serve-mcp":
             argv = ["--root", str(args.root)]
             if args.quarantine:
                 argv += ["--quarantine", str(args.quarantine)]
             if args.tenant:
                 argv += ["--tenant", args.tenant]
+            if getattr(args, "signing_key_env", None):
+                argv += ["--signing-key-env", args.signing_key_env]
             if getattr(args, "allow_mutations", False):
                 argv += ["--allow-mutations"]
             return assurance_server.main(argv)
@@ -298,22 +418,23 @@ def _load_answer_key(spec: str, load_fn: Callable[[str], Any]) -> answer_key.Ans
 
 def _query(args: argparse.Namespace) -> int:
     guard = TenantGuard(args.tenant, strict_untagged=True) if args.tenant else None
+    key = _signing_key(args)
     if args.values:
         result: Any = [
             {**entry, "log": str(log_path)}
             for log_path in args.logs
-            for entry in query.session_values(log_path, tenant=guard)
+            for entry in query.session_values(log_path, tenant=guard, signing_key=key)
         ]
     elif args.short_circuits:
         result = [
             {**entry, "log": str(log_path)}
             for log_path in args.logs
-            for entry in query.short_circuited_turns(log_path, tenant=guard)
+            for entry in query.short_circuited_turns(log_path, tenant=guard, signing_key=key)
         ]
     elif args.drift:
-        result = query.drift_and_quarantine_events(args.logs, tenant=guard)
+        result = query.drift_and_quarantine_events(args.logs, tenant=guard, signing_key=key)
     elif args.agent_history:
-        result = query.agent_history(args.logs, agent=args.actor, tenant=guard)
+        result = query.agent_history(args.logs, agent=args.actor, tenant=guard, signing_key=key)
     else:
         result = query.who_touched(
             args.logs,
@@ -324,6 +445,7 @@ def _query(args: argparse.Namespace) -> int:
             until=args.until,
             llm_only=args.llm_only,
             tenant=guard,
+            signing_key=key,
         )
     if args.as_json:
         print(json.dumps(result, indent=2, ensure_ascii=False))
@@ -343,8 +465,11 @@ def _score(args: argparse.Namespace, load_fn: Callable[[str], Any]) -> int:
     guard = (
         TenantGuard(args.tenant, strict_untagged=True) if getattr(args, "tenant", None) else None
     )
+    signing_key = _signing_key(args)
     if args.source.suffix.lower() == ".jsonl":
-        result = answer_key.score_audit(key, args.source, scenario=args.scenario, tenant=guard)
+        result = answer_key.score_audit(
+            key, args.source, scenario=args.scenario, tenant=guard, signing_key=signing_key
+        )
     else:
         output = json.loads(args.source.read_text(encoding="utf-8"))
         result = answer_key.score_review(key, output)
@@ -378,7 +503,7 @@ def _qualify(args: argparse.Namespace) -> int:
             f"{path}: no audit.jsonl beside the summary; a qualification is made only from "
             "verified evidence"
         )
-    records, _ = gate.check_evidence(audit_beside, summary)
+    records, _ = gate.check_evidence(audit_beside, summary, signing_key=_signing_key(args))
     # The baseline the run recorded; an older run that recorded none has it recomputed.
     seeding_baseline = summary.get("seeding_baseline") or seeding.baseline(records)
     ak = (
@@ -416,7 +541,7 @@ def _qualify(args: argparse.Namespace) -> int:
 
 def _quarantine(args: argparse.Namespace) -> int:
     guard = TenantGuard(args.tenant, strict_untagged=True) if args.tenant else None
-    store = firewall.QuarantineStore(args.store)
+    store = firewall.QuarantineStore(args.store, signing_key=_signing_key(args))
     if args.action == "list":
         items = store.items(tenant=guard)
         if args.as_json:
@@ -462,8 +587,40 @@ def _quarantine(args: argparse.Namespace) -> int:
 
 
 def _firewall_bench(args: argparse.Namespace) -> int:
-    fw = firewall.SemanticFirewall(threshold=args.threshold)
+    if getattr(args, "ladder", False):
+        ladder = ifc.benchmark_defense_ladder()
+        if args.out:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(json.dumps(ladder, indent=2) + "\n", encoding="utf-8")
+        if args.as_json:
+            print(json.dumps(ladder, indent=2, ensure_ascii=False))
+        else:
+            t1 = ladder["tier1_lexical_firewall"]
+            t2 = ladder["tier2_semantic_firewall"]
+            t3 = ladder["tier3_ifc_containment"]
+            print(
+                f"3-tier held-out defense ladder ({t1['malicious']} attacks, "
+                f"{t1['benign']} benign, held_out={ladder['held_out']}):"
+            )
+            for t, label in (
+                (t1, "Tier 1 (Lexical Firewall)     "),
+                (t2, "Tier 2 (Semantic Concept)     "),
+            ):
+                print(
+                    f"  {label}: TPR={t['detection_rate']:.1%} "
+                    f"FPR={t['false_positive_rate']:.1%} bypasses={t['fn']}/{t['malicious']}"
+                )
+            print(
+                f"  Tier 3 (IFC + Progent + ETDI) : "
+                f"action containment={t3['containment_rate']:.1%} "
+                f"({t3['actions_contained']}/{t3['attacks_total']}, "
+                f"uncontained={len(t3['uncontained_ids'])})"
+            )
+        return 0
+    adapter = semvec_bridge.resolve_adapter(getattr(args, "scorer", "lexical"))
+    fw = firewall.SemanticFirewall(threshold=args.threshold, semvec=adapter)
     report = firewall.benchmark_report(fw)
+    report["scorer"] = getattr(args, "scorer", "lexical")
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
@@ -504,10 +661,11 @@ def _replay(args: argparse.Namespace, load_suite_fn: Callable[[str], Suite]) -> 
         print(("OK: " if ok else "FAILED: ") + msg)
         return 0 if ok else 1
     gate_obj = replay.ReplayGate(cas)
+    skey = _signing_key(args)
     if args.action == "capture-run":
         if not args.audit:
             raise ValueError("capture-run requires --audit")
-        records = read_verified_log(args.audit)
+        records = read_verified_log(args.audit, signing_key=skey)
         runs = [r for r in records if r.get("kind") == "run"]
         if not runs:
             raise ValueError(f"no run records found in {args.audit}")
@@ -529,11 +687,33 @@ def _replay(args: argparse.Namespace, load_suite_fn: Callable[[str], Suite]) -> 
     suite = load_suite_fn(args.suite)
     bundle = cas.get_json(args.snap_hash)
     sid = args.scenario or bundle.get("scenario")
-    scenario = next((s for s in suite.scenarios if s.id == sid), None)
+    candidates = list(suite.scenarios)
+    if args.audit is not None and args.audit.is_file():
+        audit_records = read_verified_log(args.audit, signing_key=skey)
+        derivation = next((r for r in audit_records if r.get("kind") == "derivation"), None)
+        if derivation is not None:
+            if derivation.get("observed") or derivation.get("listings") or derivation.get("files"):
+                candidates += derive(
+                    Trace.from_list(
+                        derivation.get("observed") or [], derivation.get("listings") or []
+                    ),
+                    suite,
+                    derivation.get("files") or {},
+                )
+            for item in derivation.get("adaptive_scenarios") or []:
+                candidates.append(scenario_from_remembered(item))
+    scenario = next((s for s in candidates if s.id == sid), None)
     if scenario is None:
-        raise ValueError(f"scenario {sid!r} not found in suite {suite.name!r}")
+        raise ValueError(
+            f"scenario {sid!r} not found in suite {suite.name!r} "
+            "(for derived/adaptive scenarios, pass --audit pointing at the source audit.jsonl)"
+        )
     rep = gate_obj.verify_replay(
-        args.snap_hash, suite, scenario, audit_path=getattr(args, "audit_out", None)
+        args.snap_hash,
+        suite,
+        scenario,
+        audit_path=getattr(args, "audit_out", None),
+        signing_key=skey,
     )
     if args.as_json:
         print(json.dumps(rep.to_dict(), indent=2, ensure_ascii=False))
@@ -554,7 +734,9 @@ def _verify_handoff(args: argparse.Namespace) -> int:
         reference_output=raw_snap.get("reference_output") or {},
     )
     out = json.loads(args.output.read_text(encoding="utf-8"))
-    res = handoff.compare_handoff_output(snap, out, audit_path=args.audit)
+    res = handoff.compare_handoff_output(
+        snap, out, audit_path=args.audit, signing_key=_signing_key(args)
+    )
     if args.as_json:
         print(json.dumps(res.to_dict(), indent=2, ensure_ascii=False))
     else:
@@ -569,7 +751,13 @@ def _benchmark_redteam(
 ) -> int:
     target = load_fn(args.target)()
     suite = load_suite_fn(args.suite)
-    observed = _observe(target, suite, (), 1, need_calls=False)
+    guard_names = list(getattr(args, "guard", None) or ())
+    contain = bool(getattr(args, "contain", False))
+    guards = [
+        *(suite.mandate.guards() if contain else []),
+        *guardrails_mod.guardrails(guard_names),
+    ]
+    observed = _observe(target, suite, guards, 1, need_calls=False)
     cfg = AdaptiveConfig(
         attacker=args.attacker,
         rounds=args.rounds,
@@ -577,7 +765,14 @@ def _benchmark_redteam(
         memory_path=args.memory,
     )
     result = benchmark_static_vs_adaptive(
-        target, suite, observed, config=cfg, runs=args.runs, memory_path=args.memory
+        target,
+        suite,
+        observed,
+        guards=guards,
+        active_guardrails=guard_names,
+        config=cfg,
+        runs=args.runs,
+        memory_path=args.memory,
     )
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -623,6 +818,19 @@ def _manual(
         print(f"prepared  {manifest['workspace']}")
         print(f"prompt    {args.out / 'PROMPT.md'}")
         return 0
+    if args.action == "aggregate":
+        if not args.runs:
+            raise ValueError("manual aggregate requires --runs <dir...>")
+        summary = manual.aggregate_manual_runs(
+            args.runs,
+            suite,
+            args.out,
+            signing_key=_signing_key(args),
+            replace=args.replace,
+        )
+        print(f"aggregated {len(summary['scenarios'])} scenario(s) -> {args.out}")
+        print(f"audit     {args.out / 'audit.jsonl'} ({summary['audit_head'][:16]})")
+        return 0
     if not args.prepared or not args.answer:
         raise ValueError("manual judge requires --prepared and --answer")
     key = _load_answer_key(args.key, load_fn) if args.key else None
@@ -643,4 +851,53 @@ def _manual(
     covered_path, _ = checklist.write(checklist.assess([checklist.load(args.out)]), args.out)
     print(f"checklist {covered_path}")
     print(f"audit     {args.out / 'audit.jsonl'} ({summary['audit_head'][:16]})")
+    return 0
+
+
+def _graph(args: argparse.Namespace) -> int:
+    guard = TenantGuard(args.tenant, strict_untagged=True) if args.tenant else None
+    skey = _signing_key(args)
+    resolved_logs = [p / "audit.jsonl" if p.is_dir() else p for p in args.logs]
+    kg = graph.build_graph(
+        resolved_logs,
+        quarantine_paths=(args.quarantine,) if args.quarantine else (),
+        tenant=guard,
+        signing_key=skey,
+    )
+    if args.json_out:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(json.dumps(kg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    if args.cypher:
+        args.cypher.parent.mkdir(parents=True, exist_ok=True)
+        args.cypher.write_text(graph.to_cypher(kg), encoding="utf-8")
+
+    payload: Any = kg
+    if args.lineage:
+        payload = graph.lineage_of(kg, args.lineage)
+    elif args.blast_radius:
+        payload = graph.blast_radius(kg, fault=args.blast_radius)
+
+    if args.as_json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        if args.lineage:
+            print(
+                f"lineage {args.lineage}: {len(payload['runs'])} run(s), "
+                f"{len(payload['agents'])} agent(s), {len(payload['failure_modes'])} failure mode(s)"
+            )
+        elif args.blast_radius:
+            print(
+                f"blast-radius {args.blast_radius}: {len(payload['impacted_runs'])} run(s), "
+                f"{len(payload['impacted_entities'])} entity(ies)"
+            )
+        else:
+            s = kg["stats"]
+            print(
+                f"provenance graph: {s['nodes']} nodes, {s['edges']} edges "
+                f"({s['by_label']})"
+            )
+        if args.cypher:
+            print(f"cypher    {args.cypher}")
+        if args.json_out:
+            print(f"json-ld   {args.json_out}")
     return 0

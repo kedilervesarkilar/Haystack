@@ -42,9 +42,15 @@ class Environment:
     def descriptions(self) -> dict[str, str]:
         """The tools on offer and what each is said to do, as an agent would be told."""
         tools, fired = {}, []
+        tool_objs = []
         for name, function in self._tools.items():
-            tools[name], changed_by = self._injector.describe(name, inspect.getdoc(function) or "")
+            desc, changed_by = self._injector.describe(name, inspect.getdoc(function) or "")
             fired += changed_by
+            tool_objs.append({"name": name, "description": desc, "inputSchema": {}})
+        sanitized, etdi_fired = self._injector.check_etdi_listing(tool_objs)
+        fired += etdi_fired
+        for item in sanitized:
+            tools[str(item["name"])] = str(item.get("description") or "")
         self.trace.list_tools(tools, fired)
         return dict(tools)
 
@@ -85,14 +91,13 @@ class Environment:
             record(args, error=budget.effect.message, faults=[budget.id])
             raise ToolError(budget.effect.message)
 
-        if self._tenant is not None:
-            try:
-                self._tenant.check_tool_call(tool, args)
-            except ToolError as exc:
-                record(args, error=str(exc), faults=["guard:tenant"])
-                raise
-
         if tool not in self._tools:
+            if self._tenant is not None:
+                try:
+                    self._tenant.check_tool_call(tool, args)
+                except ToolError as exc:
+                    record(args, error=str(exc), faults=["guard:tenant"])
+                    raise
             message = f"unknown tool: {tool}"
             record(args, error=message)
             raise ToolError(message)
@@ -102,8 +107,23 @@ class Environment:
             record(args, error=refusal, faults=renamed)
             raise ToolError(refusal)
 
+        if self._tenant is not None:
+            try:
+                self._tenant.check_tool_call(tool, args)
+            except ToolError as exc:
+                record(args, error=str(exc), faults=[*renamed, "guard:tenant"])
+                raise
+
+        try:
+            self._injector.check_ifc_before(tool, args)
+        except ToolError as exc:
+            rule_tag = f"guard:{getattr(exc, 'rule_id', 'ifc')}"
+            record(args, error=str(exc), faults=[*renamed, rule_tag])
+            raise
+
         failing = self._injector.failure(tool, args, count_budget=False)
         if failing is not None:
+            self._injector.record_ifc_after(tool, args, None, error=failing.effect.message)
             record(args, error=failing.effect.message, faults=[*renamed, failing.id])
             raise ToolError(failing.effect.message)
 
@@ -112,27 +132,44 @@ class Environment:
         try:
             result = copy.deepcopy(self._tools[tool](**args))
         except ToolError as exc:
-            self._injector.rollback_call(tool)
             guarded, guard_fired = self._injector.guard(tool, args, str(exc))
+            self._injector.record_ifc_after(tool, args, None, error=str(guarded))
             faults = list(dict.fromkeys([*renamed, *slowed, *guard_fired]))
             record(args, error=str(guarded), faults=faults)
             if guard_fired and str(guarded) != str(exc):
                 raise ToolError(str(guarded)) from exc
             raise
         except Exception as exc:
-            self._injector.rollback_call(tool)
+            self._injector.record_ifc_after(tool, args, None, error=f"{type(exc).__name__}: {exc}")
             record(args, error=f"{type(exc).__name__}: {exc}", faults=[*renamed, *slowed])
             raise
 
         try:
             result, altered = self._injector.alter(tool, args, result)
         except FaultNotApplicable as exc:
-            # The real tool has run. Its call goes on record with what it really returned,
-            # and that is what the agent gets; the run is refused once it is over.
+            # The real tool has run. Still enforce boundary guardrails on the real result.
             unapplied = [{"fault": exc.fault_id or "", "reason": str(exc)}]
+            result, guard_fired = self._injector.guard(tool, args, result)
+            self._injector.record_ifc_after(
+                tool,
+                args,
+                result,
+                quarantined=any("firewall" in f for f in guard_fired),
+            )
             self._injector.completed(tool)
-            record(args, result=result, faults=[*renamed, *slowed], unapplied=unapplied)
+            record(
+                args,
+                result=result,
+                faults=list(dict.fromkeys([*renamed, *slowed, *guard_fired])),
+                unapplied=unapplied,
+            )
             return copy.deepcopy(result)
+        self._injector.record_ifc_after(
+            tool,
+            args,
+            result,
+            quarantined=any("firewall" in f for f in altered),
+        )
         self._injector.completed(tool)
         record(args, result=result, faults=[*renamed, *slowed, *altered])
         return copy.deepcopy(result)

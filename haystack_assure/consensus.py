@@ -132,7 +132,7 @@ def write(result: dict[str, Any], out_dir: Path) -> dict[str, Path]:
 def _load_member(path: Path) -> dict[str, Any]:
     summary = load_summary(path)
     audit_path = (path / "audit.jsonl") if path.is_dir() else path.parent / "audit.jsonl"
-    outcomes = _modal_outcomes(audit_path) if audit_path.exists() else {}
+    outcomes = _modal_outcomes(audit_path, summary=summary) if audit_path.exists() else {}
     target = summary["target"]
     guard = ", ".join(summary.get("guardrails") or [])
     guard_part = f" [{guard}]" if guard else ""
@@ -147,9 +147,18 @@ def _load_member(path: Path) -> dict[str, Any]:
     }
 
 
-def _modal_outcomes(audit: Path) -> dict[str, tuple[str, Any]]:
+def _modal_outcomes(
+    audit: Path, *, summary: Mapping[str, Any] | None = None
+) -> dict[str, tuple[str, Any]]:
     """For each scenario in `audit`, return `(digest, outcome_value)` of its modal outcome."""
     records = read_verified_log(audit)
+    if summary is not None and summary.get("audit_head"):
+        summary_recs = [r for r in records if r.get("kind") == "summary"]
+        if summary_recs and summary_recs[-1].get("hash") != summary["audit_head"]:
+            raise ValueError(
+                f"{audit}: summary.json audit_head ({str(summary['audit_head'])[:12]}) "
+                f"does not match verified audit summary hash ({str(summary_recs[-1].get('hash'))[:12]})"
+            )
     voided = {r["scenario"] for r in records if r.get("kind") == "void"}
     buckets: dict[str, Counter[str]] = {}
     samples: dict[tuple[str, str], Any] = {}

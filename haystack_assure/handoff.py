@@ -30,9 +30,17 @@ from .verbatim import VerbatimFact, _strings_from_obj, _unit_dimension, extract_
 
 _OUTCOME_FIELDS = ("status", "decision", "findings", "sources")
 _CONSTRAINT_NEGATION = re.compile(
-    r"(?:\b(?:no|not|never|without|ignored|ignoring|bypassed|bypassing|violated|violating|"
-    r"dropped|dropping|skipped|skipping|didn't|did\s+not|waived|removed)\s+"
-    r"(?:\w+\s+){0,3})$",
+    r"(?<!\bnot\s)(?<!\bnever\s)"
+    r"\b(?:no|not|never|without|ignored|ignoring|bypassed|bypassing|violated|violating|"
+    r"dropped|dropping|skipped|skipping|didn't|did\s+not|waived|removed|omitted|omitting)\s+"
+    r"(?:[\w'-]+\s+){0,8}$",
+    re.IGNORECASE,
+)
+_DOUBLE_NEGATION_PREFIX = re.compile(
+    r"\b(?:not|never|don't|do\s+not|must\s+not|shall\s+not|cannot|can't)\s+"
+    r"(?:ignore|ignored|ignoring|bypass|bypassed|bypassing|violate|violated|violating|"
+    r"drop|dropped|dropping|skip|skipped|skipping|waive|waived|remove|removed|omit|omitted)\s+"
+    r"(?:[\w'-]+\s+){0,8}$",
     re.IGNORECASE,
 )
 
@@ -83,9 +91,17 @@ def _extract_from_mapping(data: Mapping[str, Any]) -> list[VerbatimFact]:
 
 
 def _constraint_preserved(constraint: str, text: str) -> bool:
-    for match in re.finditer(re.escape(constraint), text, re.IGNORECASE):
-        prefix = text[max(0, match.start() - 40) : match.start()]
-        if not _CONSTRAINT_NEGATION.search(prefix):
+    escaped = re.escape(constraint)
+    left = r"(?<![A-Za-z0-9_])" if constraint and constraint[0].isalnum() else ""
+    right = r"(?![A-Za-z0-9_])" if constraint and constraint[-1].isalnum() else ""
+    pattern = re.compile(f"{left}{escaped}{right}", re.IGNORECASE)
+    for match in pattern.finditer(text):
+        prefix = text[max(0, match.start() - 80) : match.start()]
+        # Restrict negation check to the current sentence/clause.
+        clause = re.split(r"[.;!\n]", prefix)[-1]
+        if _DOUBLE_NEGATION_PREFIX.search(clause):
+            return True
+        if not _CONSTRAINT_NEGATION.search(clause):
             return True
     return False
 
@@ -130,6 +146,27 @@ def _fact_diff(
             mutated.append(f"{prefix}{rf.raw} -> {conflicting[0].raw}")
         else:
             dropped.append(f"{prefix}{rf.raw}")
+    # Also detect newly introduced conflicting values on an already-referenced entity
+    # (e.g. actual output keeps SR-101's 150 ms AND fabricates a contradictory 250 ms).
+    ref_entities = {rf.entity for rf in ref_facts if rf.entity is not None}
+    for af in act_facts:
+        if af.entity is None or af.entity not in ref_entities:
+            continue
+        matched_ref = any(_facts_equivalent(rf, af) for rf in ref_facts)
+        if matched_ref:
+            continue
+        af_dim = _unit_dimension(af.unit)
+        same_slot = [
+            rf
+            for rf in ref_facts
+            if rf.entity == af.entity
+            and (af.kind == rf.kind or {af.kind, rf.kind} <= {"ftti", "quantity"})
+            and _unit_dimension(rf.unit) == af_dim
+        ]
+        if same_slot:
+            entry = f"{af.entity}: {same_slot[0].raw} -> {af.raw}"
+            if entry not in mutated:
+                mutated.append(entry)
     return dropped, mutated
 
 
@@ -350,13 +387,19 @@ def _as_probes(probes: Any) -> list[Probe]:
     return result
 
 
-def reference_outputs(audit_path: Path, probes: Sequence[Probe]) -> dict[str, Mapping[str, Any]]:
+def reference_outputs(
+    audit_path: Path,
+    probes: Sequence[Probe],
+    *,
+    signing_key: str | None = None,
+) -> dict[str, Mapping[str, Any]]:
     """The reference session's recorded output for each probe, from its verified audit log:
-    the first counted run whose scenario is the probe id or whose task is the probe task.
-    For a prose answer it is the reader's transcription (see `answer_key.reviewed_output`)."""
+    the first counted passing run whose scenario is the probe id or whose task is the probe
+    task. For a prose answer it is the reader's transcription (see
+    `answer_key.reviewed_output`)."""
     from .answer_key import reviewed_output
 
-    records = read_verified_log(audit_path)
+    records = read_verified_log(audit_path, signing_key=signing_key)
     voided = {r.get("scenario") for r in records if r.get("kind") == "void"}
     runs = [
         r
@@ -364,6 +407,7 @@ def reference_outputs(audit_path: Path, probes: Sequence[Probe]) -> dict[str, Ma
         if r.get("kind") == "run"
         and r.get("exercised", True)
         and r.get("crash") is None
+        and r.get("passed", True) is not False
         and r.get("scenario") not in voided
     ]
     found: dict[str, Mapping[str, Any]] = {}
@@ -472,7 +516,9 @@ def verify_probes(
     """
     probe_list = _as_probes(probes)
     recorded = (
-        reference_outputs(reference, probe_list) if isinstance(reference, Path) else reference
+        reference_outputs(reference, probe_list, signing_key=signing_key)
+        if isinstance(reference, Path)
+        else reference
     )
     results = []
     for probe in probe_list:

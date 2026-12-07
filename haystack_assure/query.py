@@ -123,7 +123,12 @@ def _load_scoped(
     if tenant is not None:
         # Inherit session-level tenant_id onto records that omit an explicit per-record tag.
         tagged = [
-            {**r, "tenant_id": r.get("tenant_id", session_tenant)}
+            {
+                **r,
+                "tenant_id": (
+                    r.get("tenant_id") if r.get("tenant_id") is not None else session_tenant
+                ),
+            }
             if (r.get("tenant_id") is not None or session_tenant is not None)
             else r
             for r in records

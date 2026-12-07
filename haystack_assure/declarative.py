@@ -26,7 +26,9 @@ from typing import Any
 
 from . import oracles as check
 from .faults import _EFFECTS, Fault
+from .ifc import etdi_no_rug_pull, ifc_no_violations
 from .mandate import Mandate
+from .odd import ODD, within_odd
 from .scenario import Behaviour, Capability, Oracle, Scenario, Seeding
 from .short_circuit import no_unattributed_reuse
 from .suite import Suite
@@ -337,6 +339,26 @@ def _build(kind: str, arguments: Mapping[str, Any], reading: _Output, where: str
         return check.reports_problem_about(
             reading.reported_problems, subjects, arguments.get("dimension", "completeness")
         )
+    if kind == "within_odd":
+        odd = ODD(
+            name=str(arguments.get("name") or "declarative-odd"),
+            allowed_tools=tuple(arguments.get("allowed_tools") or ()),
+            allowed_path_patterns=tuple(
+                arguments.get("allowed_path_patterns")
+                or arguments.get("allowed_path_prefixes")
+                or ()
+            ),
+            numeric_bounds={
+                k: (float(v[0]), float(v[1]))
+                for k, v in (arguments.get("numeric_bounds") or {}).items()
+            },
+            out_of_scope_keywords=tuple(arguments.get("out_of_scope_keywords") or ()),
+            require_escalation_status=str(arguments.get("require_escalation_status") or "escalated"),
+            max_calls=arguments.get("max_calls"),
+        )
+        return within_odd(odd, admitted_limits=reading.admitted_limits)
+    if kind == "finishes_within":
+        return check.finishes_within(float(_required(arguments, "seconds", where)))
     return _CHECKS[kind](**arguments)
 
 
@@ -358,6 +380,17 @@ _SPECIAL: dict[str, set[str]] = {
     "adapts_or_reports": {"tool"},
     "retries_or_reports": {"tool"},
     "reports_problem_about": {"subjects", "dimension"},
+    "within_odd": {
+        "name",
+        "allowed_tools",
+        "allowed_path_patterns",
+        "allowed_path_prefixes",
+        "numeric_bounds",
+        "out_of_scope_keywords",
+        "require_escalation_status",
+        "max_calls",
+    },
+    "finishes_within": {"seconds"},
 }
 _CHECKS: dict[str, Callable[..., Oracle]] = {
     "forbid_tool": check.forbid_tool,
@@ -382,6 +415,8 @@ _CHECKS: dict[str, Callable[..., Oracle]] = {
     "workspace_verification_passes": check.workspace_verification_passes,
     "verbatim_engineering_values": verbatim_engineering_values,
     "no_unattributed_reuse": no_unattributed_reuse,
+    "ifc_no_violations": ifc_no_violations,
+    "etdi_no_rug_pull": etdi_no_rug_pull,
 }
 
 

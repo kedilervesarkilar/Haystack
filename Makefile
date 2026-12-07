@@ -8,16 +8,16 @@ SUITE := --suite examples.reqreview.suite:SUITE --derive
 .PHONY: help build eager careful demo compare verify tamper report test shell clean dashboard dashboard-stop evidence
 
 help:            ## list the commands
-	@grep -E '^[a-z]+:.*##' $(MAKEFILE_LIST) | sed 's/:.*##/ -/'
+	@grep -E '^[a-z0-9-]+:.*##' $(MAKEFILE_LIST) | sed 's/:.*##/ -/'
 
 build:           ## build the Docker image
 	docker build -t $(IMAGE) .
 
 eager: build     ## test the reckless example agent
-	-$(RUN) run --target examples.reqreview.targets:eager $(SUITE) --out out/eager
+	-$(RUN) run --target examples.reqreview.targets:eager $(SUITE) --replace --out out/eager
 
 careful: build   ## test the careful example agent
-	-$(RUN) run --target examples.reqreview.targets:careful $(SUITE) --out out/careful
+	-$(RUN) run --target examples.reqreview.targets:careful $(SUITE) --replace --out out/careful
 
 demo: eager careful compare verify  ## run both agents, compare them, check the log
 
@@ -33,7 +33,7 @@ tamper:          ## change one value in the log, then show verify catching it
 	mv out/eager/audit.jsonl.bak out/eager/audit.jsonl
 
 report:          ## open the eager agent's HTML report
-	open out/eager/report.html
+	@if command -v open >/dev/null 2>&1; then open out/eager/report.html; elif command -v xdg-open >/dev/null 2>&1; then xdg-open out/eager/report.html; else echo "Open out/eager/report.html in your browser"; fi
 
 test: build      ## run the full test suite (about 5 minutes)
 	docker run --rm --entrypoint python $(IMAGE) -m unittest discover -s tests
@@ -48,7 +48,7 @@ dashboard:       ## build and open the evidence dashboard at http://localhost:80
 	docker build -f Dockerfile.dashboard -t $(IMAGE)-dashboard .
 	-docker rm -f $(IMAGE)-dashboard >/dev/null 2>&1
 	docker run -d --name $(IMAGE)-dashboard -p 8080:80 $(IMAGE)-dashboard
-	@sleep 1; open http://localhost:8080
+	@sleep 1; if command -v open >/dev/null 2>&1; then open http://localhost:8080; elif command -v xdg-open >/dev/null 2>&1; then xdg-open http://localhost:8080; else echo "Dashboard running at http://localhost:8080"; fi
 
 dashboard-stop:  ## stop the dashboard
 	docker rm -f $(IMAGE)-dashboard

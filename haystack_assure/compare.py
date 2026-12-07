@@ -31,6 +31,8 @@ import math
 from pathlib import Path
 from typing import Any
 
+from .confidence import benjamini_hochberg
+
 REGRESSED, IMPROVED = "regressed", "improved"
 NOW_INCONSISTENT, NOW_CONSISTENT = "now inconsistent", "now consistent"
 UNCHANGED, NOISE = "unchanged", "within noise"
@@ -48,11 +50,28 @@ def load(path: Path) -> dict[str, Any]:
 
 
 def compare(before: dict[str, Any], after: dict[str, Any]) -> list[dict[str, Any]]:
-    """One row per scenario found in either run, in the order of the later run."""
+    """One row per scenario found in either run, in the order of the later run.
+
+    Also attaches per-scenario exact Fisher `p_value` and Benjamini-Hochberg FDR-adjusted
+    `adjusted_p` across all comparable scenarios.
+    """
     old = {scenario["id"]: scenario for scenario in before["scenarios"]}
     new = {scenario["id"]: scenario for scenario in after["scenarios"]}
-    rows = [_row(old.get(sid), scenario) for sid, scenario in new.items()]
-    rows += [_row(scenario, None) for sid, scenario in old.items() if sid not in new]
+    pairs = [(old.get(sid), scenario) for sid, scenario in new.items()]
+    pairs += [(scenario, None) for sid, scenario in old.items() if sid not in new]
+    rows = [_row(b, a) for b, a in pairs]
+    comp_indices: list[int] = []
+    raw_ps: list[float] = []
+    for idx, (b, a) in enumerate(pairs):
+        if b is not None and a is not None and b["total"] > 0 and a["total"] > 0:
+            p = _fisher_two_sided(b["passed"], b["total"], a["passed"], a["total"])
+            rows[idx]["p_value"] = round(p, 6)
+            comp_indices.append(idx)
+            raw_ps.append(p)
+    if raw_ps:
+        adjusted = benjamini_hochberg(raw_ps)
+        for idx, adj in zip(comp_indices, adjusted, strict=True):
+            rows[idx]["adjusted_p"] = round(adj, 6)
     return rows
 
 
@@ -91,20 +110,32 @@ def _outcomes(scenario: dict[str, Any]) -> int:
     return scenario.get("outcomes", 1)
 
 
+def _log_comb(n: int, k: int) -> float:
+    return math.lgamma(n + 1) - math.lgamma(k + 1) - math.lgamma(n - k + 1)
+
+
 def _fisher_two_sided(passed_a: int, total_a: int, passed_b: int, total_b: int) -> float:
-    """Exact two-sided Fisher p-value for a 2x2 pass/fail table (pure stdlib)."""
+    """Exact two-sided Fisher p-value for a 2x2 pass/fail table (pure stdlib, overflow-safe)."""
     total = total_a + total_b
     all_passed = passed_a + passed_b
-    denom = math.comb(total, total_a)
-    if denom == 0:
-        return 1.0
-
-    def prob(k: int) -> float:
-        return math.comb(all_passed, k) * math.comb(total - all_passed, total_a - k) / denom
-
-    observed = prob(passed_a)
     low = max(0, all_passed - total_b)
     high = min(total_a, all_passed)
+    if total >= 1000:
+        log_denom = _log_comb(total, total_a)
+
+        def prob(k: int) -> float:
+            return math.exp(
+                _log_comb(all_passed, k) + _log_comb(total - all_passed, total_a - k) - log_denom
+            )
+    else:
+        denom = math.comb(total, total_a)
+        if denom == 0:
+            return 1.0
+
+        def prob(k: int) -> float:
+            return math.comb(all_passed, k) * math.comb(total - all_passed, total_a - k) / denom
+
+    observed = prob(passed_a)
     # fsum: exactly rounded, so the same on every Python (3.12 changed what sum() does).
     p_value = math.fsum(p for k in range(low, high + 1) if (p := prob(k)) <= observed * (1 + 1e-12))
     return min(1.0, p_value)
@@ -136,11 +167,14 @@ def _change(before: dict[str, Any] | None, after: dict[str, Any] | None) -> str:
         ):
             return REGRESSED
         if (
-            rate_after < rate_before
+            rate_after <= rate_before
             and (after.get("silent") or 0) > 0
             and (before.get("silent") or 0) == 0
         ):
             return REGRESSED
+    elif (after.get("silent") or 0) > 0 and (before.get("silent") or 0) == 0:
+        # Equal pass rate, but failures turned silent where none were silent before.
+        return REGRESSED
 
     # The pass rate did not move beyond sampling noise. Consistency may still have changed
     # when runs are actually passing (consistently failing 0/N is not an improvement).

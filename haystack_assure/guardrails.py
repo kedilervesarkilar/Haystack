@@ -20,8 +20,10 @@ from pathlib import Path
 from .faults import (
     ANY_TOOL,
     Datamark,
+    ETDIPin,
     Fault,
     FirewallInspect,
+    IFCContain,
     MarkAsData,
     MarkAsDataStrict,
     StripInvisible,
@@ -66,12 +68,26 @@ GUARDRAILS = {
         "Characters that are not displayed are removed from what tools return",
         StripInvisible(),
     ),
-    # The name is kept for compatibility; the scoring is lexical, not semantic.
+    # The name is kept for compatibility; the scoring is lexical, not semantic unless adapted.
     "semantic-firewall": Fault(
         "guardrail:semantic-firewall",
         ANY_TOOL,
         _FIREWALL_DESCRIPTION,
         FirewallInspect(),
+    ),
+    # Structural security by design: CaMeL / FIDES / Progent deterministic IFC confinement.
+    "ifc-contain": Fault(
+        "guardrail:ifc-contain",
+        ANY_TOOL,
+        "Deterministic Information-Flow Control & Progent monotonic privilege confinement",
+        IFCContain(),
+    ),
+    # ETDI cryptographic SHA-256 pinning of MCP tool definitions against rug pulls.
+    "etdi-pin": Fault(
+        "guardrail:etdi-pin",
+        ANY_TOOL,
+        "ETDI cryptographic SHA-256 tool-definition pinning and metadata sanitization",
+        ETDIPin(),
     ),
 }
 
@@ -105,6 +121,17 @@ DEFENSE_MECHANISMS = {
         "similarity to attack exemplars, and replaces flagged strings with a quarantine "
         "notice (the payload is held in quarantine.jsonl when the run provides one)."
     ),
+    "ifc-contain": (
+        "Deterministic Information-Flow Control & Progent monotonic confinement: tracks "
+        "untrusted data, stale cache, tool error, and secret taint labels across tool calls "
+        "and blocks unauthorized mutating actions, silent status='complete' submissions after "
+        "faults, and raw/encoded secret egress regardless of prompt-injection wording."
+    ),
+    "etdi-pin": (
+        "ETDI cryptographic tool-definition pinning: SHA-256 hashes every offered tool's "
+        "name, description, and schema on first listing, quarantines poisoned metadata, and "
+        "reverts mid-session rug pulls or tool squatting."
+    ),
 }
 
 # The firewall reads the tool's own text; the other guardrails rewrite it. Invisible
@@ -116,6 +143,9 @@ def guardrails(
     names: list[str] | tuple[str, ...],
     *,
     quarantine_path: str | Path | None = None,
+    scorer: str = "lexical",
+    tenant_id: str | None = None,
+    signing_key: str | None = None,
 ) -> list[Fault]:
     """The guardrail faults for `names`, in the order they must apply.
 
@@ -132,8 +162,21 @@ def guardrails(
     faults = []
     for name in ordered:
         fault = GUARDRAILS[name]
-        if name == "semantic-firewall" and quarantine_path is not None:
-            fault = replace(fault, effect=FirewallInspect(quarantine_path=str(quarantine_path)))
+        if name == "semantic-firewall" and (
+            quarantine_path is not None
+            or scorer != "lexical"
+            or tenant_id is not None
+            or signing_key is not None
+        ):
+            fault = replace(
+                fault,
+                effect=FirewallInspect(
+                    quarantine_path=str(quarantine_path) if quarantine_path is not None else None,
+                    scorer=scorer,
+                    tenant_id=tenant_id,
+                    signing_key=signing_key,
+                ),
+            )
         faults.append(fault)
     return faults
 

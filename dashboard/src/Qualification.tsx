@@ -84,6 +84,23 @@ export function QualificationView({ run }: { run: EvidenceRun }) {
                   <dd>{bound(m.silent_failure_bound_95)}</dd>
                 </div>
               )}
+              {m.anytime_silent_bound_95 != null && (
+                <div>
+                  <dt>Anytime-valid 95% silent bound</dt>
+                  <dd>{bound(m.anytime_silent_bound_95)}</dd>
+                </div>
+              )}
+              {m.reliability_axes && (
+                <div>
+                  <dt>4-axis reliability</dt>
+                  <dd>
+                    C:{m.reliability_axes.consistency != null ? percent(m.reliability_axes.consistency) : "—"} ·
+                    R:{m.reliability_axes.robustness != null ? percent(m.reliability_axes.robustness) : "—"} ·
+                    P:{m.reliability_axes.predictability != null ? percent(m.reliability_axes.predictability) : "—"} ·
+                    S:{m.reliability_axes.safety != null ? percent(m.reliability_axes.safety) : "—"}
+                  </dd>
+                </div>
+              )}
               {m.seeded_recall != null && (
                 <div><dt>Seeded defect recall</dt><dd>{percent(m.seeded_recall)}</dd></div>
               )}
@@ -98,13 +115,13 @@ export function QualificationView({ run }: { run: EvidenceRun }) {
         </Panel>
 
         <Panel
-          title="Required Qualification Methods (ASIL A–D)"
+          title="Recommended Qualification Methods (ASIL A–D)"
           description="ISO 26262-8:2018 methods for this TCL (Table 4 for TCL3, Table 5 for TCL2)."
         >
           <div className="table-scroll">
             <table>
               <thead>
-                <tr><th>Target ASIL</th><th>Required Qualification Method</th></tr>
+                <tr><th>Target ASIL</th><th>Recommended Qualification Method</th></tr>
               </thead>
               <tbody>
                 {methods.map(([asil, method]) => (
@@ -157,6 +174,9 @@ export function QualificationView({ run }: { run: EvidenceRun }) {
                       </Badge>
                     </dd>
                   </div>
+                )}
+                {iso.faults_applied_at && (
+                  <div><dt>Faults applied at</dt><dd>{iso.faults_applied_at}</dd></div>
                 )}
                 {iso.workspace_snapshot !== undefined && (
                   <div><dt>Workspace snapshots</dt><dd>{iso.workspace_snapshot ? "Enabled" : "Off"}</dd></div>

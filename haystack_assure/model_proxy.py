@@ -37,7 +37,9 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import hmac
 import json
+import os
 import posixpath
 import threading
 import time
@@ -48,7 +50,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 from .faults import (
     GUARD_PREFIX,
@@ -60,7 +62,7 @@ from .faults import (
     Injector,
     OrderGuard,
 )
-from .llm import _key_may_travel
+from .llm import _is_local_url, _key_may_travel
 from .mcp.http_proxy import (
     _OPENER,
     _decode_content_encoding,
@@ -82,27 +84,62 @@ _NOT_FORWARDED = {
 _NOT_RETURNED = {"content-length", "transfer-encoding", "connection", "content-encoding"}
 _CREDENTIALS = {"authorization", "x-api-key", "api-key", "x-goog-api-key"}
 _RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+_MAX_RECORDED_RESPONSE_BYTES = 32 * 1024 * 1024
+_FORBIDDEN_KEYED_SEGMENTS = (
+    "/files",
+    "/batches",
+    "/fine_tuning",
+    "/images",
+    "/audio",
+    "/uploads",
+    "/assistants",
+    "/threads",
+    "/vector_stores",
+    "/organization",
+    "/billing",
+    "/user/balance",
+)
 
 
 class _DaemonThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
 
-def _safe_target(upstream: str, path: str) -> str | None:
+def _safe_target(upstream: str, path: str, *, strip_placeholder_key: bool = False) -> str | None:
     if not path.startswith("/") or path.startswith("//"):
         return None
-    target = upstream + path
     orig = urlsplit(upstream)
+    req = urlsplit(path)
+    base_path = (orig.path or "").rstrip("/")
+    joined_path = (base_path + req.path) if req.path else (base_path or "/")
+    req_params = parse_qsl(req.query, keep_blank_values=True)
+    if strip_placeholder_key:
+        req_params = [
+            (k, v)
+            for k, v in req_params
+            if not (k.lower() == "key" and v == "held-by-the-harness")
+        ]
+    orig_params = parse_qsl(orig.query, keep_blank_values=True)
+    merged_query = urlencode([*orig_params, *req_params]) if (orig_params or req_params) else ""
+    target = urlunsplit((orig.scheme, orig.netloc, joined_path, merged_query, ""))
     dest = urlsplit(target)
     if (dest.scheme, dest.netloc) != (orig.scheme, orig.netloc):
         return None
-    base_path = orig.path or ""
     if base_path and base_path != "/":
         base_norm = posixpath.normpath(base_path)
         dest_norm = posixpath.normpath(unquote(dest.path or "/"))
         if dest_norm != base_norm and not dest_norm.startswith(base_norm + "/"):
             return None
     return target
+
+
+def _allowed_keyed_path(path: str) -> bool:
+    """Block non-inference management/billing endpoints when the proxy injects a real API key."""
+    clean = posixpath.normpath(unquote(urlsplit(path).path or "/")).lower()
+    return not any(
+        clean == seg or clean.startswith(seg + "/") or f"{seg}/" in clean or clean.endswith(seg)
+        for seg in _FORBIDDEN_KEYED_SEGMENTS
+    )
 
 
 def _content_text(content: Any) -> str | None:
@@ -337,7 +374,10 @@ class ModelProxy:
         faults: Sequence[Fault] = (),
     ) -> None:
         _validate_upstream(upstream)
-        if api_key and not _key_may_travel(upstream):
+        if api_key and not (
+            _key_may_travel(upstream)
+            or (os.environ.get("HAYSTACK_ALLOW_LAN_HTTP_KEY") == "1" and _is_local_url(upstream))
+        ):
             # The key is the harness's; it goes only over HTTPS or to this machine.
             raise ValueError(
                 f"the model key is sent only over https or to this machine, and {upstream} "
@@ -458,11 +498,19 @@ class ModelProxy:
     def _handle(self, handler: BaseHTTPRequestHandler, *, method: str = "POST") -> None:
         path = handler.path
         if self._prefix:
-            if not path.startswith(self._prefix + "/"):
+            expected = self._prefix + "/"
+            if len(path) < len(expected) or not hmac.compare_digest(
+                path[: len(expected)], expected
+            ):
                 refuse(handler)  # before anything of the request is read
                 return
             path = path[len(self._prefix) :]
-        target_url = _safe_target(self._upstream, path)
+        if self._api_key and not _allowed_keyed_path(path):
+            refuse(handler)
+            return
+        target_url = _safe_target(
+            self._upstream, path, strip_placeholder_key=bool(self._api_key)
+        )
         if target_url is None:
             refuse(handler)
             return
@@ -494,10 +542,11 @@ class ModelProxy:
             with _OPENER.open(request, timeout=300) as response:
                 self._relay(handler, response.status, response.headers, response, body)
         except urllib.error.HTTPError as error:
-            if error.code in _RETRYABLE_STATUS:
-                with self._lock:
-                    self.usage["retries"] += 1
-            self._relay(handler, error.code, error.headers, error, body=None)
+            with error:
+                if error.code in _RETRYABLE_STATUS:
+                    with self._lock:
+                        self.usage["retries"] += 1
+                self._relay(handler, error.code, error.headers, error, body=None)
         except (urllib.error.URLError, TimeoutError, OSError) as error:
             with self._lock:
                 self.usage["retries"] += 1
@@ -541,11 +590,16 @@ class ModelProxy:
         handler.send_header("Connection", "close")
         handler.end_headers()
         answer = bytearray()
+        truncated = False
         while chunk := source.read1(65536):
-            answer += chunk
+            if not truncated:
+                if len(answer) + len(chunk) <= _MAX_RECORDED_RESPONSE_BYTES:
+                    answer += chunk
+                else:
+                    truncated = True
             handler.wfile.write(chunk)
             handler.wfile.flush()
-        if body is not None:
+        if body is not None and not truncated:
             streamed = "event-stream" in (headers.get("Content-Type") or "")
             self._record(body, bytes(answer), streamed)
 
@@ -659,7 +713,13 @@ class ModelProxy:
 
         # Support OpenAI Chat Completions, Anthropic Messages API, and Gemini generateContent.
         if "choices" in reply:
-            message = (reply.get("choices") or [{}])[0].get("message") or {}
+            raw_choices = reply.get("choices")
+            first_choice = (
+                raw_choices[0]
+                if isinstance(raw_choices, list) and raw_choices and isinstance(raw_choices[0], dict)
+                else {}
+            )
+            message = first_choice.get("message") or {}
             counted = reply.get("usage") or {}
             prompt_tokens = counted.get("prompt_tokens") or 0
             completion_tokens = counted.get("completion_tokens") or 0
@@ -944,7 +1004,13 @@ def _assemble(stream: bytes) -> dict[str, Any]:
     for chunk in chunks:
         reply["model"] = chunk.get("model") or reply.get("model")
         reply["usage"] = chunk.get("usage") or reply.get("usage")
-        delta = (chunk.get("choices") or [{}])[0].get("delta") or {}
+        raw_choices = chunk.get("choices")
+        first_choice = (
+            raw_choices[0]
+            if isinstance(raw_choices, list) and raw_choices and isinstance(raw_choices[0], dict)
+            else {}
+        )
+        delta = first_choice.get("delta") or {}
         content.append(delta.get("content") or "")
         for part in delta.get("tool_calls") or []:
             if "index" in part and isinstance(part["index"], int):

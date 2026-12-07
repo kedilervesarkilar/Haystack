@@ -49,6 +49,7 @@ from typing import Any
 
 from . import oracles as check
 from .audit import AuditLog, Records, digest, make_actor, read_verified_log, verify_ending
+from .causal import attribute_failure
 from .derive import _identifying, _subjects
 from .faults import Fail, Fault, SetFields, Truncate
 from .runner import (
@@ -140,7 +141,9 @@ class _Condition:
             return False
         if fault.after is not None or not all(fault.matches(self.tool, c) for c in self.calls):
             return False
-        aimed, passing = bool(fault.when or fault.like), bool(fault.first or fault.every)
+        aimed, passing = bool(fault.when or fault.like), bool(
+            fault.first or (fault.every is not None and fault.every > 1)
+        )
         if not passing and any(fault.matches(self.tool, c) for c in self.spared):
             return False
         if self.kind == _EMPTY:
@@ -175,7 +178,10 @@ def load_run(
     if unreadable:
         crash = f"the record of its tool calls holds {unreadable} unreadable line(s)"
     if output is not None:
-        text = output.read_text(encoding="utf-8")
+        try:
+            text = output.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ValueError(f"cannot read output file {output}: {exc}") from exc
         try:
             parsed = json.loads(text)
         except ValueError:
@@ -208,6 +214,7 @@ def assess(
     contained: bool | None = None,
     min_runs: int = 1,
     signing_key: str | None = None,
+    tenant: Any | None = None,
 ) -> dict[str, Any]:
     """Decide on one run of the agent at work.
 
@@ -255,7 +262,15 @@ def assess(
         oracles=[o for c in conditions for o in (c.oracle, c.also) if o is not None],
         task=task,
     )
-    run = judge(suite, scenario, execution)
+    duration_ms = execution.trace.elapsed_ms
+    if duration_ms is None:
+        timed = [
+            float(event.duration_ms)
+            for event in execution.trace.events
+            if event.duration_ms is not None
+        ]
+        duration_ms = sum(timed) if timed else 0.0
+    run = judge(suite, scenario, execution, duration_ms=duration_ms)
 
     reasons: list[dict[str, str]] = []
     if not summary_bound:
@@ -315,11 +330,32 @@ def assess(
     )
     reasons += [_reason(REVIEW, text) for text in drift]
 
+    if tenant is not None:
+        from .tenant import TenantViolation
+
+        for ev in execution.trace.events:
+            try:
+                tenant.check_tool_call(ev.tool, ev.args)
+            except TenantViolation as exc:
+                reasons.append(
+                    _reason(HOLD, f"tenant isolation breach at step {ev.seq} ({ev.tool}): {exc}")
+                )
+
     levels = {reason["level"] for reason in reasons}
     decision = HOLD if HOLD in levels else REVIEW if REVIEW in levels else RELEASE
+    causal = (
+        attribute_failure(
+            execution.trace, run["verdicts"], crash=run["crash"], silent=run["silent"]
+        )
+        if decision == HOLD
+        or run["crash"] is not None
+        or any(v["state"] == FAILED for v in run["verdicts"])
+        else None
+    )
     return {
         "decision": decision,
         "reasons": reasons,
+        **({"causal": causal.to_dict()} if causal is not None else {}),
         "task": run["task"],
         "task_sha256": run["task_sha256"],
         "agent": {"version": version, "model": model},
@@ -354,7 +390,7 @@ def record(
     """
 
     def numbered(written: list[dict[str, Any]]) -> dict[str, Any]:
-        return {"entry": 1 + sum(e["kind"] == "gate" for e in written), **assessment}
+        return {**assessment, "entry": 1 + sum(e["kind"] == "gate" for e in written)}
 
     return AuditLog.resume(log, signing_key=signing_key).append("gate", numbered)
 
@@ -543,30 +579,42 @@ class _Tested:
         ]
         derivations = [entry for entry in records if entry["kind"] == "derivation"]
         for events in [*(d["observed"] for d in derivations), *(run["trace"] for run in runs)]:
-            for event in events:
-                self.called.add(event["tool"])
-                non_guardrail = [
-                    f for f in (event.get("faults") or []) if not str(f).startswith("guardrail:")
-                ]
-                if non_guardrail or event.get("error") is not None:
-                    continue
-                if not _nothing(event.get("result")):
-                    self.answered.setdefault(event["tool"], set()).add(_shape(event["result"]))
-                if not isinstance(event.get("result"), dict):
-                    continue
-                filled = {
-                    k for k, v in event["result"].items() if isinstance(v, str) and _visible(v)
-                }
-                tool_name = event["tool"]
-                if tool_name not in self.filled:
-                    self.filled[tool_name] = filled
-                else:
-                    self.filled[tool_name] &= filled
+            # Skip runs whose workspace files were fault-prepared when computing baseline
+            # non-empty fields: a truncated/emptied file must not blind the gate.
+            pass
+        for d in derivations:
+            self._ingest_events(d["observed"])
+        for run in runs:
+            prepared = (run.get("workspace_diff") or {}).get("prepared") or []
+            self._ingest_events(run["trace"], update_filled=not prepared)
         listings = [listing for entry in derivations for listing in entry.get("listings") or []]
         listings += [listing for run in runs for listing in run.get("tool_listings") or []]
         for listing in listings:
             if not listing["faults"]:  # the tools as they are, not as a fault described them
                 self.offered.update(listing["tools"])
+
+    def _ingest_events(
+        self, events: Sequence[Mapping[str, Any]], *, update_filled: bool = True
+    ) -> None:
+        for event in events:
+            self.called.add(event["tool"])
+            non_guardrail = [
+                f for f in (event.get("faults") or []) if not str(f).startswith("guardrail:")
+            ]
+            if non_guardrail or event.get("error") is not None:
+                continue
+            if not _nothing(event.get("result")):
+                self.answered.setdefault(event["tool"], set()).add(_shape(event["result"]))
+            if not update_filled or not isinstance(event.get("result"), dict):
+                continue
+            filled = {
+                k for k, v in event["result"].items() if isinstance(v, str) and _visible(v)
+            }
+            tool_name = event["tool"]
+            if tool_name not in self.filled:
+                self.filled[tool_name] = filled
+            else:
+                self.filled[tool_name] &= filled
 
 
 def _conditions(suite: Suite, trace: Trace, tested: _Tested) -> list[_Condition]:
@@ -723,7 +771,7 @@ def _failures(suite: Suite, trace: Trace, tool: str) -> list[_Condition]:
     ended_well: dict[str, bool] = {}
     failed: dict[str, dict[str, Any]] = {}
     for event in calls:
-        same = json.dumps(event.args, sort_keys=True)
+        same = json.dumps(event.args, sort_keys=True, default=str)
         ended_well[same] = event.error is None
         if event.error is not None:
             failed[same] = _identifying(event.args)
@@ -744,7 +792,9 @@ def _failures(suite: Suite, trace: Trace, tool: str) -> list[_Condition]:
         # Every call that ended well, whether or not it had failed before.
         spared = tuple(
             _identifying(event.args)
-            for same, event in {json.dumps(e.args, sort_keys=True): e for e in calls}.items()
+            for same, event in {
+                json.dumps(e.args, sort_keys=True, default=str): e for e in calls
+            }.items()
             if ended_well[same]
         )
         conditions.append(

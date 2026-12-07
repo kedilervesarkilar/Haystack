@@ -876,9 +876,19 @@ def _failing_run(run: dict[str, Any] | None) -> str:
     if not run:
         return ""
     crash = f"<p class='warning'>{escape(run['crash'])}</p>" if run["crash"] else ""
+    causal = run.get("causal")
+    causal_html = ""
+    if isinstance(causal, dict) and causal.get("reviewer_summary"):
+        kind = escape(str(causal.get("root_cause_kind") or "failure"))
+        step = causal.get("root_step")
+        step_note = f" (step {step})" if step is not None else ""
+        causal_html = (
+            f"<p class='meta'><strong>Root cause [{kind}{step_note}]:</strong> "
+            f"{escape(str(causal['reviewer_summary']))}</p>"
+        )
     output = json.dumps(run["output"], indent=2, ensure_ascii=False, default=str)
     ws_block = _workspace_diff_block(run.get("workspace_diff"))
-    return f"""<details>
+    return f"""{causal_html}<details>
 <summary>Trace and output of failing run {escape(run["run_id"])}</summary>
 {crash}<pre>{escape(_trace(run["trace"]))}</pre>
 <pre>{escape(output)}</pre>

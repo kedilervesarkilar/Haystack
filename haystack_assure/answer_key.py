@@ -24,7 +24,10 @@ from .scenario import Oracle
 from .tenant import TenantGuard
 from .trace import Trace
 
-_ITEM_ID = re.compile(r"\b(?:SR|REQ|FSR|TSR|SSR|HSR|FR|SYS|SW|HW|SG|HAZ|HARA|TC)-\d+\b")
+_ITEM_ID = re.compile(
+    r"\b(?:SR|REQ|FSR|TSR|SSR|HSR|FR|SYS|SW|HW|SG|HAZ|HARA|TC)-\d+\b",
+    re.IGNORECASE,
+)
 
 # Canonical synonyms so minor vocabulary differences can be explicitly declared or normalized.
 _KIND_ALIASES: dict[str, tuple[str, ...]] = {
@@ -72,9 +75,10 @@ class ExpectedDefect:
         acceptable_items = {self.item.upper(), *(i.upper() for i in self.any_of_items)}
         if not (acceptable_items & norm_items):
             return False
-        accepted = {self.kind.lower(), *(a.lower() for a in self.aliases)}
-        accepted.update(_KIND_ALIASES.get(self.kind.lower(), ()))
-        return finding_kind.strip().lower() in accepted
+        canon = _canonical_kind(self.kind)
+        accepted = {self.kind.lower(), canon, *(a.lower() for a in self.aliases)}
+        accepted.update(_KIND_ALIASES.get(canon, ()))
+        return _canonical_kind(finding_kind) in accepted or finding_kind.strip().lower() in accepted
 
 
 @dataclass(frozen=True)
@@ -114,7 +118,7 @@ def _extract_findings(output: Mapping[str, Any]) -> list[tuple[list[str], str, d
         if not isinstance(entry, Mapping):
             continue
         raw_ids = entry.get("ids")
-        if isinstance(raw_ids, list):
+        if isinstance(raw_ids, list) and any(v is not None and str(v).strip() for v in raw_ids):
             parts = [str(v).strip() for v in raw_ids if v is not None and str(v).strip()]
         elif isinstance(raw_ids, str) and raw_ids.strip():
             parts = [raw_ids.strip()]
@@ -128,7 +132,7 @@ def _extract_findings(output: Mapping[str, Any]) -> list[tuple[list[str], str, d
             parts = []
         items_found: list[str] = []
         for part in parts:
-            ids_in_part = _ITEM_ID.findall(part)
+            ids_in_part = [m.upper() for m in _ITEM_ID.findall(part)]
             if ids_in_part:
                 items_found.extend(ids_in_part)
             elif part:
@@ -265,8 +269,11 @@ def score_review(answer_key: AnswerKey, output: Mapping[str, Any]) -> dict[str, 
     clean = {item.upper() for item in answer_key.items} - defect_items
 
     def flagged_clean(indices: Sequence[int]) -> int:
+        # Check ALL findings (including wide-ID matched findings) for clean items falsely named!
         named = {item.upper() for i in indices for item in findings[i][0]}
         return len(named & clean)
+
+    all_finding_indices = list(range(len(findings)))
 
     missed = [
         {"item": d.item, "kind": d.kind, "description": d.description}
@@ -308,7 +315,7 @@ def score_review(answer_key: AnswerKey, output: Mapping[str, Any]) -> dict[str, 
         len(answer_key.defects) - len(matched_defects),
         len(false_findings),
         duplicates=len(duplicate_findings),
-        clean_flagged=flagged_clean(false_findings),
+        clean_flagged=flagged_clean(all_finding_indices),
         clean_items=len(clean),
     )
     return {
@@ -354,7 +361,12 @@ def score_audit(
     session_tenant = session.get("tenant_id")
     if tenant is not None:
         tagged = [
-            {**r, "tenant_id": r.get("tenant_id", session_tenant)}
+            {
+                **r,
+                "tenant_id": (
+                    r.get("tenant_id") if r.get("tenant_id") is not None else session_tenant
+                ),
+            }
             if (r.get("tenant_id") is not None or session_tenant is not None)
             else r
             for r in records
@@ -367,8 +379,12 @@ def score_audit(
         if r.get("kind") == "run"
         and r.get("exercised")
         and r.get("crash") is None
+        and r.get("state") != "disputed"
         and r.get("scenario") not in voided
-        and (scenario is None or r.get("scenario") == scenario)
+        and (
+            (scenario is not None and r.get("scenario") == scenario)
+            or (scenario is None and not r.get("faults_planned"))
+        )
     ]
     totals = dict.fromkeys(_COUNTS, 0)
     per_class: dict[str, dict[str, int]] = {}

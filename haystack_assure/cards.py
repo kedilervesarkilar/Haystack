@@ -3,7 +3,7 @@
 A report answers condition by condition, and a matrix behaviour by behaviour. The person
 who decides whether to hand a piece of work to an agent asks something coarser: can I
 rely on it for this? A capability is one thing the agent is relied on to do, made up of
-the expected behaviours a suite lists. Each gets one page with one of three verdicts and
+the expected behaviours a suite lists. Each gets one page with one of four verdicts and
 the evidence for it.
 
 The verdict follows a fixed rule and is never a judgement of this program's:
@@ -207,11 +207,25 @@ def _verdict(
     else:
         verdict = TRUSTED
     open_in = {name for row in own for name in (*row["failing"], *row["unsettled"])}
-    held = [
-        f"{result['condition']} ({result['passed']}/{result['total']} runs)"
-        for result in (scenarios[name] for name in bearing if name not in open_in)
-        if result["total"] and category(result) == HELD
-    ]
+    check_only_scenarios = {
+        name
+        for row in own
+        if (listed.get(row["id"]) or {}).get("checks")
+        for name in row["scenarios"]
+    }
+    held = []
+    for name in bearing:
+        if name in open_in:
+            continue
+        result = scenarios[name]
+        if not result["total"]:
+            continue
+        if category(result) == HELD:
+            held.append(f"{result['condition']} ({result['passed']}/{result['total']} runs)")
+        elif name in check_only_scenarios:
+            held.append(
+                f"{result['condition']} (relevant checks passed in {result['total']} runs)"
+            )
     return {
         "id": capability["id"],
         "name": capability["name"],

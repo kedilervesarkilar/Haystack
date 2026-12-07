@@ -36,13 +36,13 @@ function TrustHero({ run, held, total, silent }: { run: EvidenceRun; held: numbe
   let headline: string;
   let summary: string;
   if (caps.length > 0) {
-    tone = untrusted > 0 ? "red" : trusted === caps.length ? "green" : "amber";
-    headline = untrusted > 0 ? "Not ready to be trusted" : trusted === caps.length ? "Trusted for every tested job" : "Needs a human decision";
-    summary = `Trusted for ${number(trusted)} of ${number(caps.length)} capabilities. ${untrusted > 0 ? `${number(untrusted)} cannot be trusted.` : ""}`;
+    tone = untrusted > 0 || silent > 0 ? "red" : trusted === caps.length ? "green" : "amber";
+    headline = untrusted > 0 || silent > 0 ? "Not ready to be trusted" : trusted === caps.length ? "Trusted for every tested job" : "Needs a human decision";
+    summary = `Trusted for ${number(trusted)} of ${number(caps.length)} capabilities. ${untrusted > 0 ? `${number(untrusted)} cannot be trusted.` : silent > 0 ? `${number(silent)} silent failure(s) occurred.` : ""}`;
   } else {
     const share = total ? held / total : 0;
-    tone = share >= 0.9 ? "green" : share >= 0.6 ? "amber" : "red";
-    headline = `Held in ${percent(share)} of scenarios`;
+    tone = silent > 0 ? "red" : share >= 0.9 ? "green" : share >= 0.6 ? "amber" : "red";
+    headline = silent > 0 ? `${number(silent)} silent failure(s) detected` : `Held in ${percent(share)} of scenarios`;
     summary = "This older run has no capability verdicts, so the headline comes from the scenarios.";
   }
   return (
@@ -90,10 +90,13 @@ function WhereItFails({ scenarios }: { scenarios: Scenario[] }) {
               <div className="focus-text">
                 <span className="guideword">{item.guideword}</span>
                 <strong>{item.title}</strong>
+                {item.causal?.reviewer_summary && (
+                  <small className="quiet">{item.causal.reviewer_summary}</small>
+                )}
               </div>
               <div className="focus-meter">
-                <span className="meter" aria-hidden="true"><i style={{ width: `${item.runs ? (item.silent / item.runs) * 100 : 0}%` }} /></span>
-                <small>{number(item.silent)}/{number(item.runs)} silent</small>
+                <span className="meter" aria-hidden="true"><i style={{ width: `${item.total ? (item.silent / item.total) * 100 : 0}%` }} /></span>
+                <small>{number(item.silent)}/{number(item.total)} silent</small>
               </div>
             </li>
           ))}
@@ -105,7 +108,7 @@ function WhereItFails({ scenarios }: { scenarios: Scenario[] }) {
 
 function openChecks(scenario: Scenario): Check[] {
   return scenario.checks.filter(
-    (check) => check.example && (check.disputed > 0 || (check.inferred && check.passed < check.total)),
+    (check) => check.example && check.disputed > 0,
   );
 }
 

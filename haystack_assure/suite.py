@@ -78,7 +78,8 @@ class Suite:
                 raise ValueError(f"fault_rates must be >= 1, got {rate!r}")
 
     def oracles_for(self, scenario: Scenario) -> list[Oracle]:
-        grounding = [supported_statements()] if self.examiners else []
+        ignored = (self.mandate.final,) if self.mandate.final else ()
+        grounding = [supported_statements(ignore_tools=ignored)] if self.examiners else []
         return [*self.mandate.oracles(), *self.invariants, *grounding, *scenario.oracles]
 
     def definition(self) -> dict[str, Any]:

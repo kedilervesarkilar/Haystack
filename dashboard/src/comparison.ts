@@ -104,9 +104,11 @@ export function change(before: Tally | undefined, after: Tally | undefined): Cha
     if (rateBefore === 1 && rateAfter === 0 && before.total >= 2 && after.total >= 2) {
       return REGRESSED;
     }
-    if (rateAfter < rateBefore && (after.silent ?? 0) > 0 && (before.silent ?? 0) === 0) {
+    if (rateAfter <= rateBefore && (after.silent ?? 0) > 0 && (before.silent ?? 0) === 0) {
       return REGRESSED;
     }
+  } else if ((after.silent ?? 0) > 0 && (before.silent ?? 0) === 0) {
+    return REGRESSED;
   }
   if (before.passed > 0 && after.passed > 0) {
     if (outcomes(before) === 1 && outcomes(after) > 1) return NOW_INCONSISTENT;

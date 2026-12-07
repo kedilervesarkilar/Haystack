@@ -22,24 +22,38 @@ from typing import Any
 
 from .faults import ToolError
 
-_TENANT_ARG_KEYS = (
-    "tenant_id",
-    "tenant",
-    "org_id",
-    "organization_id",
-    "namespace",
-    "customer_id",
+_TENANT_ARG_KEYS = frozenset(
+    {
+        "tenant_id",
+        "tenant",
+        "org_id",
+        "organization_id",
+        "namespace",
+        "customer_id",
+        "account_id",
+        "workspace_id",
+        "project_id",
+    }
 )
-_PATH_ARG_KEYS = (
-    "path",
-    "file",
-    "file_path",
-    "filepath",
-    "filename",
-    "target_path",
-    "dir",
-    "directory",
-    "log",
+_PATH_ARG_KEYS = frozenset(
+    {
+        "path",
+        "paths",
+        "file",
+        "files",
+        "file_path",
+        "filepath",
+        "filename",
+        "target_path",
+        "output_path",
+        "dest",
+        "src",
+        "dir",
+        "directory",
+        "folder",
+        "uri",
+        "log",
+    }
 )
 _WIN_DRIVE = re.compile(r"^[A-Za-z]:")
 
@@ -131,11 +145,16 @@ class TenantGuard:
     def _walk_args(self, tool: str, obj: Any) -> None:
         if isinstance(obj, Mapping):
             for key, value in obj.items():
-                if key in _TENANT_ARG_KEYS and value is not None:
+                key_low = str(key).lower()
+                if key_low in _TENANT_ARG_KEYS and value is not None:
                     self.check_tenant(str(value).strip(), operation=f"call {tool}")
-                if self.context.path_prefix is not None and key in _PATH_ARG_KEYS:
+                if self.context.path_prefix is not None and key_low in _PATH_ARG_KEYS:
                     if isinstance(value, str) and value.strip():
                         self._check_path(tool, value)
+                    elif isinstance(value, (list, tuple)):
+                        for item in value:
+                            if isinstance(item, str) and item.strip():
+                                self._check_path(tool, item)
                 if isinstance(value, (Mapping, list, tuple)):
                     self._walk_args(tool, value)
         elif isinstance(obj, (list, tuple)):

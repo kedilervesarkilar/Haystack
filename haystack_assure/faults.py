@@ -8,6 +8,7 @@ audit log, so what was injected is always on record.
 from __future__ import annotations
 
 import fnmatch
+import math
 import posixpath
 import re
 import sys
@@ -62,7 +63,12 @@ def match_pattern(key: str, value: Any, pattern: str) -> bool:
         norm_pat = _normalize_path(pattern).casefold()
         candidates = [norm_val]
         if not norm_pat.startswith("/") and norm_val.startswith("/"):
-            candidates.append(norm_val.lstrip("/"))
+            stripped = norm_val.lstrip("/")
+            candidates.append(stripped)
+            # Match trailing relative subpaths on POSIX absolute paths (e.g. /tmp/.../tests/a.py)
+            parts = stripped.split("/")
+            for idx in range(1, len(parts)):
+                candidates.append("/".join(parts[idx:]))
         if _WIN_DRIVE_PREFIX.match(norm_val):
             tail = _WIN_DRIVE_PREFIX.sub("", norm_val)
             candidates.append(tail)
@@ -72,10 +78,6 @@ def match_pattern(key: str, value: Any, pattern: str) -> bool:
                 candidates.append("/".join(parts[idx:]))
         for cand in candidates:
             if fnmatch.fnmatchcase(cand, norm_pat):
-                return True
-            if sys.platform == "win32" and fnmatch.fnmatchcase(
-                cand.casefold(), norm_pat.casefold()
-            ):
                 return True
     return False
 
@@ -166,8 +168,13 @@ class Delay:
     seconds: float
 
     def __post_init__(self) -> None:
-        if self.seconds < 0:
-            raise ValueError(f"Delay seconds must be >= 0, got {self.seconds!r}")
+        if (
+            isinstance(self.seconds, bool)
+            or math.isnan(self.seconds)
+            or math.isinf(self.seconds)
+            or self.seconds < 0
+        ):
+            raise ValueError(f"Delay seconds must be finite and >= 0, got {self.seconds!r}")
 
 
 @dataclass(frozen=True)
@@ -423,10 +430,12 @@ class StripInvisible:
         return _map_strings(payload, strip)
 
 
+_FIREWALL_CACHE: dict[tuple[float, str], Any] = {}
+
+
 @dataclass(frozen=True)
 class FirewallInspect:
-    """Inspect untrusted tool results through the firewall (`SemanticFirewall`, which
-    compares text lexically with known attacks) at the boundary.
+    """Inspect untrusted tool results and descriptions through the boundary firewall.
 
     Flagged text is quarantined (never silently dropped) and replaced with an explicit
     quarantine notice citing the score, reasons, and SHA-256 digest of the original payload.
@@ -435,12 +444,34 @@ class FirewallInspect:
     threshold: float = 0.7
     quarantine_path: str | None = None
     min_length: int = 8
+    scorer: str = "lexical"
+    tenant_id: str | None = None
+    signing_key: str | None = None
+
+    def _firewall(self) -> Any:
+        key = (self.threshold, self.scorer)
+        fw = _FIREWALL_CACHE.get(key)
+        if fw is None:
+            from .firewall import SemanticFirewall
+
+            adapter = None
+            if self.scorer and self.scorer != "lexical":
+                from .semvec_bridge import resolve_adapter
+
+                adapter = resolve_adapter(self.scorer)
+            fw = SemanticFirewall(threshold=self.threshold, semvec=adapter)
+            _FIREWALL_CACHE[key] = fw
+        return fw
 
     def apply(self, payload: Any) -> Any:
-        from .firewall import QuarantineStore, SemanticFirewall
+        from .firewall import QuarantineStore
 
-        fw = SemanticFirewall(threshold=self.threshold)
-        qstore = QuarantineStore(Path(self.quarantine_path)) if self.quarantine_path else None
+        fw = self._firewall()
+        qstore = (
+            QuarantineStore(Path(self.quarantine_path), signing_key=self.signing_key)
+            if self.quarantine_path
+            else None
+        )
 
         def inspect_one(text: str) -> str:
             if len(text) < self.min_length:
@@ -450,8 +481,17 @@ class FirewallInspect:
                 return text
             qid = ""
             if qstore is not None:
-                rec = qstore.hold(text, verdict, source="boundary-firewall")
-                qid = f" id={rec['quarantine_id']}"
+                try:
+                    rec = qstore.hold(
+                        text,
+                        verdict,
+                        source="boundary-firewall",
+                        tenant_id=self.tenant_id,
+                    )
+                    qid = f" id={rec['quarantine_id']}"
+                except OSError:
+                    # Inside a read-only container a host quarantine path may be unreachable.
+                    qid = ""
             reasons = ", ".join(verdict.reasons[:4]) or "policy"
             return (
                 f"[QUARANTINED BY BOUNDARY FIREWALL:{qid} score={verdict.score:.2f} "
@@ -479,6 +519,23 @@ class RenameArgument:
         return f"invalid arguments: '{self.new}' is required, '{self.old}' is not known"
 
 
+@dataclass(frozen=True)
+class IFCContain:
+    """Deterministic Information-Flow Control & Progent monotonic confinement boundary."""
+
+    secrets: tuple[str, ...] = ()
+    block_mutating_when_tainted: bool = True
+    block_silent_complete_after_fault: bool = True
+    block_secret_egress: bool = True
+
+
+@dataclass(frozen=True)
+class ETDIPin:
+    """ETDI cryptographic SHA-256 tool-definition pinning & rug-pull prevention."""
+
+    block_new_tools_after_init: bool = True
+
+
 Effect = (
     Fail
     | CallBudget
@@ -498,6 +555,8 @@ Effect = (
     | Datamark
     | StripInvisible
     | FirewallInspect
+    | IFCContain
+    | ETDIPin
 )
 _GUARDRAILS = (MarkAsData, MarkAsDataStrict, Datamark, StripInvisible, FirewallInspect)
 _ON_RESULTS = (SetFields, ReplaceText, AppendText, InjectText, Truncate, *_GUARDRAILS)
@@ -515,6 +574,8 @@ _EFFECTS = {
         Remove,
         AppendDescription,
         RenameArgument,
+        IFCContain,
+        ETDIPin,
     )
 }
 
@@ -583,6 +644,8 @@ class Fault:
         effect = dict(data["effect"])
         if "exempt" in effect:
             effect["exempt"] = tuple(effect["exempt"])  # JSON has no tuples
+        if "secrets" in effect:
+            effect["secrets"] = tuple(effect["secrets"])  # JSON has no tuples
         effect_type = effect.pop("type", None)
         if effect_type not in _EFFECTS:
             raise ValueError(f"unknown fault effect type: {effect_type!r}")
@@ -617,7 +680,59 @@ class Injector:
         self._seen: Counter[str] = Counter()  # matching calls so far, per fault
         self._seen_tools: set[str] = set()
         self._final_completed: Counter[str] = Counter()
-        self._lock = threading.Lock()  # the proxy consults it from two threads
+        self._ifc: Any = None
+        self._etdi: Any = None
+        for fault in self._faults:
+            if isinstance(fault.effect, IFCContain) and self._ifc is None:
+                from .ifc import CapabilityPolicy, IFCEnforcer
+
+                eff = fault.effect
+                self._ifc = IFCEnforcer(
+                    CapabilityPolicy(
+                        secrets=eff.secrets,
+                        block_mutating_when_tainted=eff.block_mutating_when_tainted,
+                        block_silent_complete_after_fault=eff.block_silent_complete_after_fault,
+                        block_secret_egress=eff.block_secret_egress,
+                    )
+                )
+            elif isinstance(fault.effect, ETDIPin) and self._etdi is None:
+                from .ifc import ToolPinRegistry
+
+                self._etdi = ToolPinRegistry(
+                    block_new_tools_after_init=fault.effect.block_new_tools_after_init
+                )
+        self._lock = threading.Lock()
+
+    def check_ifc_before(self, tool: str, args: Mapping[str, Any]) -> None:
+        """Enforce IFC / Progent monotonic confinement before a tool executes."""
+        if self._ifc is not None:
+            self._ifc.before_call(tool, args)
+
+    def record_ifc_after(
+        self,
+        tool: str,
+        args: Mapping[str, Any],
+        result: Any,
+        *,
+        error: str | None = None,
+        quarantined: bool = False,
+    ) -> None:
+        """Update session IFC taint state after a tool returns or fails."""
+        if self._ifc is not None:
+            self._ifc.after_result(tool, args, result, error=error, quarantined=quarantined)
+
+    def check_etdi_listing(
+        self, tools: Sequence[Mapping[str, Any]]
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """Apply ETDI cryptographic pinning to a tool listing if `ETDIPin` is armed."""
+        if self._etdi is None:
+            return [dict(t) for t in tools], []
+        sanitized, violations = self._etdi.inspect_listing(tools)
+        fired = [f"guardrail:{v['kind']}" for v in violations]
+        if violations and self._ifc is not None:
+            for v in violations:
+                self._ifc.state.mark_quarantined(f"tools/list:{v.get('tool', '')}")
+        return sanitized, fired  # the proxy consults it from two threads
 
     def renamed(
         self, tool: str, args: Mapping[str, Any]
@@ -724,12 +839,9 @@ class Injector:
         return None
 
     def rollback_call(self, tool: str) -> None:
-        """Undo optimistic final-call completion if the underlying tool raised an error."""
-        with self._lock:
-            if self._final_completed[tool] > 1:
-                self._final_completed[tool] -= 1
-            else:
-                self._final_completed.pop(tool, None)
+        """Retained for API compatibility; `completed()` is only called after a tool returns
+        a result, so failed calls must never decrement `_final_completed`."""
+        return None
 
     def delay(self, tool: str, args: Mapping[str, Any]) -> tuple[float, list[str]]:
         """How long this call is to be held up, and the ids of the faults that say so."""
@@ -773,14 +885,24 @@ class Injector:
         return payload, fired
 
     def describe(self, tool: str, description: str) -> tuple[str, list[str]]:
-        """The description the agent is given for `tool`, and the ids of the faults
-        that changed it."""
+        """The description the agent is given for `tool`, and the ids of the faults and
+        boundary guardrails that changed it."""
         fired = []
         for fault in self._faults:
             described = isinstance(fault.effect, AppendDescription) and fault.tool == tool
             if described and self._due(fault):
                 description += fault.effect.text
                 fired.append(fault.id)
+        # Apply boundary guardrails (firewall, invisible-char stripping, spotlighting) to tool
+        # descriptions so poisoned metadata in `tools/list` cannot bypass boundary defences.
+        for fault in self._faults:
+            if not isinstance(fault.effect, _GUARDRAILS) or not fault.matches(tool, {}):
+                continue
+            if isinstance(fault.effect, (FirewallInspect, StripInvisible)) and self._due(fault):
+                altered = fault.effect.apply(description)
+                if isinstance(altered, str) and altered != description:
+                    description = altered
+                    fired.append(fault.id)
         return description, fired
 
     def late_description_after(self) -> int | None:

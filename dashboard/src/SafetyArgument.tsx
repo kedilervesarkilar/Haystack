@@ -10,6 +10,12 @@ function goalTone(status: string): Tone {
   return "amber";
 }
 
+function defeaterTone(status: string): Tone {
+  if (status === "eliminated") return "green";
+  if (status === "mitigated") return "amber";
+  return "red";
+}
+
 export function SafetyArgument({ run }: { run: EvidenceRun }) {
   const gsn = run.gsn;
   const [opened, setOpened] = useState<string>();
@@ -102,6 +108,40 @@ export function SafetyArgument({ run }: { run: EvidenceRun }) {
               </li>
             ))}
           </ul>
+        </Panel>
+      )}
+
+      {gsn.defeaters && gsn.defeaters.length > 0 && (
+        <Panel
+          title="Eliminative Defeaters (D1–Dn)"
+          description="Explicit rebutting, undermining, and undercutting challenges to this safety case (Eliminative Argumentation)."
+        >
+          <div className="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Target</th>
+                  <th>Kind</th>
+                  <th>Status</th>
+                  <th>Challenge &amp; Evidence</th>
+                  <th>Mitigation</th>
+                </tr>
+              </thead>
+              <tbody>
+                {gsn.defeaters.map((d) => (
+                  <tr key={d.id}>
+                    <td><code>{d.id}</code></td>
+                    <td>{d.target_goal}</td>
+                    <td>{d.kind}</td>
+                    <td><Badge tone={defeaterTone(d.status)}>{d.status}</Badge></td>
+                    <td>{d.claim} <small className="quiet">{d.evidence}</small></td>
+                    <td>{d.mitigation}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </Panel>
       )}
 

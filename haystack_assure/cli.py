@@ -66,6 +66,7 @@ from .runner import (
 )
 from .suite import Suite
 from .targets import TargetUnavailable
+from .tenant import TenantGuard
 
 _REPORTED = (*comparison.WORSE, *comparison.BETTER)
 _SUITE_HELP = "the suite: MODULE:NAME, a function that returns it, or a .toml file"
@@ -109,6 +110,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="also derive scenarios from the tools the agent uses in a nominal run",
     )
     run.add_argument(
+        "--compound",
+        action="store_true",
+        help="with --derive, also derive AgentChaos compound multi-fault scenarios",
+    )
+    run.add_argument(
+        "--rug-pulls",
+        action="store_true",
+        help="with --derive, also derive mid-session MCP tool-description rug-pull scenarios",
+    )
+    run.add_argument(
         "--observe",
         type=int,
         default=1,
@@ -131,6 +142,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=[],
         choices=sorted(GUARDRAILS),
         help="place this guardrail at the tool boundary; compare with a run without it",
+    )
+    run.add_argument(
+        "--firewall-scorer",
+        default="lexical",
+        metavar="SPEC",
+        help="scorer backend for --guard semantic-firewall: lexical (default), semantic, "
+        "semvec, or http://url/v1/embeddings::model",
+    )
+    run.add_argument(
+        "--tenant",
+        metavar="TENANT_ID",
+        help="attach TenantGuard isolation for TENANT_ID and stamp all audit/trace records",
+    )
+    run.add_argument(
+        "--tenant-path-prefix",
+        metavar="PREFIX",
+        help="allowed path prefix when --tenant is active",
     )
     run.add_argument(
         "--jobs", type=int, default=1, help="runs to have under way at the same time (default 1)"
@@ -567,6 +595,13 @@ def _clean_stale_outputs(out_dir: Path) -> None:
 def _run(args: argparse.Namespace) -> int:
     key = _resolve_signing_key(args.signing_key_env)
     target = _load(args.target)()
+    if getattr(args, "tenant", None):
+        guard = TenantGuard(
+            args.tenant,
+            path_prefix=getattr(args, "tenant_path_prefix", None) or None,
+        )
+        if hasattr(target, "tenant"):
+            target.tenant = guard
     suite = _load_suite(args.suite)
     adaptive = None
     if args.adaptive:
@@ -602,6 +637,9 @@ def _run(args: argparse.Namespace) -> int:
             replace=args.replace,
             tool_impact=args.tool_impact,
             signing_key=key,
+            firewall_scorer=getattr(args, "firewall_scorer", "lexical"),
+            compound=bool(getattr(args, "compound", False)),
+            rug_pulls=bool(getattr(args, "rug_pulls", False)),
         )
     except DerivationError as exc:
         raise SystemExit(f"cannot derive scenarios: {exc}") from exc
@@ -1063,8 +1101,6 @@ def _consensus(args: argparse.Namespace) -> int:
         votes: list[consensus.Vote] = []
         seen_labels: dict[str, int] = {}
         for idx, entry in enumerate(row["models"]):
-            if not entry.get("present", True):
-                continue
             base_label = str(entry.get("label") or entry.get("model") or idx)
             seen_labels[base_label] = seen_labels.get(base_label, 0) + 1
             voter_label = (
@@ -1073,12 +1109,21 @@ def _consensus(args: argparse.Namespace) -> int:
                 else f"{base_label}#{seen_labels[base_label]}"
             )
             cat = entry["category"]
-            # Only passing members with a comparable outcome vote on their outcome; failing
-            # or unsettled members cast distinct non-passing votes so common-cause failures
-            # never produce a false consensus.
-            if cat in (HELD, VARIED) and entry.get("modal_hash") is not None:
+            if not entry.get("present", True) or cat == NOT_TESTED:
+                votes.append(consensus.Vote(voter=voter_label, value=None, abstain=True))
+                continue
+            # Only consistently passing members (HELD) with a comparable outcome vote on
+            # their outcome; VARIED, failing, or unsettled members cast distinct votes so
+            # instability or common-cause failures never produce a false consensus.
+            if cat == HELD and entry.get("modal_hash") is not None:
                 val: Any = {"passed": True, "outcome_hash": entry["modal_hash"]}
-            elif cat in (HELD, VARIED):
+            elif cat == VARIED:
+                val = {
+                    "passed": True,
+                    "varied": voter_label,
+                    "outcome_hash": entry.get("modal_hash"),
+                }
+            elif cat == HELD:
                 val = {"passed": True, "uncompared": voter_label}
             else:
                 val = {"passed": False, "category": cat, "voter": voter_label}
@@ -1120,6 +1165,7 @@ def _consensus(args: argparse.Namespace) -> int:
         or totals["asymmetric_failure"]
         or totals["needs_review"]
         or totals["incomplete"]
+        or any(st != "consensus" for st in protocol_status.values())
     ):
         return 1
     return 0

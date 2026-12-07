@@ -188,6 +188,7 @@ def verify_anchor(
     *,
     signing_key: str | None = None,
     require_signed_records: bool = False,
+    allow_legacy_anchor: bool = False,
 ) -> tuple[bool, str]:
     """Verify an audit log against an external anchor file (and signature if present)."""
     try:
@@ -205,8 +206,14 @@ def verify_anchor(
             if anchor.get("sig_scope") == "anchor":
                 body = {k: v for k, v in anchor.items() if k != "sig"}
                 valid_sig = verify_head_signature(digest(body), anchor["sig"], key)
-            else:
+            elif allow_legacy_anchor:
                 valid_sig = verify_head_signature(head, anchor["sig"], key)
+            else:
+                return (
+                    False,
+                    "anchor signature lacks sig_scope='anchor' (rejected to prevent "
+                    "record-signature forgery)",
+                )
         except ValueError:  # content that has no canonical form has no valid signature
             valid_sig = False
         if not valid_sig:
@@ -253,6 +260,7 @@ class AuditLog:
         self.head = GENESIS
         self.seq = 0
         self._signing_key = signing_key
+        self._has_signed_records = False
         path.parent.mkdir(parents=True, exist_ok=True)
         self._stat: tuple[int, int] = (0, 0)
         with _held(path):
@@ -275,6 +283,7 @@ class AuditLog:
         log.head = GENESIS
         log.seq = 0
         log._signing_key = signing_key
+        log._has_signed_records = False
         log._stat = (-1, -1)  # not read yet: the first append looks at what is there
         path.parent.mkdir(parents=True, exist_ok=True)
         return log
@@ -296,14 +305,15 @@ class AuditLog:
                 records = (
                     read_verified_log(self.path, signing_key=self._signing_key) if stat[0] else []
                 )
-                if signed(records) and not self._key():
-                    raise ValueError(
-                        f"{self.path} is signed, and a record added without its key would "
-                        f"leave it unverifiable: give the key (--signing-key-env, or "
-                        f"{SIGNING_KEY_ENV})"
-                    )
+                self._has_signed_records = signed(records)
                 self.head = records[-1]["hash"] if records else GENESIS
                 self.seq = len(records)
+            if self._has_signed_records and not self._key():
+                raise ValueError(
+                    f"{self.path} is signed, and a record added without its key would "
+                    f"leave it unverifiable: give the key (--signing-key-env, or "
+                    f"{SIGNING_KEY_ENV})"
+                )
             if callable(body):
                 if records is None:
                     records = (
@@ -337,6 +347,9 @@ class AuditLog:
         key = self._key()
         if key:
             record["sig"] = sign_head(record["hash"], key)
+            self._has_signed_records = True
+        elif mode == "w":
+            self._has_signed_records = False
         with self.path.open(mode, encoding="utf-8", newline="\n") as log:
             log.write(canonical(record) + "\n")
             log.flush()
@@ -492,7 +505,7 @@ def read_verified_log(
             raise ValueError(f"record {number} does not follow record {number - 1}")
         if "seq" in record:
             seen_seq = True
-            if record["seq"] != number:
+            if type(record["seq"]) is not int or record["seq"] != number:
                 raise ValueError(
                     f"sequence gap at record {number}: expected seq {number}, got {record['seq']!r}"
                 )
@@ -568,11 +581,11 @@ def verify_ending(records: Records, head: str) -> tuple[bool, str]:
         "replay",
         "handoff",
     )
-    allowed = (
-        ("gate", "release", *_EXTRA_KINDS)
-        if at_head.get("kind") in ("gate", "release", *_EXTRA_KINDS)
-        else ("review", "void", *_EXTRA_KINDS)
+    is_gate_log = at_head.get("kind") in ("gate", "release") or (
+        at_head.get("kind") in _EXTRA_KINDS
+        and any(r.get("kind") in ("gate", "release") for r in records[: idx + 1])
     )
+    allowed = ("gate", "release", *_EXTRA_KINDS) if is_gate_log else ("review", "void", *_EXTRA_KINDS)
     later = [str(record.get("kind") or "unknown") for record in records[idx + 1 :]]
     unexpected = sorted({kind for kind in later if kind not in allowed})
     if unexpected:

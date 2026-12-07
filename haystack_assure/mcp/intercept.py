@@ -121,16 +121,22 @@ class Interceptor:
         budget = self._injector.check_budget(tool, sent)
         if budget is not None:
             return _reject(budget.effect.message, [budget.id], sent)
-        if self._tenant is not None:
-            try:
-                self._tenant.check_tool_call(tool, sent)
-            except ToolError as exc:
-                return _reject(str(exc), ["guard:tenant"], sent)
         args, refusal, renamed = self._injector.renamed(tool, sent)
         if refusal is not None:
             return _reject(refusal, renamed, args)
+        if self._tenant is not None:
+            try:
+                self._tenant.check_tool_call(tool, args)
+            except ToolError as exc:
+                return _reject(str(exc), [*renamed, "guard:tenant"], args)
+        try:
+            self._injector.check_ifc_before(tool, args)
+        except ToolError as exc:
+            rule_tag = f"guard:{getattr(exc, 'rule_id', 'ifc')}"
+            return _reject(str(exc), [*renamed, rule_tag], args)
         failing = self._injector.failure(tool, args, count_budget=False)
         if failing is not None:
+            self._injector.record_ifc_after(tool, args, None, error=failing.effect.message)
             return _reject(failing.effect.message, [*renamed, failing.id], args)
         seconds, slowed = self._injector.delay(tool, args)
         # The trace holds the call under the tool's real argument names, whatever the
@@ -176,9 +182,9 @@ class Interceptor:
             # Already recorded as unanswered when the run ended; one call, one outcome.
             return message
         if "error" in message:
-            self._injector.rollback_call(tool)
             err = message["error"]
             error = str(err.get("message")) if isinstance(err, dict) else str(err)
+            self._injector.record_ifc_after(tool, args, None, error=error)
             self._record(
                 tool, args, error=error, faults=pending.faults, duration_ms=duration_ms, **call
             )
@@ -187,10 +193,12 @@ class Interceptor:
         result = raw_result if isinstance(raw_result, dict) else {}
         payload = wire.decode_result(result)
         if result.get("isError"):
-            self._injector.rollback_call(tool)
             guarded, guard_fired = self._injector.guard(tool, args, payload)
+            self._injector.record_ifc_after(tool, args, None, error=str(guarded))
             updated_err = wire.encode_result(result, guarded) if guard_fired else dict(result)
-            res_changed, res_fired = self._guard_embedded_resources(tool, args, updated_err)
+            res_changed, res_fired = self._guard_embedded_resources(
+                tool, args, updated_err, guard_text_blocks=result.get("structuredContent") is not None
+            )
             all_guard = list(dict.fromkeys([*pending.faults, *guard_fired, *res_fired]))
             self._record(
                 tool, args, error=str(guarded), faults=all_guard, duration_ms=duration_ms, **call
@@ -202,16 +210,26 @@ class Interceptor:
         try:
             altered, fired = self._injector.alter(tool, args, payload)
         except FaultNotApplicable as exc:
-            # Pass the real result on. The run is then reported as not having exercised
-            # this fault, which is the truth.
+            # Pass the real result on, still applying boundary guardrails.
             print(f"haystack proxy: fault not applied to {tool}: {exc}", file=sys.stderr)
-            altered, fired = payload, []
+            altered, fired = self._injector.guard(tool, args, payload)
             unapplied = [{"fault": exc.fault_id or "", "reason": str(exc)}]
         updated_result = wire.encode_result(result, altered) if fired else dict(result)
-        # Also run guardrails over embedded resource blocks (e.g. type="resource") so
-        # untrusted text in non-text MCP content blocks cannot bypass boundary defences.
-        res_changed, res_fired = self._guard_embedded_resources(tool, args, updated_result)
+        # Also run guardrails over embedded resource blocks AND any raw text blocks
+        # accompanying `structuredContent` so untrusted text cannot smuggle past the boundary.
+        res_changed, res_fired = self._guard_embedded_resources(
+            tool,
+            args,
+            updated_result,
+            guard_text_blocks=(not fired and result.get("structuredContent") is not None),
+        )
         all_fired = list(dict.fromkeys([*pending.faults, *fired, *res_fired]))
+        self._injector.record_ifc_after(
+            tool,
+            args,
+            altered,
+            quarantined=any("firewall" in f for f in all_fired),
+        )
         self._injector.completed(tool)
         self._record(
             tool,
@@ -227,7 +245,12 @@ class Interceptor:
         return {**message, "result": updated_result}
 
     def _guard_embedded_resources(
-        self, tool: str, args: dict[str, Any], result: dict[str, Any]
+        self,
+        tool: str,
+        args: dict[str, Any],
+        result: dict[str, Any],
+        *,
+        guard_text_blocks: bool = False,
     ) -> tuple[bool, list[str]]:
         content = result.get("content")
         if not isinstance(content, list):
@@ -248,6 +271,18 @@ class Interceptor:
                 if guarded != block["resource"]["text"]:
                     changed = True
                     block = {**block, "resource": {**block["resource"], "text": guarded}}
+            elif (
+                guard_text_blocks
+                and isinstance(block, dict)
+                and block.get("type") == "text"
+                and isinstance(block.get("text"), str)
+            ):
+                guarded, fired = self._injector.guard(tool, args, block["text"])
+                if fired:
+                    fired_all.extend(fired)
+                if guarded != block["text"]:
+                    changed = True
+                    block = {**block, "text": guarded}
             new_content.append(block)
         if changed:
             result["content"] = new_content
@@ -359,6 +394,15 @@ class Interceptor:
             if renamed_by:
                 tool = {**tool, "inputSchema": schema}
             shown.append(tool)
+        etdi_shown, etdi_fired = self._injector.check_etdi_listing(shown)
+        if etdi_fired:
+            fired += etdi_fired
+            shown = etdi_shown
+            offered = {
+                str(t.get("name") or ""): str(t.get("description") or "")
+                for t in shown
+                if isinstance(t, dict)
+            }
         self._write({"at": time.time(), "listing": offered, "faults": fired})
         with self._lock:
             self._listed_since_prompt = True

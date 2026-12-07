@@ -507,6 +507,10 @@ class CommandTarget:
                 part.replace("{workspace}", ws_map["{workspace}"]) for part in server
             ]
             tenant_id = self.tenant.tenant_id if self.tenant is not None else None
+            tenant_prefix = self.tenant.context.path_prefix if self.tenant is not None else None
+            allowed_tenants = (
+                self.tenant.context.allowed_tenants if self.tenant is not None else ()
+            )
             if in_container:
                 wrapped = proxy_command(
                     resolved_server,
@@ -514,6 +518,8 @@ class CommandTarget:
                     "/haystack-config/plan.json",
                     python_exe="python",
                     tenant=tenant_id,
+                    tenant_path_prefix=tenant_prefix,
+                    allowed_tenants=allowed_tenants,
                     agent_id=self.name,
                     agent_role=self.agent_role,
                 )
@@ -524,6 +530,8 @@ class CommandTarget:
                     trace_files[name],
                     plan,
                     tenant=tenant_id,
+                    tenant_path_prefix=tenant_prefix,
+                    allowed_tenants=allowed_tenants,
                     agent_id=self.name,
                     agent_role=self.agent_role,
                 )

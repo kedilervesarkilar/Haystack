@@ -243,6 +243,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--trace", type=Path, required=True, help="JSONL file to record calls to")
     parser.add_argument("--plan", type=Path, help="JSON file listing the faults to inject")
     parser.add_argument("--tenant", default=None, help="Enforce tenant isolation for this tenant")
+    parser.add_argument(
+        "--tenant-path-prefix",
+        default=None,
+        help="Restrict file/path tool arguments to this tenant path prefix",
+    )
+    parser.add_argument(
+        "--allowed-tenant",
+        action="append",
+        default=[],
+        help="Additional tenant ID allowed alongside --tenant (repeatable)",
+    )
     parser.add_argument("--agent-id", default=None, help="Stamp agent_id on every trace event")
     parser.add_argument("--agent-role", default=None, help="Stamp agent_role on every trace event")
     parser.add_argument(
@@ -254,7 +265,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not server_command:
         parser.error("give the server command after --")
 
-    tenant = TenantGuard(args.tenant, strict_untagged=True) if args.tenant else None
+    tenant = (
+        TenantGuard(
+            args.tenant,
+            allowed_tenants=args.allowed_tenant,
+            path_prefix=args.tenant_path_prefix,
+            strict_untagged=True,
+        )
+        if args.tenant
+        else None
+    )
     interceptor = Interceptor(
         load_plan(args.plan),
         args.trace,

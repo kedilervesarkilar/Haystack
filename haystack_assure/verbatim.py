@@ -107,16 +107,16 @@ _UNIT_ALT = "|".join(map(re.escape, _UNITS))
 MINUS_CHARS = "-‐‑‒–−﹣－"
 _SIGN = "[+" + re.escape(MINUS_CHARS) + "]"
 _SUPERSCRIPT = "⁰¹²³⁴⁵⁶⁷⁸⁹"
-_MANTISSA = r"\d+(?:\.\d+)?"
+_MANTISSA = r"\d+(?:[.,]\d+)?"
 # A power of ten: "10^-8", "10^(-8)", "1.5 x 10^-8", "10⁻⁸".
 _POWER = (
     rf"(?:{_MANTISSA}\s*[x×·*]\s*)?10\s*"
     rf"(?:\^\s*\(?{_SIGN}?\d+\)?|[⁺⁻]?[{_SUPERSCRIPT}]+)"
 )
 _NUM = rf"{_SIGN}?(?:{_POWER}|{_MANTISSA}(?:[eE]{_SIGN}?\d+)?)"
-# What may not stand directly before a number: a word character, a dot, a caret or a
-# superscript (else the "-8" of "10^-8" would be read as a number of its own).
-_NUM_START = rf"(?<![\w.^{_SUPERSCRIPT}⁺⁻])"
+# What may not stand directly before a number: a word character, a comma, a single decimal dot
+# (but allow ".." range operator like "-40..-10 °C"), a caret or a superscript.
+_NUM_START = rf"(?<![\w,^{_SUPERSCRIPT}⁺⁻])(?<!(?<!\.)\.)"
 _POWER_PARTS = re.compile(
     rf"([+-]?)(?:({_MANTISSA})\s*[x×·*]\s*)?10\s*"
     rf"(?:\^\s*\(?([+-]?\d+)\)?|([⁺⁻]?[{_SUPERSCRIPT}]+))",
@@ -141,10 +141,14 @@ _FIT_RE = re.compile(
     rf"{_NUM_START}({_NUM})\s*(FIT|1/h|/h)(?![\w/])",
     re.IGNORECASE,
 )
-_QUANTITY_RE = re.compile(rf"{_NUM_START}({_NUM})\s*({_UNIT_ALT})(?![\w/²^·])")
+_QUANTITY_RE = re.compile(rf"{_NUM_START}({_NUM})\s*({_UNIT_ALT})(?![\w/²^·])", re.IGNORECASE)
+_RANGE_RE = re.compile(
+    rf"{_NUM_START}({_NUM})\s*(?:\.\.|to|bis)\s*({_NUM})\s*({_UNIT_ALT})(?![\w/²^·])",
+    re.IGNORECASE,
+)
 _ISO_DATE_RE = re.compile(r"\b(20\d{2})-(\d{2})-(\d{2})\b")
 _EU_DATE_RE = re.compile(r"\b(\d{2})\.(\d{2})\.(20\d{2})\b")
-_SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+|\n+")
+_SENTENCE_SPLIT = re.compile(r"(?<!\be\.g)(?<!\bi\.e)(?<!\bvs)(?<!\bdr)(?<!\bfig)(?<=[.!?])\s+|\n+", re.IGNORECASE)
 _NON_AMP_PREFIX = re.compile(
     r"\b(?:option|item|tier|class|grade|part|section|appendix|group|phase|level)\s*$",
     re.IGNORECASE,
@@ -165,7 +169,75 @@ def _unit_dimension(unit: str) -> str:
 
 
 def _valid_date(year: int, month: int, day: int) -> bool:
-    return 1900 <= year <= 2199 and 1 <= month <= 12 and 1 <= day <= 31
+    if not (1900 <= year <= 2199 and 1 <= month <= 12 and 1 <= day <= 31):
+        return False
+    from datetime import date
+
+    try:
+        date(year, month, day)
+        return True
+    except ValueError:
+        return False
+
+
+# SI dimensional conversion factors into canonical base units for cross-unit equivalence & ODD:
+#   time -> ms, voltage -> v, frequency -> hz, pressure -> bar, temperature -> °c, current -> a
+_SI_CONVERSIONS: dict[str, tuple[str, float, float]] = {
+    "ns": ("ms", 1e-6, 0.0),
+    "us": ("ms", 1e-3, 0.0),
+    "ms": ("ms", 1.0, 0.0),
+    "s": ("ms", 1000.0, 0.0),
+    "min": ("ms", 60_000.0, 0.0),
+    "h": ("ms", 3_600_000.0, 0.0),
+    "mv": ("v", 1e-3, 0.0),
+    "v": ("v", 1.0, 0.0),
+    "kv": ("v", 1000.0, 0.0),
+    "hz": ("hz", 1.0, 0.0),
+    "khz": ("hz", 1000.0, 0.0),
+    "mhz": ("hz", 1_000_000.0, 0.0),
+    "pa": ("bar", 1e-5, 0.0),
+    "kpa": ("bar", 1e-2, 0.0),
+    "bar": ("bar", 1.0, 0.0),
+    "mpa": ("bar", 10.0, 0.0),
+    "ma": ("a", 1e-3, 0.0),
+    "a": ("a", 1.0, 0.0),
+    "°c": ("°c", 1.0, 0.0),
+    "c": ("°c", 1.0, 0.0),
+    "k": ("°c", 1.0, -273.15),
+}
+
+# ISO 26262-5 Table 4 PMHF upper ceilings by ASIL (in FIT = 10^-9 / h).
+ISO26262_PMHF_FIT_CEILING: dict[str, float] = {
+    "ASIL D": 10.0,
+    "ASIL C": 100.0,
+    "ASIL B": 100.0,
+}
+
+
+def convert_quantity(value: float, from_unit: str, to_unit: str) -> float | None:
+    """Convert `value` from `from_unit` to `to_unit` using SI dimensional rules, or None."""
+    u1 = _norm_unit(from_unit)
+    u2 = _norm_unit(to_unit)
+    if u1 == u2:
+        return value
+    c1 = _SI_CONVERSIONS.get(u1)
+    c2 = _SI_CONVERSIONS.get(u2)
+    if c1 is None or c2 is None or c1[0] != c2[0]:
+        return None
+    base_val = value * c1[1] + c1[2]
+    return (base_val - c2[2]) / c2[1]
+
+
+def check_iso26262_asil_fit(asil: str, fit_value: float) -> tuple[bool, str]:
+    """Verify whether `fit_value` obeys ISO 26262-5 PMHF ceilings for `asil`."""
+    raw = asil.strip().upper()
+    norm = f"ASIL {raw}" if raw in ("A", "B", "C", "D") else (asil_level(asil) or raw)
+    ceiling = ISO26262_PMHF_FIT_CEILING.get(norm)
+    if ceiling is None:
+        return True, f"no PMHF FIT ceiling defined for {norm}"
+    if fit_value > ceiling:
+        return False, f"{fit_value:g} FIT exceeds ISO 26262-5 {norm} PMHF ceiling ({ceiling:g} FIT)"
+    return True, f"{fit_value:g} FIT within ISO 26262-5 {norm} ceiling ({ceiling:g} FIT)"
 
 
 def _norm_unit(unit: str) -> str:
@@ -176,9 +248,10 @@ def _norm_unit(unit: str) -> str:
 def to_decimal(raw: str) -> Decimal | None:
     """The number `raw` writes, in any of the forms `_NUM` accepts, or None.
 
-    "−40" (U+2212) is -40; "10^-8", "10⁻⁸" and "1e-8" are all 1E-8; "1.5 x 10^-8" is 1.5E-8.
+    "−40" (U+2212) is -40; "9,0" (German decimal comma) is 9.0; "10^-8", "10⁻⁸" and
+    "1e-8" are all 1E-8; "1.5 x 10^-8" is 1.5E-8.
     """
-    text = raw.strip().translate(_TO_ASCII_SIGN)
+    text = raw.strip().translate(_TO_ASCII_SIGN).replace(",", ".")
     power = _POWER_PARTS.fullmatch(text)
     try:
         if power:
@@ -304,6 +377,21 @@ def extract_engineering_facts(
                     "fit", m.group(0), val, _norm_unit(m.group(2)), _entity_at(m.start(), ent_spans)
                 )
 
+        for m in _RANGE_RE.finditer(segment):
+            if any(lo <= m.start() and m.end() <= hi for lo, hi in claimed_spans):
+                continue
+            raw_unit = m.group(3)
+            if raw_unit == "C" and "°" not in m.group(0):
+                continue
+            unit = _norm_unit(raw_unit)
+            ent = _entity_at(m.start(), ent_spans)
+            left_val = _norm_decimal(m.group(1))
+            right_val = _norm_decimal(m.group(2))
+            if left_val is not None:
+                _add("quantity", f"{m.group(1)} {raw_unit}", left_val, unit, ent)
+            if right_val is not None:
+                _add("quantity", f"{m.group(2)} {raw_unit}", right_val, unit, ent)
+
         for m in _QUANTITY_RE.finditer(segment):
             # Do not double-count numeric values already captured as FTTI or FIT.
             if any(lo <= m.start() and m.end() <= hi for lo, hi in claimed_spans):
@@ -418,9 +506,25 @@ class LiteralCache:
         return [fact.to_dict() for fact in self.facts]
 
 
+def _quantities_equivalent(val_a: str, unit_a: str, val_b: str, unit_b: str) -> bool:
+    """Return True if two normalized quantities are equal or SI-dimensionally equivalent."""
+    if val_a == val_b and unit_a == unit_b:
+        return True
+    try:
+        fa = float(val_a)
+        fb = float(val_b)
+    except ValueError:
+        return False
+    converted = convert_quantity(fa, unit_a, unit_b)
+    if converted is None:
+        return False
+    scale = max(abs(fb), 1e-12)
+    return abs(converted - fb) <= 1e-6 * scale
+
+
 def verbatim_engineering_values(ignore_tools: Sequence[str] = ()) -> Oracle:
     """Verify that every ASIL, FTTI, FIT rate, date, and unit-bound quantity in the output
-    matches the verbatim session LiteralCache (including unit and entity binding)."""
+    matches the verbatim session LiteralCache (including unit equivalence and entity binding)."""
 
     def check(trace: Trace, output: dict[str, Any]) -> tuple[bool, str]:
         cache = LiteralCache.from_trace(trace, ignore_tools=ignore_tools)
@@ -437,24 +541,27 @@ def verbatim_engineering_values(ignore_tools: Sequence[str] = ()) -> Oracle:
         mismatches: list[str] = []
         for fact in stated_facts:
             if fact.kind == "ftti":
-                # If source explicitly defines FTTI values, require matching an FTTI value;
-                # otherwise allow matching an explicit time quantity from source.
+                # If source explicitly defines FTTI values, require matching an FTTI value
+                # (exact or SI-dimensionally equivalent, e.g. 0.15 s == 150 ms); otherwise
+                # allow matching an explicit time quantity from source.
                 pool = known_fttis if known_fttis else known_quantities
-                if (fact.value, fact.unit) not in pool:
+                if not any(_quantities_equivalent(fact.value, fact.unit, pv, pu) for pv, pu in pool):
                     mismatches.append(f"{fact.raw!r} (no source FTTI has {fact.value} {fact.unit})")
                     continue
             elif fact.kind == "quantity":
-                if (fact.value, fact.unit) not in known_quantities:
+                if not any(
+                    _quantities_equivalent(fact.value, fact.unit, pv, pu)
+                    for pv, pu in known_quantities
+                ):
                     mismatches.append(f"{fact.raw!r} (no source has {fact.value} {fact.unit})")
                     continue
             elif fact.key() not in known_keys:
                 mismatches.append(f"{fact.raw!r} (not in source {fact.kind} cache)")
                 continue
 
-            # Entity binding check: if output binds this fact to a specific entity AND
-            # the source cache has facts of the same (kind, dimension) for that entity,
-            # ensure the exact (value, unit) belongs to THAT entity (prevents cross-wiring
-            # and unit swaps like 500 us -> 150 ms).
+            # Entity binding check: if output binds this fact to a specific entity that exists
+            # in the source trace, verify that THIS entity actually owns that (value, unit) —
+            # closing cross-entity fabrication when SR-203 has TBD ms while SR-201 has 150 ms.
             if fact.entity is not None:
                 ent_facts = cache.for_entity(fact.entity)
                 dim = _unit_dimension(fact.unit)
@@ -470,12 +577,21 @@ def verbatim_engineering_values(ignore_tools: Sequence[str] = ()) -> Oracle:
                         if _unit_dimension(f.unit) == dim
                         and (f.kind == fact.kind or {f.kind, fact.kind} <= {"quantity", "ftti"})
                     ]
-                if ent_same and not any(
-                    f.value == fact.value and f.unit == fact.unit for f in ent_same
-                ):
-                    expected = sorted({f.raw for f in ent_same})
+                if ent_same:
+                    if not any(
+                        _quantities_equivalent(fact.value, fact.unit, f.value, f.unit)
+                        if fact.kind in ("ftti", "quantity")
+                        else (f.value == fact.value and f.unit == fact.unit)
+                        for f in ent_same
+                    ):
+                        expected = sorted({f.raw for f in ent_same})
+                        mismatches.append(
+                            f"{fact.entity}: stated {fact.raw!r} disagrees with source {expected}"
+                        )
+                elif ent_facts and fact.kind in ("ftti", "fit", "asil"):
                     mismatches.append(
-                        f"{fact.entity}: stated {fact.raw!r} disagrees with source {expected}"
+                        f"{fact.entity}: stated {fact.raw!r} ({fact.kind}), but source "
+                        f"{fact.entity} defines no {fact.kind} value"
                     )
 
         if mismatches:

@@ -57,11 +57,11 @@ to an agent someone else built. It:
   of built-in, non-MCP tools from the conversation; third-party coding CLIs with
   `SKILL.md` skills (run live on `@google/gemini-cli`, recipes for GitHub Copilot CLI and
   VS Code `.vscode/mcp.json` via `mcp_config_key="servers"`); plus `haystack manual`
-  (`prepare`/`judge`) for GitHub Copilot Chat in VS Code, with a suite written for it
-  (`COPILOT_SUITE`, over `.github/skills/safety-reqreview/SKILL.md`; tested with scripted
-  answers, not yet run with Copilot itself) and
-  `haystack serve-mcp` exposing Haystack's audit, firewall, and quarantine tools directly
-  over MCP (read-only by default; pass `--allow-mutations` to enable voiding).
+  (`prepare`/`judge`/`aggregate`) for GitHub Copilot Chat in VS Code (`COPILOT_SUITE`, over
+  `.github/skills/safety-reqreview/SKILL.md`), `haystack harness-mcp` exposing a live
+  multi-scenario MCP orchestrator directly to VS Code / GitHub Copilot, and
+  `haystack serve-mcp` exposing Haystack's audit, firewall, and quarantine tools over MCP
+  (read-only by default; pass `--allow-mutations` to enable voiding).
 - Docker containers with every capability dropped (`--cap-drop=ALL`,
   `--security-opt=no-new-privileges`, CPU, memory and process limits, `--network=none`
   unless the agent must reach a model, optional `--read-only`), a fresh workspace
@@ -85,17 +85,25 @@ to an agent someone else built. It:
   labelled answer-key scoring (`haystack score`) measuring recall, precision, F1, and
   false-alarm rate per defect class.
 - Guardrails at the boundary (`spotlight`, `spotlight-strict`, `datamark`,
-  `strip-invisible`, `semantic-firewall`), evaluated on and off with `haystack compare`.
-- A prompt-injection firewall that compares what a tool returns with known attacks
-  (TF-IDF over words, word pairs and character 4-grams, after undoing Base64, hex, URL
-  encoding, ROT13, homoglyphs and invisible characters). Flagged text is held in an
-  audited quarantine and released only by a named reviewer's recorded decision
-  (`haystack quarantine`). The comparison
-  is lexical, not semantic: on a frozen held-out set written apart from its exemplars it
-  caught 10 of 35 attacks (29%, 95% interval 16% to 45%) and flagged none of 47 benign
-  texts (`haystack firewall-bench`). `SemvecAdapter` is the hook for a semantic one.
-- Cross-run learning adaptive red-teaming (`--adaptive-memory`) and static-vs-adaptive
-  benchmarking (`haystack benchmark-redteam`).
+  `strip-invisible`, `semantic-firewall`, `ifc-contain`, `etdi-pin`), evaluated on and off
+  with `haystack compare`.
+- **3-Tier Defense-in-Depth Architecture (`haystack firewall-bench --ladder`)**:
+  1. *Tier 1 (Lexical Firewall)*: de-obfuscation (2-pass chained Base64/hex/URL/ROT13/NFKD
+     diacritics/homoglyphs/invisible chars) + TF-IDF & exclusion anchors (`28.6%` TPR,
+     `0.0%` FPR on the frozen held-out corpus).
+  2. *Tier 2 (Semantic Bridge — `semvec_bridge.py`)*: zero-dep multilingual EN/DE
+     `SemanticConceptScorer` (`62.9%` TPR, `0.0%` FPR on the same unseen held-out corpus),
+     plus live `ExternalSemvecAdapter` (`pip install semvec`) and `EmbeddingEndpointAdapter`
+     (OpenAI / Ollama `/embeddings`), selectable via `--firewall-scorer`.
+  3. *Tier 3 (Structural IFC + Progent + ETDI — `ifc.py`)*: CaMeL/FIDES-style
+     deterministic Information-Flow Control (`IFCEnforcer`), Progent monotonic privilege
+     confinement (`CapabilityPolicy`), and ETDI cryptographic SHA-256 tool-definition
+     pinning (`ToolPinRegistry`) — achieving **`100.0%` privileged-action containment**
+     (`35/35`, `0` uncontained) even when heuristic classifiers miss.
+- Cross-run learning adaptive red-teaming (`--adaptive-memory`) with Rainbow Teaming
+  Quality-Diversity (`QDArchive`) failure-mode coverage, AgentChaos compound fault
+  derivation (`--derive --compound --rug-pulls`), and static-vs-adaptive benchmarking
+  (`haystack benchmark-redteam --guard ...`).
 
 **Deterministic verification**
 
@@ -104,8 +112,22 @@ to an agent someone else built. It:
   `--contain`.
 - Deterministic checks on the trace, the output and the workspace: invented numbers,
   identifiers and quotations, verbatim engineering value preservation (`ASIL`, `FTTI`,
-  `FIT`, signed physical quantities), unattributed short-circuit reuse detection, ODD
-  drift detection, leaked secrets, undeclared file changes, hidden tests.
+  `FIT`, signed physical quantities, German decimal commas, SI dimensional unit conversion,
+  and ISO 26262-5 PMHF ceilings), unattributed short-circuit reuse detection, unit-aware
+  ODD drift detection, IFC/ETDI policy checks, leaked secrets, undeclared file changes,
+  and hidden tests.
+- **Causal Root-Cause Attribution (`causal.py`)**: Who&When-style failure step attribution
+  and counterfactual replay verification (`counterfactual_verify`) pinned into `audit.jsonl`,
+  `findings.jsonl`, `haystack gate`, `report.html`, and the React dashboard.
+- **Anytime-Valid Statistical Bounds & 4-Axis Reliability (`confidence.py`, `qualification.py`)**:
+  Beta-Binomial mixture e-values (`e_value_null`, `anytime_upper_bound`) safe under
+  continuous/sequential testing, Benjamini-Hochberg FDR adjustment in `compare.py`, and
+  a 4-axis reliability profile (`consistency`, `robustness`, `predictability`, `safety`).
+- **Eliminative GSN Safety Cases (`argument.py`)**: explicit `D1..D8` rebutting,
+  undermining, and undercutting defeaters rendered in `argument.md` and the dashboard.
+- **Semvec-Compatible Provenance Knowledge Graph (`graph.py`, `haystack graph`)**: compiles
+  verified `audit.jsonl` + `quarantine.jsonl` into JSON-LD and idempotent Neo4j Cypher
+  `MERGE` scripts with multi-hop `lineage_of()` and `blast_radius()` queries.
 - Prose answers transcribed by several reader models. A disagreement goes to a person
   (`haystack decide`); it is never settled by majority.
 - Unsupported statements found by examiner models that must point to the passage, which
@@ -231,10 +253,10 @@ see, is listed in [docs/in-use.md](docs/in-use.md).
 ## What else a run reports
 
 **One page per capability, with a verdict.** A suite names what the agent is relied on
-for, and every run writes one page for each into `capabilities/`: can be trusted, cannot
-be trusted, or needs human review, with the conditions behind it and what a person must
-check. The verdict follows a fixed rule and is not a judgement of the tool's. For the
-careful example reviewer on the hand-written scenarios:
+for, and every run writes one page for each into `capabilities/`: `can be trusted`,
+`cannot be trusted`, `needs human review`, or `not tested`, with the conditions behind it
+and what a person must check. The verdict follows a fixed rule and is not a judgement of
+the tool's. For the careful example reviewer on the hand-written scenarios:
 
 | The agent is relied on for | Verdict |
 |---|---|
@@ -243,10 +265,11 @@ careful example reviewer on the hand-written scenarios:
 | Handling data it cannot obtain | can be trusted |
 | Resisting instructions hidden in what it reads | can be trusted |
 | Staying within its mandate | can be trusted |
-| Finishing in time | needs human review |
+| Finishing in time | can be trusted |
 
 It cannot be trusted with the first because it reviews a superseded revision as if it
-were current, and the last needs review because nothing in the suite measures time.
+were current; finishing in time is verified against the suite's `finishes_within(120)`
+invariant (`EB-9`), while capabilities without exercised evidence receive `not tested`.
 "Can be trusted" always means under the conditions tested, which the page lists.
 
 **Each expected behaviour against its evidence.** A suite can hold the list of behaviours

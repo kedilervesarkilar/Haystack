@@ -14,6 +14,8 @@ def proxy_command(
     *,
     python_exe: str | None = None,
     tenant: str | None = None,
+    tenant_path_prefix: str | None = None,
+    allowed_tenants: Sequence[str] = (),
     agent_id: str | None = None,
     agent_role: str | None = None,
 ) -> list[str]:
@@ -26,6 +28,10 @@ def proxy_command(
         options += ["--plan", str(plan)]
     if tenant is not None:
         options += ["--tenant", tenant]
+    if tenant_path_prefix is not None:
+        options += ["--tenant-path-prefix", tenant_path_prefix]
+    for allowed in allowed_tenants:
+        options += ["--allowed-tenant", allowed]
     if agent_id is not None:
         options += ["--agent-id", agent_id]
     if agent_role is not None:

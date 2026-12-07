@@ -103,7 +103,7 @@ def _probe_handoff(args: argparse.Namespace, load_fn: Callable[[str], Any], key:
     report = handoff.verify_probes(
         load_fn(args.target)(),
         probes,
-        handoff.reference_outputs(args.reference, probes),
+        handoff.reference_outputs(args.reference, probes, signing_key=key),
         handoff_id=args.handoff_id,
         audit_path=args.audit,
         signing_key=key,

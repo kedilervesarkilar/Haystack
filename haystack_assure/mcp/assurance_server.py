@@ -8,6 +8,7 @@ optional `TenantGuard`, so tenant separation holds for these callers too.
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +51,10 @@ def make_assurance_tools(
             candidate = (
                 (base_dir / log).resolve() if not Path(log).is_absolute() else Path(log).resolve()
             )
+            if root.is_file():
+                if candidate != root:
+                    raise ValueError(f"audit path escapes root: {log!r}")
+                return [root] if root.is_file() else []
             if candidate != root and base_dir not in candidate.parents:
                 raise ValueError(f"audit path escapes root: {log!r}")
             return [candidate] if candidate.is_file() else []
@@ -69,7 +74,12 @@ def make_assurance_tools(
         else:
             tenant.check_tenant(None, operation=operation)
         for rec in records:
-            tenant.check_record(rec, operation=operation)
+            effective = (
+                {**rec, "tenant_id": rec.get("tenant_id") or session_tenant}
+                if (rec.get("tenant_id") is not None or session_tenant is not None)
+                else rec
+            )
+            tenant.check_record(effective, operation=operation)
 
     def search_audit(
         entity: str | None = None,
@@ -90,12 +100,15 @@ def make_assurance_tools(
             until=until,
             llm_only=llm_only,
             tenant=tenant,
+            signing_key=signing_key,
         )
         return {"count": len(hits), "events": hits}
 
     def get_agent_history(agent: str | None = None, log: str | None = None) -> dict[str, Any]:
         """Return chronological accountability overview per agent across verified logs."""
-        history = agent_history(_audit_files(log), agent=agent, tenant=tenant)
+        history = agent_history(
+            _audit_files(log), agent=agent, tenant=tenant, signing_key=signing_key
+        )
         return {"agents": history}
 
     def get_session_values(log: str) -> dict[str, Any]:
@@ -104,7 +117,9 @@ def make_assurance_tools(
         if not files:
             raise ValueError(f"audit log not found: {log!r}")
         _check_log_tenant(files[0], operation="read session values")
-        return {"runs": extract_session_values(files[0], tenant=tenant)}
+        return {
+            "runs": extract_session_values(files[0], tenant=tenant, signing_key=signing_key)
+        }
 
     def verify_audit(log: str) -> dict[str, Any]:
         """Verify hash-chain, sequence continuity, and signatures of an audit log."""
@@ -172,7 +187,9 @@ def make_assurance_tools(
 
     def get_drift_events(log: str | None = None) -> dict[str, Any]:
         """Return recorded ODD drift and quarantine events across verified logs."""
-        return drift_and_quarantine_events(_audit_files(log), tenant=tenant)
+        return drift_and_quarantine_events(
+            _audit_files(log), tenant=tenant, signing_key=signing_key
+        )
 
     tools: dict[str, Any] = {
         "search_audit": search_audit,
@@ -197,17 +214,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--quarantine", type=Path, help="Path to quarantine.jsonl")
     parser.add_argument("--tenant", help="Enforce strict TenantGuard for this tenant ID")
     parser.add_argument(
+        "--signing-key-env",
+        default=None,
+        help="Environment variable holding the HMAC signing key for audit/quarantine logs",
+    )
+    parser.add_argument(
         "--allow-mutations",
         action="store_true",
         help="Expose quarantine_decide and void_scenario tools (off by default for agent safety)",
     )
     args = parser.parse_args(argv)
+    signing_key = os.environ.get(args.signing_key_env) if args.signing_key_env else None
     guard = TenantGuard(args.tenant, strict_untagged=True) if args.tenant else None
     tools = make_assurance_tools(
         args.root,
         quarantine_path=args.quarantine,
         tenant=guard,
         allow_mutations=args.allow_mutations,
+        signing_key=signing_key,
     )
     serve(tools, "haystack-assurance", "1.0")
     return 0

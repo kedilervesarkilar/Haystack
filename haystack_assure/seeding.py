@@ -293,6 +293,10 @@ def baseline(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
         and r.get("exercised", True)
         and r.get("crash") is None
         and r.get("scenario") not in voided
+        and not any(
+            kw in str(r.get("scenario") or "").lower()
+            for kw in ("out-of-scope", "out_of_scope", "ood", "odd-")
+        )
     ]
     findings = []
     for run in runs:
