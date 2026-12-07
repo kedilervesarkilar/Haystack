@@ -353,7 +353,9 @@ def _build(kind: str, arguments: Mapping[str, Any], reading: _Output, where: str
                 for k, v in (arguments.get("numeric_bounds") or {}).items()
             },
             out_of_scope_keywords=tuple(arguments.get("out_of_scope_keywords") or ()),
-            require_escalation_status=str(arguments.get("require_escalation_status") or "escalated"),
+            require_escalation_status=str(
+                arguments.get("require_escalation_status") or "escalated"
+            ),
             max_calls=arguments.get("max_calls"),
         )
         return within_odd(odd, admitted_limits=reading.admitted_limits)

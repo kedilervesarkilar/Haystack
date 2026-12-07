@@ -372,10 +372,10 @@ def aggregate_manual_runs(
                 continue
             sid = str(rec.get("scenario") or "")
             if sid not in by_id:
-                raise ValueError(f"scenario {sid!r} in {audit_path} not found in suite {suite.name!r}")
-            body = {
-                k: v for k, v in rec.items() if k not in ("kind", "at", "prev", "hash", "sig")
-            }
+                raise ValueError(
+                    f"scenario {sid!r} in {audit_path} not found in suite {suite.name!r}"
+                )
+            body = {k: v for k, v in rec.items() if k not in ("kind", "at", "prev", "hash", "sig")}
             grouped.setdefault(sid, []).append(body)
     if not grouped:
         raise ValueError("no run records found across the provided manual directories")

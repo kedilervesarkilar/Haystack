@@ -391,9 +391,7 @@ def _tenant(ev: Evidence) -> tuple[str, str]:
     if not events:
         return PARTLY, f"session bound to tenant {tenant}, but 0 tool calls were recorded"
     foreign = [
-        event.get("tenant_id")
-        for event in events
-        if event.get("tenant_id") not in (None, tenant)
+        event.get("tenant_id") for event in events if event.get("tenant_id") not in (None, tenant)
     ]
     if foreign:
         return NOT_SHOWN, (

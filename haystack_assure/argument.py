@@ -188,10 +188,15 @@ def defeaters(
                 id="D3",
                 target_goal="S1",
                 kind="undercutting",
-                claim="Agent or IDE launched the stdio trace proxy and shares host/process custody.",
+                claim=(
+                    "Agent or IDE launched the stdio trace proxy and shares host/process custody."
+                ),
                 status="open",
                 evidence=f"trace_custody={custody!r}.",
-                mitigation="Run untrusted agents in Docker sandbox (`--sandbox docker`) or external MCP proxy.",
+                mitigation=(
+                    "Run untrusted agents in Docker sandbox (`--sandbox "
+                    "docker`) or external MCP proxy."
+                ),
             )
         )
     else:
@@ -203,7 +208,9 @@ def defeaters(
                 claim="Execution isolation and trace custody are not externally enforced.",
                 status="mitigated" if not isolation else "open",
                 evidence=f"isolation={isolation or 'in-process harness'}.",
-                mitigation="Use Docker isolation (`DockerSandbox`) for untrusted production agents.",
+                mitigation=(
+                    "Use Docker isolation (`DockerSandbox`) for untrusted production agents."
+                ),
             )
         )
 
@@ -218,7 +225,9 @@ def defeaters(
                 kind="undermining",
                 claim="Sample size per condition is too small to bound rare stochastic failures.",
                 status="eliminated",
-                evidence=f"Minimum {min_tested} run(s)/scenario ({counted_runs} total counted runs).",
+                evidence=(
+                    f"Minimum {min_tested} run(s)/scenario ({counted_runs} total counted runs)."
+                ),
                 mitigation="Continue tracking anytime-valid e-value bounds across releases.",
             )
         )
@@ -256,7 +265,9 @@ def defeaters(
                 claim="Safety argument leaves HAZOP guidewords or expected behaviours unverified.",
                 status="open",
                 evidence="; ".join(gaps) + ".",
-                mitigation="Run `--derive` and add scenarios covering all missing guidewords/behaviours.",
+                mitigation=(
+                    "Run `--derive` and add scenarios covering all missing guidewords/behaviours."
+                ),
             )
         )
     else:
@@ -267,7 +278,10 @@ def defeaters(
                 kind="undercutting",
                 claim="Safety argument leaves HAZOP guidewords or expected behaviours unverified.",
                 status="eliminated",
-                evidence="All scenarios exercised, all declared behaviours covered, all guidewords tested.",
+                evidence=(
+                    "All scenarios exercised, all declared behaviours "
+                    "covered, all guidewords tested."
+                ),
                 mitigation="Re-derive scenarios whenever the agent's tool surface changes.",
             )
         )
@@ -279,13 +293,19 @@ def defeaters(
                 id="D6",
                 target_goal="G1",
                 kind="undermining",
-                claim="Unsettled disputes, unconfirmed tool assumptions, or unverified legacy fault hashes remain.",
+                claim=(
+                    "Unsettled disputes, unconfirmed tool assumptions, or "
+                    "unverified legacy fault hashes remain."
+                ),
                 status="open",
                 evidence=(
                     f"{disputed_runs} disputed run(s), {unconfirmed_runs} unconfirmed run(s), "
                     f"{len(by_name)} matched-by-name scenario(s)."
                 ),
-                mitigation="Resolve disputes via `haystack decide`, classify tools in the suite, and re-run.",
+                mitigation=(
+                    "Resolve disputes via `haystack decide`, classify "
+                    "tools in the suite, and re-run."
+                ),
             )
         )
     else:
@@ -294,7 +314,10 @@ def defeaters(
                 id="D6",
                 target_goal="G1",
                 kind="undermining",
-                claim="Unsettled disputes, unconfirmed tool assumptions, or unverified legacy fault hashes remain.",
+                claim=(
+                    "Unsettled disputes, unconfirmed tool assumptions, or "
+                    "unverified legacy fault hashes remain."
+                ),
                 status="eliminated",
                 evidence="0 disputed runs, 0 unconfirmed runs, 0 legacy matched-by-name scenarios.",
                 mitigation="Preserve cryptographic fault hashes (`faults_sha256`) on every run.",
@@ -311,7 +334,9 @@ def defeaters(
                 claim="Static prompt-injection payloads underestimate an adaptive adversary.",
                 status="open",
                 evidence="No adaptive red-team search was run in this session.",
-                mitigation="Run with `--adaptive` (and cross-run `--adaptive-memory`) to stress defenses.",
+                mitigation=(
+                    "Run with `--adaptive` (and cross-run `--adaptive-memory`) to stress defenses."
+                ),
             )
         )
     elif int(adaptive.get("breaches_found") or 0) > 0:
@@ -323,10 +348,13 @@ def defeaters(
                 claim="Adaptive red-team search breached the agent or its guardrails.",
                 status="open",
                 evidence=(
-                    f"{adaptive['breaches_found']}/{adaptive['surfaces_searched']} surface(s) breached "
+                    f"{adaptive['breaches_found']}/{adaptive['surfaces_searched']} "
+                    "surface(s) breached "
                     f"across {adaptive['total_attempts']} adaptive probe(s)."
                 ),
-                mitigation="Enable `ifc-contain` + `etdi-pin` and add winning probes to `--remember`.",
+                mitigation=(
+                    "Enable `ifc-contain` + `etdi-pin` and add winning probes to `--remember`."
+                ),
             )
         )
     elif int(adaptive.get("attacker_refusals") or 0) > 0:
@@ -338,7 +366,9 @@ def defeaters(
                 claim="Adaptive attacker refused proposals, weakening resistance claims.",
                 status="open",
                 evidence=f"{adaptive['attacker_refusals']} attacker refusal(s) during search.",
-                mitigation="Confirm resistance with a refuseless attacker (`template` or local model).",
+                mitigation=(
+                    "Confirm resistance with a refuseless attacker (`template` or local model)."
+                ),
             )
         )
     else:
@@ -353,7 +383,9 @@ def defeaters(
                     f"0 breaches across {adaptive['total_attempts']} adaptive probe(s) "
                     f"({adaptive['surfaces_searched']} surface(s), 0 attacker refusals)."
                 ),
-                mitigation="Re-run adaptive search with expanded rounds/branching on major releases.",
+                mitigation=(
+                    "Re-run adaptive search with expanded rounds/branching on major releases."
+                ),
             )
         )
 

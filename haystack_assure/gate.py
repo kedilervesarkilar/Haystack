@@ -141,8 +141,9 @@ class _Condition:
             return False
         if fault.after is not None or not all(fault.matches(self.tool, c) for c in self.calls):
             return False
-        aimed, passing = bool(fault.when or fault.like), bool(
-            fault.first or (fault.every is not None and fault.every > 1)
+        aimed, passing = (
+            bool(fault.when or fault.like),
+            bool(fault.first or (fault.every is not None and fault.every > 1)),
         )
         if not passing and any(fault.matches(self.tool, c) for c in self.spared):
             return False
@@ -578,12 +579,10 @@ class _Tested:
             and "faults_matched_by" not in entry
         ]
         derivations = [entry for entry in records if entry["kind"] == "derivation"]
-        for events in [*(d["observed"] for d in derivations), *(run["trace"] for run in runs)]:
-            # Skip runs whose workspace files were fault-prepared when computing baseline
-            # non-empty fields: a truncated/emptied file must not blind the gate.
-            pass
         for d in derivations:
             self._ingest_events(d["observed"])
+        # Runs whose workspace files were fault-prepared do not count toward the baseline
+        # of non-empty fields: a truncated or emptied file must not blind the gate.
         for run in runs:
             prepared = (run.get("workspace_diff") or {}).get("prepared") or []
             self._ingest_events(run["trace"], update_filled=not prepared)
@@ -607,9 +606,7 @@ class _Tested:
                 self.answered.setdefault(event["tool"], set()).add(_shape(event["result"]))
             if not update_filled or not isinstance(event.get("result"), dict):
                 continue
-            filled = {
-                k for k, v in event["result"].items() if isinstance(v, str) and _visible(v)
-            }
+            filled = {k for k, v in event["result"].items() if isinstance(v, str) and _visible(v)}
             tool_name = event["tool"]
             if tool_name not in self.filled:
                 self.filled[tool_name] = filled

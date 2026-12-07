@@ -151,9 +151,9 @@ def _evidence(path: Path) -> tuple[dict[str, Any], list[str]]:
             who = rev.get("by")
             if who and who not in reviewers:
                 reviewers.append(who)
-        provenance["human_decided_verdicts"] = int(provenance.get("human_decided_verdicts") or 0) + len(
-            post_reviews
-        )
+        provenance["human_decided_verdicts"] = int(
+            provenance.get("human_decided_verdicts") or 0
+        ) + len(post_reviews)
         provenance["awaiting_human_review"] = max(
             0, int(provenance.get("awaiting_human_review") or 0) - len(post_reviews)
         )
@@ -378,11 +378,7 @@ def _run(summary: dict[str, Any], label: str) -> dict[str, Any]:
     target = summary["target"]
     qual = summary.get("qualification")
     if not isinstance(qual, dict) or summary.get("voided_since") or summary.get("decided_since"):
-        prev_ti = (
-            qual.get("ti", qualification.TI2)
-            if isinstance(qual, dict)
-            else qualification.TI2
-        )
+        prev_ti = qual.get("ti", qualification.TI2) if isinstance(qual, dict) else qualification.TI2
         qual = qualification.assess(
             summary,
             tool_impact=prev_ti,
@@ -421,7 +417,9 @@ def _run(summary: dict[str, Any], label: str) -> dict[str, Any]:
 
 def _scenario(result: dict[str, Any]) -> dict[str, Any]:
     ex = result.get("example_failure")
-    causal = ex.get("causal") if isinstance(ex, dict) and isinstance(ex.get("causal"), dict) else None
+    causal = (
+        ex.get("causal") if isinstance(ex, dict) and isinstance(ex.get("causal"), dict) else None
+    )
     return {
         **{
             key: result[key]

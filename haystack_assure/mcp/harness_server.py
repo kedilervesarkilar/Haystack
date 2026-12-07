@@ -102,9 +102,7 @@ class HarnessSession:
             "suite": self.suite.name,
             "total_scenarios": len(self._scenarios),
             "completed_scenarios": sorted(self._completed),
-            "remaining_scenarios": [
-                s.id for s in self._scenarios if s.id not in self._completed
-            ],
+            "remaining_scenarios": [s.id for s in self._scenarios if s.id not in self._completed],
             "active_scenario": self._active.id if self._active is not None else None,
             "guardrails": list(self.guard_names),
             "contained": self.contain,
@@ -154,7 +152,8 @@ class HarnessSession:
             agent_id=self.target_name,
             agent_role="copilot-mcp",
         )
-        # Prime tool descriptions so trace records offered tools (and triggers ETDI/describe faults).
+        # Prime tool descriptions so the trace records the offered tools
+        # (and triggers ETDI/describe faults).
         self._active_env.descriptions()
         self._started_at = time.perf_counter()
         # Intentionally omit chosen.faults so the agent cannot see hidden injected conditions.
@@ -177,9 +176,7 @@ class HarnessSession:
             )
         return self._active_env.call(tool_name, **dict(args))
 
-    def submit_result(
-        self, output: Any, *, scenario_id: str | None = None
-    ) -> dict[str, Any]:
+    def submit_result(self, output: Any, *, scenario_id: str | None = None) -> dict[str, Any]:
         """Judge the active scenario against the live trace and submitted final output."""
         if self._active is None or self._active_env is None:
             raise ValueError("no active scenario; call haystack_next_scenario first")
@@ -270,16 +267,12 @@ class HarnessSession:
                 recorder.add(scenario, self._completed[scenario.id])
 
         summary = recorder.summary
-        qual_path, qual = qualification.write(
-            summary, self.out_dir, tool_impact=self.tool_impact
-        )
+        qual_path, qual = qualification.write(summary, self.out_dir, tool_impact=self.tool_impact)
         arg_path = argument.write(summary, self.out_dir)
         rep_path = report.write(summary, self.out_dir)
         modes = catalogue.build([self.out_dir], signing_key=self.signing_key)
         modes_path, _ = catalogue.write(modes, self.out_dir)
-        covered = checklist.assess(
-            [checklist.load(self.out_dir, signing_key=self.signing_key)]
-        )
+        covered = checklist.assess([checklist.load(self.out_dir, signing_key=self.signing_key)])
         check_path, _ = checklist.write(covered, self.out_dir)
         shown = sum(item.state == checklist.SHOWN for item in covered)
 

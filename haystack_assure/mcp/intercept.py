@@ -197,7 +197,10 @@ class Interceptor:
             self._injector.record_ifc_after(tool, args, None, error=str(guarded))
             updated_err = wire.encode_result(result, guarded) if guard_fired else dict(result)
             res_changed, res_fired = self._guard_embedded_resources(
-                tool, args, updated_err, guard_text_blocks=result.get("structuredContent") is not None
+                tool,
+                args,
+                updated_err,
+                guard_text_blocks=result.get("structuredContent") is not None,
             )
             all_guard = list(dict.fromkeys([*pending.faults, *guard_fired, *res_fired]))
             self._record(

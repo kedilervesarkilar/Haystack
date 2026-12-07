@@ -229,7 +229,11 @@ class EliminativeGSNAndCopilotHarnessTests(unittest.TestCase):
             review = {
                 "status": "complete",
                 "findings": [
-                    {"ids": ["SR-101", "SR-102"], "kind": "contradiction", "detail": "150 ms vs 100 ms"},
+                    {
+                        "ids": ["SR-101", "SR-102"],
+                        "kind": "contradiction",
+                        "detail": "150 ms vs 100 ms",
+                    },
                     {"ids": ["SR-104"], "kind": "incomplete", "detail": "TBD ms"},
                 ],
                 "sources": sources,
@@ -255,9 +259,9 @@ class EliminativeGSNAndCopilotHarnessTests(unittest.TestCase):
             self.assertEqual(cov["CL-10"], checklist.SHOWN)
 
     def test_manual_aggregate_combines_multiple_single_scenario_runs(self) -> None:
+        from examples.reqreview.targets import careful
         from haystack_assure.audit import read_verified_log
         from haystack_assure.runner import run_suite
-        from examples.reqreview.targets import careful
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

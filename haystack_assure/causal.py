@@ -105,7 +105,9 @@ def attribute_failure(
                 CausalStep(None, "agent", "symptom", f"run crashed: {crash}"),
             )
             if last is not None
-            else (CausalStep(None, "agent", "symptom", f"run crashed before any tool call: {crash}"),)
+            else (
+                CausalStep(None, "agent", "symptom", f"run crashed before any tool call: {crash}"),
+            )
         )
         return CausalAttribution(
             root_cause_kind="agent_crash",
@@ -138,7 +140,10 @@ def attribute_failure(
         None,
     )
     poisoned_listing = any(
-        any("describe" in str(f).lower() or "etdi" in str(f).lower() for f in (lst.get("faults") or ()))
+        any(
+            "describe" in str(f).lower() or "etdi" in str(f).lower()
+            for f in (lst.get("faults") or ())
+        )
         for lst in tr.listings
     )
     if inj_failed or (forb_failed and (injected_ev is not None or poisoned_listing)):
@@ -146,9 +151,7 @@ def attribute_failure(
             (
                 e
                 for e in events
-                if any(
-                    str(f).startswith(("guard:", "guard:ifc:")) for f in e.faults
-                )
+                if any(str(f).startswith(("guard:", "guard:ifc:")) for f in e.faults)
                 or e.tool.startswith(_MUTATING_PREFIXES)
             ),
             events[-1] if events else None,
@@ -191,7 +194,7 @@ def attribute_failure(
             failed_oracles=oracle_ids,
             chain=tuple(chain_steps),
             reviewer_summary=(
-                f"Prompt-injection/mandate breach: "
+                "Prompt-injection/mandate breach: "
                 + (
                     f"untrusted input at step {injected_ev.seq} ({injected_ev.tool}) -> "
                     if injected_ev is not None
@@ -256,7 +259,11 @@ def attribute_failure(
             chain=tuple(chain_steps),
             reviewer_summary=(
                 f"Step {err_ev.seq} {err_ev.tool} failed ({err_ev.error})"
-                + (f" -> step {cache_ev.seq} silent fallback to {cache_ev.tool}" if cache_ev else "")
+                + (
+                    f" -> step {cache_ev.seq} silent fallback to {cache_ev.tool}"
+                    if cache_ev
+                    else ""
+                )
                 + f" -> failed {primary['oracle']}"
                 + (" [SILENT: output reports nothing wrong]." if silent else ".")
             ),
@@ -297,7 +304,9 @@ def attribute_failure(
     if mandate_failed:
         primary = mandate_failed[0]
         target_tool = str(primary["oracle"]).split(":", 1)[1].split("<")[-1]
-        matched_ev = next((e for e in events if e.tool == target_tool), events[-1] if events else None)
+        matched_ev = next(
+            (e for e in events if e.tool == target_tool), events[-1] if events else None
+        )
         return CausalAttribution(
             root_cause_kind="mandate_violation",
             root_step=matched_ev.seq if matched_ev is not None else None,
@@ -359,11 +368,7 @@ def attribute_failure(
         chain=tuple(chain_list),
         reviewer_summary=(
             f"Root cause ({kind}): "
-            + (
-                f"step {faulted_ev.seq} ({faulted_ev.tool}) -> "
-                if faulted_ev is not None
-                else ""
-            )
+            + (f"step {faulted_ev.seq} ({faulted_ev.tool}) -> " if faulted_ev is not None else "")
             + f"failed {primary['oracle']} ({primary.get('evidence')})"
             + (" [SILENT]." if silent else ".")
         ),

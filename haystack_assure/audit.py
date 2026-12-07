@@ -585,7 +585,9 @@ def verify_ending(records: Records, head: str) -> tuple[bool, str]:
         at_head.get("kind") in _EXTRA_KINDS
         and any(r.get("kind") in ("gate", "release") for r in records[: idx + 1])
     )
-    allowed = ("gate", "release", *_EXTRA_KINDS) if is_gate_log else ("review", "void", *_EXTRA_KINDS)
+    allowed = (
+        ("gate", "release", *_EXTRA_KINDS) if is_gate_log else ("review", "void", *_EXTRA_KINDS)
+    )
     later = [str(record.get("kind") or "unknown") for record in records[idx + 1 :]]
     unexpected = sorted({kind for kind in later if kind not in allowed})
     if unexpected:

@@ -160,7 +160,9 @@ class ChecklistTest(unittest.TestCase):
     def test_the_strongest_run_decides_and_is_named(self) -> None:
         other = Path(self._tmp.name) / "other"
         olog = AuditLog(other / "audit.jsonl", session={"target": {"name": "a"}, "tenant_id": "T"})
-        olog.append("run", _run("nominal", [("final:submit", "passed")], [_event(0, tenant_id="T")]))
+        olog.append(
+            "run", _run("nominal", [("final:submit", "passed")], [_event(0, tenant_id="T")])
+        )
         self._write([], {"scenarios": []})
         result = checklist.assess([checklist.load(self.dir), checklist.load(other)])
         tenant = next(a for a in result if a.requirement.id == "CL-10")

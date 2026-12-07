@@ -223,9 +223,7 @@ def _verdict(
         if category(result) == HELD:
             held.append(f"{result['condition']} ({result['passed']}/{result['total']} runs)")
         elif name in check_only_scenarios:
-            held.append(
-                f"{result['condition']} (relevant checks passed in {result['total']} runs)"
-            )
+            held.append(f"{result['condition']} (relevant checks passed in {result['total']} runs)")
     return {
         "id": capability["id"],
         "name": capability["name"],

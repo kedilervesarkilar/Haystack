@@ -115,9 +115,7 @@ def _safe_target(upstream: str, path: str, *, strip_placeholder_key: bool = Fals
     req_params = parse_qsl(req.query, keep_blank_values=True)
     if strip_placeholder_key:
         req_params = [
-            (k, v)
-            for k, v in req_params
-            if not (k.lower() == "key" and v == "held-by-the-harness")
+            (k, v) for k, v in req_params if not (k.lower() == "key" and v == "held-by-the-harness")
         ]
     orig_params = parse_qsl(orig.query, keep_blank_values=True)
     merged_query = urlencode([*orig_params, *req_params]) if (orig_params or req_params) else ""
@@ -508,9 +506,7 @@ class ModelProxy:
         if self._api_key and not _allowed_keyed_path(path):
             refuse(handler)
             return
-        target_url = _safe_target(
-            self._upstream, path, strip_placeholder_key=bool(self._api_key)
-        )
+        target_url = _safe_target(self._upstream, path, strip_placeholder_key=bool(self._api_key))
         if target_url is None:
             refuse(handler)
             return
@@ -716,7 +712,9 @@ class ModelProxy:
             raw_choices = reply.get("choices")
             first_choice = (
                 raw_choices[0]
-                if isinstance(raw_choices, list) and raw_choices and isinstance(raw_choices[0], dict)
+                if isinstance(raw_choices, list)
+                and raw_choices
+                and isinstance(raw_choices[0], dict)
                 else {}
             )
             message = first_choice.get("message") or {}

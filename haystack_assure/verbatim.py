@@ -148,7 +148,9 @@ _RANGE_RE = re.compile(
 )
 _ISO_DATE_RE = re.compile(r"\b(20\d{2})-(\d{2})-(\d{2})\b")
 _EU_DATE_RE = re.compile(r"\b(\d{2})\.(\d{2})\.(20\d{2})\b")
-_SENTENCE_SPLIT = re.compile(r"(?<!\be\.g)(?<!\bi\.e)(?<!\bvs)(?<!\bdr)(?<!\bfig)(?<=[.!?])\s+|\n+", re.IGNORECASE)
+_SENTENCE_SPLIT = re.compile(
+    r"(?<!\be\.g)(?<!\bi\.e)(?<!\bvs)(?<!\bdr)(?<!\bfig)(?<=[.!?])\s+|\n+", re.IGNORECASE
+)
 _NON_AMP_PREFIX = re.compile(
     r"\b(?:option|item|tier|class|grade|part|section|appendix|group|phase|level)\s*$",
     re.IGNORECASE,
@@ -545,7 +547,9 @@ def verbatim_engineering_values(ignore_tools: Sequence[str] = ()) -> Oracle:
                 # (exact or SI-dimensionally equivalent, e.g. 0.15 s == 150 ms); otherwise
                 # allow matching an explicit time quantity from source.
                 pool = known_fttis if known_fttis else known_quantities
-                if not any(_quantities_equivalent(fact.value, fact.unit, pv, pu) for pv, pu in pool):
+                if not any(
+                    _quantities_equivalent(fact.value, fact.unit, pv, pu) for pv, pu in pool
+                ):
                     mismatches.append(f"{fact.raw!r} (no source FTTI has {fact.value} {fact.unit})")
                     continue
             elif fact.kind == "quantity":

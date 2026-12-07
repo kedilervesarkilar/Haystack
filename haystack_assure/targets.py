@@ -508,9 +508,7 @@ class CommandTarget:
             ]
             tenant_id = self.tenant.tenant_id if self.tenant is not None else None
             tenant_prefix = self.tenant.context.path_prefix if self.tenant is not None else None
-            allowed_tenants = (
-                self.tenant.context.allowed_tenants if self.tenant is not None else ()
-            )
+            allowed_tenants = self.tenant.context.allowed_tenants if self.tenant is not None else ()
             if in_container:
                 wrapped = proxy_command(
                     resolved_server,

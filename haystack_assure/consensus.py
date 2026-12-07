@@ -157,7 +157,8 @@ def _modal_outcomes(
         if summary_recs and summary_recs[-1].get("hash") != summary["audit_head"]:
             raise ValueError(
                 f"{audit}: summary.json audit_head ({str(summary['audit_head'])[:12]}) "
-                f"does not match verified audit summary hash ({str(summary_recs[-1].get('hash'))[:12]})"
+                "does not match verified audit summary hash "
+                f"({str(summary_recs[-1].get('hash'))[:12]})"
             )
     voided = {r["scenario"] for r in records if r.get("kind") == "void"}
     buckets: dict[str, Counter[str]] = {}

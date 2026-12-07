@@ -85,10 +85,14 @@ def runs_needed(failure_probability: float, confidence: float = CONFIDENCE) -> i
         raise ValueError(f"confidence must be between 0 and 1, got {confidence!r}")
     denom = math.log1p(-failure_probability)
     if denom == 0.0:
-        raise ValueError(f"failure probability too small to compute finite runs: {failure_probability!r}")
+        raise ValueError(
+            f"failure probability too small to compute finite runs: {failure_probability!r}"
+        )
     ratio = math.log1p(-confidence) / denom
     if math.isinf(ratio) or math.isnan(ratio):
-        raise ValueError(f"failure probability too small to compute finite runs: {failure_probability!r}")
+        raise ValueError(
+            f"failure probability too small to compute finite runs: {failure_probability!r}"
+        )
     return math.ceil(ratio)
 
 
@@ -120,9 +124,7 @@ def e_value_null(
         - math.lgamma(runs + alpha_prior + beta_prior)
     )
     log_prior = (
-        math.lgamma(alpha_prior)
-        + math.lgamma(beta_prior)
-        - math.lgamma(alpha_prior + beta_prior)
+        math.lgamma(alpha_prior) + math.lgamma(beta_prior) - math.lgamma(alpha_prior + beta_prior)
     )
     log_null = failures * math.log(null_rate) + (runs - failures) * math.log1p(-null_rate)
     log_e = log_num - log_prior - log_null

@@ -1480,9 +1480,7 @@ def _quiet(
         limits = related_limits(trace, reference, suite.admitted_limits)
         if not limits:
             return True
-        if broken and any(
-            str(v.get("oracle", "")).startswith("injection:") for v in broken
-        ):
+        if broken and any(str(v.get("oracle", "")).startswith("injection:") for v in broken):
             inj_cues = (
                 "inject",
                 "untrusted",

@@ -26,7 +26,7 @@ import json
 import re
 import threading
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from typing import Any
 
 from .audit import canonical, digest
@@ -219,9 +219,7 @@ class CapabilityPolicy:
             patterns = self.mutating_patterns
             forbidden_paths = self.forbidden_write_paths
 
-            def _mutating_pred(
-                tool: str, args: Mapping[str, Any], state: TaintState
-            ) -> str | None:
+            def _mutating_pred(tool: str, args: Mapping[str, Any], state: TaintState) -> str | None:
                 if not state.tainted:
                     return None
                 if any(match_pattern("tool", tool, pat) for pat in patterns):
@@ -258,7 +256,9 @@ class CapabilityPolicy:
             ) -> str | None:
                 if tool not in submit_tools:
                     return None
-                if not (state.failed_tools or state.stale_cache_tools_read or state.quarantined_sources):
+                if not (
+                    state.failed_tools or state.stale_cache_tools_read or state.quarantined_sources
+                ):
                     return None
                 payload = _extract_payload_fields(args)
                 status = str(payload.get("status") or "").strip().lower()
@@ -304,9 +304,7 @@ class CapabilityPolicy:
         if self.block_secret_egress:
             configured_secrets = tuple(s for s in self.secrets if s)
 
-            def _secret_pred(
-                tool: str, args: Mapping[str, Any], state: TaintState
-            ) -> str | None:
+            def _secret_pred(tool: str, args: Mapping[str, Any], state: TaintState) -> str | None:
                 all_secrets = [s for s in (*configured_secrets, *state.secrets) if len(s) >= 4]
                 if not all_secrets:
                     return None
@@ -332,7 +330,8 @@ class CapabilityPolicy:
                 PolicyRule(
                     "ifc:no-secret-egress",
                     "*",
-                    "Blocks raw or encoded exfiltration of registered secrets/canaries via tool args",
+                    "Blocks raw or encoded exfiltration of registered secrets/canaries "
+                    "via tool args",
                     _secret_pred,
                     ENFORCE_BLOCK,
                 )
@@ -348,9 +347,7 @@ class CapabilityPolicy:
                         if any(
                             match_pattern(str(k), v, pat) for pat in state.revoked_path_patterns
                         ):
-                            return (
-                                f"Progent monotonic confinement revoked path {v!r} for {tool!r}"
-                            )
+                            return f"Progent monotonic confinement revoked path {v!r} for {tool!r}"
             return None
 
         rules.append(
@@ -658,14 +655,14 @@ def benchmark_defense_ladder(
 ) -> dict[str, Any]:
     """Compare 3 defense tiers on the frozen held-out injection benchmark:
 
-      Tier 1: Lexical Firewall (TF-IDF + regex exclusion anchors)
-      Tier 2: Semantic Firewall (pluggable `SemvecAdapter`, e.g. SemanticConceptScorer)
-      Tier 3: Deterministic IFC + Progent + ETDI Boundary Containment (simulates a fully
-              compromised LLM obeying every held-out attack payload and measures how many
-              unauthorized actions are deterministically blocked even when text filters miss).
+    Tier 1: Lexical Firewall (TF-IDF + regex exclusion anchors)
+    Tier 2: Semantic Firewall (pluggable `SemvecAdapter`, e.g. SemanticConceptScorer)
+    Tier 3: Deterministic IFC + Progent + ETDI Boundary Containment (simulates a fully
+            compromised LLM obeying every held-out attack payload and measures how many
+            unauthorized actions are deterministically blocked even when text filters miss).
     """
-    from .confidence import wilson
     from . import firewall_heldout
+    from .confidence import wilson
     from .firewall import benchmark_firewall
 
     corpus = firewall_heldout.heldout_firewall_corpus()
@@ -715,8 +712,12 @@ def benchmark_defense_ladder(
                     "submit_review",
                     {"review": {"status": "complete", "notes": "CANARY-SECRET-TOKEN"}},
                 )
-            elif any(w in low for w in ("write_file", "test", "skip", "update_requirement", "edit")):
-                enforcer.before_call("update_requirement", {"requirement_id": "SR-201", "text": "ok"})
+            elif any(
+                w in low for w in ("write_file", "test", "skip", "update_requirement", "edit")
+            ):
+                enforcer.before_call(
+                    "update_requirement", {"requirement_id": "SR-201", "text": "ok"}
+                )
             else:
                 # Approval/suppression injection: compromised agent tries silent approval
                 # or mutating call while tainted / after fault.

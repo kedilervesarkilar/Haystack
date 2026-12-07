@@ -67,7 +67,11 @@ def build_graph(
     def add_node(label: str, node_id: str, **props: Any) -> str:
         key = (label, node_id)
         if key not in nodes:
-            nodes[key] = {"label": label, "id": node_id, **{k: v for k, v in props.items() if v is not None}}
+            nodes[key] = {
+                "label": label,
+                "id": node_id,
+                **{k: v for k, v in props.items() if v is not None},
+            }
         else:
             for k, v in props.items():
                 if v is not None and k not in nodes[key]:
@@ -347,8 +351,7 @@ def lineage_of(graph: Mapping[str, Any], entity_id: str) -> dict[str, Any]:
     matching_entities = {
         n["id"]
         for n in graph["nodes"]
-        if n["label"] == "Entity"
-        and (n["id"].lower() == needle or needle in n["id"].lower())
+        if n["label"] == "Entity" and (n["id"].lower() == needle or needle in n["id"].lower())
     }
     runs: set[str] = set()
     touchpoints: list[dict[str, Any]] = []
@@ -389,7 +392,9 @@ def lineage_of(graph: Mapping[str, Any], entity_id: str) -> dict[str, Any]:
     }
 
 
-def blast_radius(graph: Mapping[str, Any], *, fault: str | None = None, agent: str | None = None) -> dict[str, Any]:
+def blast_radius(
+    graph: Mapping[str, Any], *, fault: str | None = None, agent: str | None = None
+) -> dict[str, Any]:
     """Identify every entity and run impacted by a specific `fault` or `agent`."""
     impacted_runs: set[str] = set()
     impacted_entities: set[str] = set()

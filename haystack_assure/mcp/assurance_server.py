@@ -117,9 +117,7 @@ def make_assurance_tools(
         if not files:
             raise ValueError(f"audit log not found: {log!r}")
         _check_log_tenant(files[0], operation="read session values")
-        return {
-            "runs": extract_session_values(files[0], tenant=tenant, signing_key=signing_key)
-        }
+        return {"runs": extract_session_values(files[0], tenant=tenant, signing_key=signing_key)}
 
     def verify_audit(log: str) -> dict[str, Any]:
         """Verify hash-chain, sequence continuity, and signatures of an audit log."""

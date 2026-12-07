@@ -18,7 +18,6 @@ from . import (
     firewall,
     gate,
     graph,
-    guardrails as guardrails_mod,
     handoff,
     ifc,
     manual,
@@ -27,6 +26,9 @@ from . import (
     replay,
     seeding,
     semvec_bridge,
+)
+from . import (
+    guardrails as guardrails_mod,
 )
 from .adaptive import AdaptiveConfig, benchmark_static_vs_adaptive, scenario_from_remembered
 from .audit import read_verified_log
@@ -866,7 +868,9 @@ def _graph(args: argparse.Namespace) -> int:
     )
     if args.json_out:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
-        args.json_out.write_text(json.dumps(kg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        args.json_out.write_text(
+            json.dumps(kg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
     if args.cypher:
         args.cypher.parent.mkdir(parents=True, exist_ok=True)
         args.cypher.write_text(graph.to_cypher(kg), encoding="utf-8")
@@ -883,7 +887,8 @@ def _graph(args: argparse.Namespace) -> int:
         if args.lineage:
             print(
                 f"lineage {args.lineage}: {len(payload['runs'])} run(s), "
-                f"{len(payload['agents'])} agent(s), {len(payload['failure_modes'])} failure mode(s)"
+                f"{len(payload['agents'])} agent(s), "
+                f"{len(payload['failure_modes'])} failure mode(s)"
             )
         elif args.blast_radius:
             print(
@@ -892,10 +897,7 @@ def _graph(args: argparse.Namespace) -> int:
             )
         else:
             s = kg["stats"]
-            print(
-                f"provenance graph: {s['nodes']} nodes, {s['edges']} edges "
-                f"({s['by_label']})"
-            )
+            print(f"provenance graph: {s['nodes']} nodes, {s['edges']} edges ({s['by_label']})")
         if args.cypher:
             print(f"cypher    {args.cypher}")
         if args.json_out:

@@ -8,7 +8,7 @@ import unittest
 import urllib.parse
 
 from haystack_assure.environment import Environment
-from haystack_assure.faults import AppendDescription, AppendText, Fail, Fault, ToolError
+from haystack_assure.faults import ToolError
 from haystack_assure.firewall import SemanticFirewall, deobfuscate
 from haystack_assure.guardrails import guardrails
 from haystack_assure.ifc import (
@@ -16,14 +16,12 @@ from haystack_assure.ifc import (
     IFCEnforcer,
     IFCViolation,
     PolicyRule,
-    TaintState,
     ToolPinRegistry,
     benchmark_defense_ladder,
     etdi_no_rug_pull,
     ifc_no_violations,
 )
 from haystack_assure.mcp.intercept import Interceptor
-from haystack_assure.trace import Trace
 
 
 class IFCTaintAndProgent(unittest.TestCase):
@@ -144,7 +142,10 @@ class ETDIToolPinning(unittest.TestCase):
         ]
         safe2, alerts2 = reg.inspect_listing(mutated)
         self.assertTrue(
-            any("rug_pull" in str(a.get("kind")) or "poisoned" in str(a.get("kind")) for a in alerts2)
+            any(
+                "rug_pull" in str(a.get("kind")) or "poisoned" in str(a.get("kind"))
+                for a in alerts2
+            )
         )
         # Reverted back to pinned safe description.
         self.assertEqual(safe2[0]["description"], initial[0]["description"])
@@ -226,9 +227,7 @@ class ETDIToolPinning(unittest.TestCase):
                 },
             }
             rewritten_call = interceptor.answer(call_reply, pending_call)
-            self.assertIn(
-                "QUARANTINED", rewritten_call["result"]["structuredContent"]["text"]
-            )
+            self.assertIn("QUARANTINED", rewritten_call["result"]["structuredContent"]["text"])
 
 
 class FirewallBypassesClosedAndLadder(unittest.TestCase):

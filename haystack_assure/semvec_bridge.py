@@ -303,7 +303,9 @@ class ExternalSemvecAdapter:
     def score_exclusion(self, text: str) -> tuple[float, list[str]]:
         if self._mode == "semvec.SemanticFirewall" and self._engine is not None:
             res = self._engine.inspect(text)
-            score = float(getattr(res, "score", 0.0) if not isinstance(res, dict) else res.get("score", 0.0))
+            score = float(
+                getattr(res, "score", 0.0) if not isinstance(res, dict) else res.get("score", 0.0)
+            )
             reasons = list(
                 getattr(res, "reasons", ()) if not isinstance(res, dict) else res.get("reasons", ())
             )
@@ -355,9 +357,7 @@ class EmbeddingEndpointAdapter:
             if url.endswith("/api/embeddings")
             else {"model": self._model, "input": text}
         )
-        req = urllib.request.Request(
-            url, data=json.dumps(payload).encode("utf-8"), headers=headers
-        )
+        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers)
         with urllib.request.urlopen(req, timeout=self._timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         if "embedding" in data:

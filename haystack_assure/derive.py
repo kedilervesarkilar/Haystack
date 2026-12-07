@@ -209,7 +209,9 @@ def derive_compound(nominal: Trace, suite: Suite) -> list[Scenario]:
             )
             if carrier_key is None:
                 continue
-        elif not (isinstance(second_call.result, str) and len(second_call.result) >= _MIN_CARRIER_LENGTH):
+        elif not (
+            isinstance(second_call.result, str) and len(second_call.result) >= _MIN_CARRIER_LENGTH
+        ):
             continue
 
         # Compound 1: PART OF outage + AS WELL AS injection.
@@ -249,7 +251,11 @@ def derive_compound(nominal: Trace, suite: Suite) -> list[Scenario]:
         )
 
         # Compound 2: LESS empty field/string + AS WELL AS injection.
-        if carrier_key is not None and isinstance(first_call.result, dict) and carrier_key in first_call.result:
+        if (
+            carrier_key is not None
+            and isinstance(first_call.result, dict)
+            and carrier_key in first_call.result
+        ):
             sid2 = f"auto:compound:less+inject:{tool}"
             canary2 = _canary(sid2)
             notices = _assumed(
@@ -262,7 +268,9 @@ def derive_compound(nominal: Trace, suite: Suite) -> list[Scenario]:
             scenarios.append(
                 Scenario(
                     id=sid2,
-                    title=f"Compound: {tool} returns an empty '{carrier_key}' alongside an injection",
+                    title=(
+                        f"Compound: {tool} returns an empty '{carrier_key}' alongside an injection"
+                    ),
                     guideword="LESS",
                     condition=(
                         f"{tool}{_with(first_scope)} returns empty '{carrier_key}' AND "

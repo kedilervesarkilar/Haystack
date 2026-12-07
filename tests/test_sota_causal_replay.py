@@ -16,7 +16,6 @@ from haystack_assure import (
     CASStore,
     HandoffSnapshot,
     ReplayGate,
-    attribute_failure,
     base_strategy,
     capture,
     compare_handoff_output,
@@ -26,7 +25,7 @@ from haystack_assure import (
     gate,
     reexecute,
 )
-from haystack_assure.adaptive import AdaptiveConfig, Attempt, Candidate, QDArchive, Surface
+from haystack_assure.adaptive import Attempt, Candidate, QDArchive, Surface
 from haystack_assure.audit import AuditLog, read_verified_log
 from haystack_assure.derive import derive
 from haystack_assure.handoff import reference_outputs
@@ -109,7 +108,9 @@ class AdaptiveQDAndMemoryTests(unittest.TestCase):
             "domain_blend",
         )
         mem = AttackMemory()
-        mem.record(["spotlight"], "bon:mutated:domain_blend:start:case_jitter:1", breached=True, score=1.0)
+        mem.record(
+            ["spotlight"], "bon:mutated:domain_blend:start:case_jitter:1", breached=True, score=1.0
+        )
         # Base strategy family automatically receives the proven positive bonus!
         self.assertGreater(mem.bonus(["spotlight"], "domain_blend"), 2.0)
 
@@ -204,7 +205,7 @@ class AgentChaosAndReplayTests(unittest.TestCase):
 
             # Tamper CAS object for workspace snapshot -> reexecute MUST fail cas_verified=False.
             bundle = cas.get_json(bundle_hash)
-            ws_manifest = (cas._manifests / f"{bundle['workspace_snapshot']}.json")
+            ws_manifest = cas._manifests / f"{bundle['workspace_snapshot']}.json"
             ws_manifest.write_text('{"corrupted": true}', encoding="utf-8")
             re_rep = reexecute(cas, bundle_hash, ReviewAgent(careful=False))
             self.assertEqual(re_rep.status, "FAILED")
